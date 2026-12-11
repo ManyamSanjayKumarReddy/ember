@@ -64,19 +64,13 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-0.5B | bfloat16 | ~50 tok/s | ~15 tok/s |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop): see BUILD_LOG Step 10.
-Measure your own machine with 
-qwen2 Qwen2.5-0.5B-Instruct | dtype=float32 threads=4
-  prefill   128 tokens:    187.9 tok/s   (    681 ms)
-  prefill   512 tokens:    169.5 tok/s   (   3021 ms)
-  prefill  1024 tokens:    154.3 tok/s   (   6636 ms)
-  decode    128 tokens:      8.7 tok/s   ( 114.3 ms/token)
-  weights 1.98 GB -> effective bandwidth during decode: 17.3 GB/s.
+Measure your own machine with `python -m engine bench`.
 
 ## Roadmap
 
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
 - [x] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
-- [ ] **Stage 3:** Int8 weight quantization: half the memory, faster decode, bigger models fit
+- [ ] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
 - [ ] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [ ] **Stage 5:** Continuous batching + paged KV cache: serve several requests at once
 - [ ] **Stage 6:** Speculative decoding: a small model drafts, the big model verifies
