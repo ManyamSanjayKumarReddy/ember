@@ -1,0 +1,154 @@
+"""Command-line interface.
+
+    python -m engine chat  [--model DIR]            interactive chat
+    python -m engine run   "prompt" [--raw]         one-shot generation
+    python -m engine serve [--port 8000]            OpenAI-compatible API server
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL = os.environ.get("ENGINE_MODEL", str(ROOT / "models/Qwen2.5-0.5B-Instruct"))
+
+
+def model_default_params(model_dir: str):
+    """Start from the sampling settings the model's authors recommend."""
+    from .sampler import SamplingParams
+    p = SamplingParams()
+    gc_path = Path(model_dir) / "generation_config.json"
+    if gc_path.exists():
+        gc = json.loads(gc_path.read_text())
+        for key in ("temperature", "top_k", "top_p", "repetition_penalty"):
+            if key in gc:
+                setattr(p, key, gc[key])
+    return p
+
+
+def add_common(ap: argparse.ArgumentParser):
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory")
+    ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
+    ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
+    ap.add_argument("--threads", type=int, default=None)
+    ap.add_argument("--temperature", type=float)
+    ap.add_argument("--top-k", type=int)
+    ap.add_argument("--top-p", type=float)
+    ap.add_argument("--min-p", type=float)
+    ap.add_argument("--repetition-penalty", type=float)
+    ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--stats", action="store_true", help="print speed after each reply")
+
+
+def build(args):
+    from .engine import Engine
+    print(f"Loading {args.model} ...", file=sys.stderr)
+    eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads)
+    p = model_default_params(args.model)
+    for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
+        val = getattr(args, key)
+        if val is not None:
+            setattr(p, key, val)
+    p.max_tokens = args.max_tokens
+    print(f"Loaded {eng.name}: {eng.model.weight_bytes() / 1e9:.2f} GB of weights, "
+          f"{eng.cfg.n_layers} layers, context {eng.max_seq}", file=sys.stderr)
+    return eng, p
+
+
+def cmd_chat(args):
+    eng, params = build(args)
+    messages: list[dict] = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+    print("Type a message. Commands: /reset (new conversation), /quit\n", file=sys.stderr)
+    while True:
+        try:
+            user = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user:
+            continue
+        if user in ("/quit", "/exit"):
+            break
+        if user == "/reset":
+            messages = messages[:1] if args.system else []
+            print("(conversation cleared)")
+            continue
+        messages.append({"role": "user", "content": user})
+        print("bot> ", end="", flush=True)
+        reply, last = [], None
+        try:
+            for chunk in eng.chat(messages, params):
+                print(chunk.text, end="", flush=True)
+                reply.append(chunk.text)
+                last = chunk
+        except KeyboardInterrupt:
+            print(" [interrupted]", end="")
+        except ValueError as e:  # e.g. context full
+            print(f"\n[error: {e}]  Use /reset to start over.")
+            messages.pop()
+            continue
+        print()
+        messages.append({"role": "assistant", "content": "".join(reply)})
+        if args.stats and last and last.stats:
+            print(f"  [{last.stats.summary()}]", file=sys.stderr)
+
+
+def cmd_run(args):
+    eng, params = build(args)
+    if args.raw:
+        stream = eng.generate(eng.tokenizer.encode(args.prompt), params)
+    else:
+        stream = eng.chat([{"role": "user", "content": args.prompt}], params)
+    last = None
+    for chunk in stream:
+        print(chunk.text, end="", flush=True)
+        last = chunk
+    print()
+    if last and last.stats:
+        print(f"[{last.stats.summary()} | finish: {last.finish_reason}]", file=sys.stderr)
+
+
+def cmd_serve(args):
+    import uvicorn
+    from .server import create_app
+    eng, params = build(args)
+    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
+          file=sys.stderr)
+    uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m engine", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("chat", help="interactive chat")
+    add_common(p)
+    p.add_argument("--system", help="system prompt")
+    p.set_defaults(func=cmd_chat)
+
+    p = sub.add_parser("run", help="generate a reply to one prompt")
+    add_common(p)
+    p.add_argument("prompt")
+    p.add_argument("--raw", action="store_true", help="no chat template (plain text completion)")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("serve", help="OpenAI-compatible HTTP server")
+    add_common(p)
+    p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices")
+    p.add_argument("--port", type=int, default=8000)
+    p.set_defaults(func=cmd_serve)
+
+    args = ap.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

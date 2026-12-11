@@ -1,0 +1,16 @@
+[project]
+name = "inference-engine"
+version = "0.1.0"
+description = "A small, readable LLM inference engine built from scratch for learning"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "safetensors",
+    "tokenizers",
+    "jinja2",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = ["transformers", "huggingface_hub", "openai", "pytest"]

@@ -1,0 +1,286 @@
+"""The transformer: turns token IDs into next-token scores (logits).
+
+Read this file top to bottom; each function is one concept.
+
+Shape names used in comments:
+    T   = number of new tokens in this forward call (whole prompt, or 1 when decoding)
+    S   = total tokens the model can see (past tokens in the cache + the T new ones)
+    H   = query heads, KVH = key/value heads, G = H // KVH (queries per KV head)
+    D   = head_dim, d = hidden_size, V = vocab_size
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+
+from .config import ModelConfig
+
+
+# ----------------------------------------------------------------------------
+# 1. RMSNorm: divide a vector by its root-mean-square, then scale per channel.
+# ----------------------------------------------------------------------------
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # Computed in float32 even if the model runs in a lower precision,
+    # because squaring small/large numbers loses accuracy in 16-bit.
+    xf = x.float()
+    xf = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return xf.to(x.dtype) * weight
+
+
+# ----------------------------------------------------------------------------
+# 2. RoPE: rotary position embeddings.
+#
+# Each head vector of size D is treated as D/2 pairs (x[i], x[i + D/2]).
+# Pair i is rotated by angle  position * freq[i].  Low i => fast rotation,
+# high i => slow rotation. Because both q and k are rotated, their dot
+# product ends up depending on the *distance* between the two positions.
+# ----------------------------------------------------------------------------
+def build_rope_tables(cfg: ModelConfig, max_seq: int) -> tuple[torch.Tensor, torch.Tensor]:
+    D = cfg.head_dim
+    inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
+    inv_freq = _apply_rope_scaling(inv_freq, cfg.rope_scaling)
+    positions = torch.arange(max_seq, dtype=torch.float64)
+    angles = torch.outer(positions, inv_freq)            # [max_seq, D/2]
+    return angles.cos().float(), angles.sin().float()
+
+
+def _apply_rope_scaling(inv_freq: torch.Tensor, scaling: dict | None) -> torch.Tensor:
+    """Llama-3.x stretches the slow frequencies so it can handle longer contexts."""
+    if not scaling:
+        return inv_freq
+    kind = scaling.get("rope_type", scaling.get("type"))
+    if kind == "linear":
+        return inv_freq / scaling["factor"]
+    if kind == "llama3":
+        factor = scaling["factor"]
+        low, high = scaling["low_freq_factor"], scaling["high_freq_factor"]
+        old_ctx = scaling["original_max_position_embeddings"]
+        wavelen = 2 * math.pi / inv_freq
+        scaled = torch.where(wavelen > old_ctx / low, inv_freq / factor, inv_freq)
+        smooth = (old_ctx / wavelen - low) / (high - low)
+        smoothed = (1 - smooth) * scaled / factor + smooth * scaled
+        medium = (wavelen >= old_ctx / high) & (wavelen <= old_ctx / low)
+        return torch.where(medium, smoothed, scaled)
+    if kind in (None, "default"):
+        return inv_freq
+    raise ValueError(f"rope_scaling type {kind!r} not supported yet")
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """x: [T, heads, D]; cos/sin: [T, D/2] for the positions of these T tokens."""
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    cos, sin = cos[:, None, :], sin[:, None, :]          # broadcast over heads
+    # 2D rotation of each (x1, x2) pair:
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(x.dtype)
+
+
+# ----------------------------------------------------------------------------
+# 3. KV cache: remember keys/values of every token we've already processed.
+#
+# Without it, generating token #500 would recompute attention inputs for
+# tokens 1..499 again. With it, each new token costs one "row" of work.
+# ----------------------------------------------------------------------------
+class KVCache:
+    def __init__(self, cfg: ModelConfig, max_seq: int, dtype: torch.dtype):
+        shape = (cfg.n_layers, max_seq, cfg.n_kv_heads, cfg.head_dim)
+        self.k = torch.zeros(shape, dtype=dtype)
+        self.v = torch.zeros(shape, dtype=dtype)
+        self.max_seq = max_seq
+        self.length = 0  # how many positions are filled
+
+    def nbytes(self) -> int:
+        return self.k.nbytes + self.v.nbytes
+
+
+# ----------------------------------------------------------------------------
+# Weights
+# ----------------------------------------------------------------------------
+@dataclass
+class LayerWeights:
+    attn_norm: torch.Tensor
+    wq: torch.Tensor
+    wk: torch.Tensor
+    wv: torch.Tensor
+    wo: torch.Tensor
+    bq: torch.Tensor | None
+    bk: torch.Tensor | None
+    bv: torch.Tensor | None
+    q_norm: torch.Tensor | None
+    k_norm: torch.Tensor | None
+    mlp_norm: torch.Tensor
+    w_gate: torch.Tensor
+    w_up: torch.Tensor
+    w_down: torch.Tensor
+
+
+class Transformer:
+    def __init__(self, cfg: ModelConfig, weights: dict[str, torch.Tensor],
+                 max_seq: int, dtype: torch.dtype):
+        self.cfg = cfg
+        self.dtype = dtype
+        self.max_seq = max_seq
+
+        def w(name: str) -> torch.Tensor:
+            return weights.pop(name)
+
+        def opt(name: str) -> torch.Tensor | None:
+            return weights.pop(name, None)
+
+        self.embed = w("model.embed_tokens.weight")                 # [V, d]
+        self.layers: list[LayerWeights] = []
+        for i in range(cfg.n_layers):
+            p = f"model.layers.{i}."
+            self.layers.append(LayerWeights(
+                attn_norm=w(p + "input_layernorm.weight"),
+                wq=w(p + "self_attn.q_proj.weight"),
+                wk=w(p + "self_attn.k_proj.weight"),
+                wv=w(p + "self_attn.v_proj.weight"),
+                wo=w(p + "self_attn.o_proj.weight"),
+                bq=opt(p + "self_attn.q_proj.bias"),
+                bk=opt(p + "self_attn.k_proj.bias"),
+                bv=opt(p + "self_attn.v_proj.bias"),
+                q_norm=opt(p + "self_attn.q_norm.weight"),
+                k_norm=opt(p + "self_attn.k_norm.weight"),
+                mlp_norm=w(p + "post_attention_layernorm.weight"),
+                w_gate=w(p + "mlp.gate_proj.weight"),
+                w_up=w(p + "mlp.up_proj.weight"),
+                w_down=w(p + "mlp.down_proj.weight"),
+            ))
+        self.final_norm = w("model.norm.weight")
+        # Many small models reuse the embedding matrix as the output layer.
+        self.lm_head = opt("lm_head.weight")
+        if self.lm_head is None or cfg.tie_word_embeddings:
+            self.lm_head = self.embed
+        leftover = [k for k in weights if "rotary_emb" not in k]
+        if leftover:
+            raise ValueError(f"Unused weights (unsupported variant?): {leftover[:5]}")
+
+        self.rope_cos, self.rope_sin = build_rope_tables(cfg, max_seq)
+
+    # ------------------------------------------------------------------ load
+    @classmethod
+    def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
+             max_seq: int = 4096) -> "Transformer":
+        model_dir = Path(model_dir)
+        cfg = ModelConfig.from_dir(model_dir)
+        max_seq = min(max_seq, cfg.max_position_embeddings)
+
+        # Big models split weights across several files ("shards") listed in an index.
+        index = model_dir / "model.safetensors.index.json"
+        if index.exists():
+            files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+        else:
+            files = ["model.safetensors"]
+
+        weights: dict[str, torch.Tensor] = {}
+        for fname in files:
+            # safe_open memory-maps the file: tensors are read lazily, one at a time,
+            # so we never hold both the bf16 and float32 copy of the whole model.
+            with safe_open(model_dir / fname, framework="pt") as f:
+                for name in f.keys():
+                    weights[name] = f.get_tensor(name).to(dtype).contiguous()
+        return cls(cfg, weights, max_seq, dtype)
+
+    def new_cache(self, max_seq: int | None = None) -> KVCache:
+        return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)
+
+    def weight_bytes(self) -> int:
+        seen, total = set(), 0
+        tensors = [self.embed, self.final_norm, self.lm_head]
+        for L in self.layers:
+            tensors += [t for t in vars(L).values() if t is not None]
+        for t in tensors:
+            if t.data_ptr() not in seen:
+                seen.add(t.data_ptr())
+                total += t.nbytes
+        return total
+
+    # ------------------------------------------------------------- attention
+    def _attention(self, x: torch.Tensor, L: LayerWeights, layer_idx: int,
+                   cache: KVCache, start: int) -> torch.Tensor:
+        cfg = self.cfg
+        T = x.shape[0]
+        H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        G = H // KVH
+
+        # Project the input into queries, keys and values.
+        q = F.linear(x, L.wq, L.bq).view(T, H, D)
+        k = F.linear(x, L.wk, L.bk).view(T, KVH, D)
+        v = F.linear(x, L.wv, L.bv).view(T, KVH, D)
+
+        if L.q_norm is not None:  # Qwen3
+            q = rms_norm(q, L.q_norm, cfg.rms_norm_eps)
+            k = rms_norm(k, L.k_norm, cfg.rms_norm_eps)
+
+        # Encode positions start .. start+T-1 into q and k.
+        cos, sin = self.rope_cos[start:start + T], self.rope_sin[start:start + T]
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+
+        # Save this step's keys/values, then read back everything seen so far.
+        S = start + T
+        cache.k[layer_idx, start:S] = k
+        cache.v[layer_idx, start:S] = v
+        keys = cache.k[layer_idx, :S]                       # [S, KVH, D]
+        values = cache.v[layer_idx, :S]
+
+        # Grouped-Query Attention: query heads h = kv*G + g share KV head kv.
+        # Reshape queries into [KVH, G, T, D] so one KV head serves its G queries
+        # by broadcasting (no copying of K/V).
+        q = q.view(T, KVH, G, D).permute(1, 2, 0, 3)        # [KVH, G, T, D]
+        keys = keys.permute(1, 0, 2).unsqueeze(1)           # [KVH, 1, S, D]
+        values = values.permute(1, 0, 2).unsqueeze(1)       # [KVH, 1, S, D]
+
+        # How much should each query attend to each key?
+        scores = (q @ keys.transpose(-1, -2)) / math.sqrt(D)  # [KVH, G, T, S]
+
+        # Causal mask: the token at absolute position (start+i) must not
+        # see keys at positions > start+i. When decoding (T == 1) the single
+        # new token may see everything, so no mask is needed.
+        if T > 1:
+            q_pos = torch.arange(start, S).unsqueeze(1)     # [T, 1]
+            k_pos = torch.arange(S).unsqueeze(0)            # [1, S]
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+
+        probs = torch.softmax(scores.float(), dim=-1).to(x.dtype)
+        out = probs @ values                                # [KVH, G, T, D]
+        out = out.permute(2, 0, 1, 3).reshape(T, H * D)    # back to [T, H*D]
+        return F.linear(out, L.wo)
+
+    # ------------------------------------------------------------------- MLP
+    @staticmethod
+    def _mlp(x: torch.Tensor, L: LayerWeights) -> torch.Tensor:
+        # SwiGLU: a "gate" decides, per hidden unit, how much of "up" passes.
+        return F.linear(F.silu(F.linear(x, L.w_gate)) * F.linear(x, L.w_up), L.w_down)
+
+    # --------------------------------------------------------------- forward
+    @torch.inference_mode()
+    def forward(self, tokens: torch.Tensor, cache: KVCache, start: int,
+                all_logits: bool = False) -> torch.Tensor:
+        """Run T new tokens (at positions start..start+T-1) through the model.
+
+        Returns float32 logits: [T, V] if all_logits else [1, V] (just the last
+        token, which is all generation needs; this skips a big matmul).
+        """
+        T = tokens.shape[0]
+        if start + T > cache.max_seq:
+            raise ValueError(f"Context full: {start + T} > {cache.max_seq} tokens")
+
+        x = self.embed[tokens]                              # [T, d]
+        eps = self.cfg.rms_norm_eps
+        for i, L in enumerate(self.layers):
+            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, cache, start)
+            x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        cache.length = start + T
+
+        if not all_logits:
+            x = x[-1:]
+        x = rms_norm(x, self.final_norm, eps)
+        return F.linear(x, self.lm_head).float()            # [T or 1, V]

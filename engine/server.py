@@ -1,0 +1,219 @@
+"""OpenAI-compatible HTTP server.
+
+    python -m engine serve [--model DIR] [--port 8000]
+
+Then use any OpenAI client with base_url="http://127.0.0.1:8000/v1".
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request as HTTPRequest
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict
+
+from .engine import Chunk, Engine
+from .sampler import SamplingParams
+
+
+# ---------------------------------------------------------------------------
+# Scheduler: one worker thread owns the model; requests wait in a queue.
+# ---------------------------------------------------------------------------
+_DONE = object()
+
+
+@dataclass
+class GenRequest:
+    prompt_ids: list[int]
+    params: SamplingParams
+    loop: asyncio.AbstractEventLoop
+    out: asyncio.Queue = field(default_factory=asyncio.Queue)
+    cancelled: bool = False
+
+    def emit(self, item: Any):
+        # Called from the worker thread; hand the item to the event loop safely.
+        self.loop.call_soon_threadsafe(self.out.put_nowait, item)
+
+
+class Scheduler:
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.queue: queue.Queue[GenRequest] = queue.Queue()
+        threading.Thread(target=self._worker, daemon=True, name="engine-worker").start()
+
+    def submit(self, prompt_ids: list[int], params: SamplingParams) -> GenRequest:
+        req = GenRequest(prompt_ids, params, asyncio.get_running_loop())
+        self.queue.put(req)
+        return req
+
+    def _worker(self):
+        while True:
+            req = self.queue.get()
+            if req.cancelled:
+                continue
+            try:
+                for chunk in self.engine.generate(req.prompt_ids, req.params):
+                    if req.cancelled:
+                        break
+                    req.emit(chunk)
+            except Exception as e:  # report errors to the waiting client
+                req.emit(e)
+            req.emit(_DONE)
+
+
+# ---------------------------------------------------------------------------
+# Request bodies (only the fields we use; unknown fields are ignored)
+# ---------------------------------------------------------------------------
+class _Common(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model: str | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    repetition_penalty: float | None = None
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    stop: str | list[str] | None = None
+    seed: int | None = None
+    stream: bool = False
+    stream_options: dict | None = None
+
+
+class ChatBody(_Common):
+    messages: list[dict]
+
+
+class CompletionBody(_Common):
+    prompt: str
+
+
+def _text_content(content: Any) -> str:
+    # OpenAI allows content to be a list of parts: [{"type": "text", "text": "..."}]
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return content or ""
+
+
+# ---------------------------------------------------------------------------
+def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
+    app = FastAPI(title="inference-engine")
+    sched = Scheduler(engine)
+
+    def params_from(body: _Common) -> SamplingParams:
+        p = SamplingParams(**{**defaults.__dict__, "stop": []})
+        for key in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "seed"):
+            val = getattr(body, key)
+            if val is not None:
+                setattr(p, key, val)
+        p.max_tokens = body.max_completion_tokens or body.max_tokens or defaults.max_tokens
+        if body.stop:
+            p.stop = [body.stop] if isinstance(body.stop, str) else list(body.stop)
+        return p
+
+    async def run(prompt_ids, params, http_req: HTTPRequest, is_chat: bool, body: _Common):
+        if len(prompt_ids) >= engine.max_seq:
+            raise HTTPException(400, f"Prompt is {len(prompt_ids)} tokens; limit {engine.max_seq - 1}")
+        req = sched.submit(prompt_ids, params)
+        rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
+        created = int(time.time())
+        kind = "chat.completion" if is_chat else "text_completion"
+
+        async def chunks():
+            try:
+                while True:
+                    item = await req.out.get()
+                    if item is _DONE:
+                        return
+                    if isinstance(item, Exception):
+                        raise item
+                    yield item
+            finally:
+                req.cancelled = True   # client went away or we finished: stop the worker
+
+        def usage(stats):
+            return {"prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens}
+
+        if not body.stream:
+            parts, last = [], None
+            async for c in chunks():
+                parts.append(c.text)
+                last = c
+            text = "".join(parts)
+            choice = ({"index": 0, "message": {"role": "assistant", "content": text},
+                       "finish_reason": last.finish_reason} if is_chat else
+                      {"index": 0, "text": text, "finish_reason": last.finish_reason})
+            return JSONResponse({"id": rid, "object": kind, "created": created,
+                                 "model": engine.name, "choices": [choice],
+                                 "usage": usage(last.stats)})
+
+        include_usage = bool((body.stream_options or {}).get("include_usage"))
+
+        def sse(choice: dict | None, extra: dict | None = None) -> str:
+            obj = {"id": rid, "object": kind + ("" if not is_chat else ".chunk"),
+                   "created": created, "model": engine.name,
+                   "choices": [choice] if choice else []}
+            obj.update(extra or {})
+            return f"data: {json.dumps(obj)}\n\n"
+
+        def choice_for(c: Chunk, first: bool = False) -> dict:
+            if is_chat:
+                delta = {"content": c.text}
+                if first:
+                    delta["role"] = "assistant"
+                return {"index": 0, "delta": delta, "finish_reason": c.finish_reason}
+            return {"index": 0, "text": c.text, "finish_reason": c.finish_reason}
+
+        async def event_stream():
+            first = True
+            try:
+                async for c in chunks():
+                    if c.text or c.finish_reason or first:
+                        yield sse(choice_for(c, first))
+                        first = False
+                    if c.finish_reason and include_usage:
+                        yield sse(None, {"usage": usage(c.stats)})
+            except Exception as e:
+                yield f"data: {json.dumps({'error': {'message': str(e)}})}\n\n"
+            finally:
+                # Runs on normal end *and* when the client disconnects
+                # (Starlette cancels this generator), so the worker stops.
+                req.cancelled = True
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok", "model": engine.name, "queued": sched.queue.qsize()}
+
+    @app.get("/v1/models")
+    async def models():
+        return {"object": "list", "data": [{"id": engine.name, "object": "model",
+                                            "owned_by": "local", "context_length": engine.max_seq}]}
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(body: ChatBody, http_req: HTTPRequest):
+        messages = [{**m, "content": _text_content(m.get("content"))} for m in body.messages]
+        try:
+            ids = engine.tokenizer.encode_chat(messages)
+        except Exception as e:
+            raise HTTPException(400, f"Could not format messages: {e}")
+        return await run(ids, params_from(body), http_req, True, body)
+
+    @app.post("/v1/completions")
+    async def completions(body: CompletionBody, http_req: HTTPRequest):
+        ids = engine.tokenizer.encode(body.prompt)
+        return await run(ids, params_from(body), http_req, False, body)
+
+    return app
