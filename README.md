@@ -10,6 +10,8 @@ running local models with an OpenAI-compatible API.
 - Verified against Hugging Face `transformers` (logits match to ~3e-5).
 
 📓 **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**: the step-by-step journal of how it was built and why.
+📖 **[docs/CONCEPTS.md](docs/CONCEPTS.md)**: every term explained in plain language, by stage
+(read a stage's section before that stage in the build log).
 
 ## Quick start
 

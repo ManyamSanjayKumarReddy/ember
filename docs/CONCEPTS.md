@@ -1,0 +1,504 @@
+# Key Concepts
+
+Plain-language definitions of every term used in this project, grouped by the stage where
+it first matters. Read a stage's section **before** reading that stage in
+[BUILD_LOG.md](BUILD_LOG.md). Each stage there starts with a short box pointing back here.
+
+Stages 6–8 are not built yet; their sections are here so you can read ahead.
+
+**Contents:** [The big picture](#the-big-picture) ·
+[Stage 1](#stage-1-a-working-engine) · [Stage 2](#stage-2-measuring-speed) ·
+[Stage 3](#stage-3-quantization) · [Stage 4](#stage-4-prefix-caching) ·
+[Stage 5](#stage-5-continuous-batching) · [Stage 6](#stage-6-speculative-decoding-upcoming) ·
+[Stage 7](#stage-7-rust-core-upcoming) · [Stage 8](#stage-8-gguf-and-4-bit-models-upcoming)
+
+---
+
+## The big picture
+
+What happens when you send *"What is 2+2?"* to the engine:
+
+```
+ "What is 2+2?"
+      │  tokenizer + chat template
+      ▼
+ [151644, 872, 198, 3838, 374, 220, 17, 10, 17, 30, ...]     ← token IDs (the prompt)
+      │
+      │  PREFILL: run all prompt tokens through the model at once,
+      │           filling the KV cache (the model's memory of the conversation)
+      ▼
+ logits (a score for every word in the vocabulary) ─► sampler picks "4"
+      │
+      │  DECODE: feed "4" back in, get the next token, and repeat
+      │          one token per step until a stop token (or max_tokens)
+      ▼
+ "4" "." <stop>   ──► detokenized and streamed back as text: "4."
+```
+
+Everything in this project is about making some part of that picture **correct**,
+**faster**, **smaller**, or able to serve **more people at once**.
+
+---
+
+## Stage 1: A working engine
+
+### Model, weights, parameters
+A **model** is a big mathematical function that, given some text, predicts what comes next.
+Its behaviour is set by millions or billions of numbers called **weights** (also called
+**parameters**), learned during training. "Qwen2.5-1.5B" has about 1.5 billion of them.
+*Running* the model (**inference**) means doing the math with fixed weights; changing them is training,
+which we never do.
+→ On disk: `model.safetensors`. In code: loaded in `Transformer.load` (`engine/model.py`).
+
+### Inference engine
+The program that loads a model's weights and runs it efficiently to generate text. Ours is this
+repository. Others: llama.cpp, Ollama, vLLM.
+
+### Token, tokenizer, vocabulary
+Models don't read letters or words; they read **tokens**, which are chunks of text such as `"Hello"`,
+`" world"`, `"ing"` or `"!"`. The **tokenizer** converts text → token IDs (integers) and back. The
+**vocabulary** is the full list of tokens the model knows (151,936 for Qwen; 49,152 for SmolLM).
+A rough rule: 1 token ≈ ¾ of an English word.
+→ `engine/tokenizer.py`. See BUILD_LOG Step 6.
+
+### BPE (Byte-Pair Encoding)
+The algorithm most tokenizers use: start from single bytes and repeatedly merge the most common
+neighbouring pairs into new tokens. Common words become one token; rare words are split into pieces.
+
+### Special tokens, EOS / stop tokens
+Tokens that aren't normal text but act as markers, e.g. `<|im_start|>` (a message begins) and `<|im_end|>`
+(a message ends). **EOS** ("end of sequence") is the token the model emits when it's done answering;
+the engine stops when it sees one.
+→ `Engine.stop_ids`. See Step 3 (models list stop tokens in two different files).
+
+### Chat template
+Every chat model was trained on conversations formatted in one specific way, e.g.
+`<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n`. The **chat template** (a small Jinja
+program shipped with the model) turns a list of `{role, content}` messages into that exact string.
+The wrong format makes models noticeably worse.
+→ `Tokenizer.apply_chat_template`. See Step 6.
+
+### Prompt, completion
+The **prompt** is everything given *to* the model (the formatted conversation). The **completion**
+is what the model generates in reply.
+
+### Request
+**One question sent to the engine plus everything it generates in reply.** You typing a message =
+1 request; two apps sending messages at the same time = 2 requests.
+→ In code each request becomes a `Sequence` (`engine/batch.py`, Stage 5).
+
+### Embedding
+The first step inside the model: each token ID is swapped for a list of numbers (a **vector**), e.g.
+896 numbers for Qwen-0.5B, by looking up a row of the **embedding table**. From here on, the model works
+on vectors, not IDs.
+
+### Hidden size (residual stream)
+The length of the vector each token is represented by inside the model (576 for SmolLM, 896 for
+Qwen-0.5B, 1536 for Qwen-1.5B). Each layer reads this vector and *adds* its result back to it. That running
+sum is called the **residual stream**.
+
+### Transformer, layer
+The architecture of all modern LLMs. It's a stack of identical **layers** (30 in SmolLM, 28 in
+Qwen-1.5B). Each layer does two things: **attention** (look at other tokens) then an **MLP** (process
+this token on its own).
+→ `Transformer.forward_batch`. See Step 4.
+
+### Attention, queries / keys / values (Q, K, V)
+How a token gathers information from earlier tokens. Each token produces three vectors:
+- **Query (Q):** "what am I looking for?"
+- **Key (K):** "what do I contain?"
+- **Value (V):** "what information do I pass on?"
+
+Each token's query is compared with every earlier token's key (a dot product = a relevance score).
+The scores become weights via softmax, and the output is the weighted mix of those tokens' values.
+*Analogy:* searching a library. Your query is matched against book titles (keys), and you read the
+contents (values) of the best matches.
+→ `Transformer._attend`.
+
+### Causal (masking)
+A token may only attend to itself and **earlier** tokens, never later ones (it can't peek at the
+future). This is enforced with a **causal mask**. An important consequence for Stage 4: a token's K and V
+depend *only on the tokens before it*.
+
+### Attention heads, GQA (Grouped-Query Attention)
+Attention is split into several independent **heads** (e.g. 14 in Qwen-0.5B), each free to focus on
+different things (grammar, names, …). In **GQA**, several query heads *share* one key/value head
+(Qwen-0.5B: 14 query heads, 2 KV heads). That makes the KV cache 7× smaller with little quality loss.
+See Step 3.
+
+### RoPE (Rotary Position Embedding)
+Attention on its own doesn't know word order. RoPE encodes each token's **position** by *rotating* its
+query and key vectors by an angle that depends on the position. The dot product between two tokens then
+depends on how far apart they are.
+→ `apply_rope`, `build_rope_tables`.
+
+### RMSNorm
+A step that rescales a vector so its average size is about 1, keeping the numbers stable as they pass
+through dozens of layers. Done before attention, before the MLP, and at the end.
+
+### MLP / SwiGLU
+The "thinking" half of each layer: two big matrix multiplies with a non-linearity in between, applied to
+each token separately. **SwiGLU** is the variant these models use: `down( silu(gate(x)) × up(x) )`.
+The "gate" decides how much of each "up" value passes through.
+
+### Matrix multiplication (matmul), "linear layer"
+The core operation: multiply a vector (or a stack of vectors) by a weight matrix. Almost all of the
+model's time is spent here (78–94%, Step 10). A **linear layer** is one weight matrix (plus an optional bias).
+
+### Logits, softmax, probabilities
+The model's final output for a position is one score per vocabulary token: the **logits**. **Softmax**
+turns those scores into probabilities that sum to 1.
+
+### Sampling: greedy, temperature, top-k, top-p, min-p, repetition penalty
+How the next token is picked from the probabilities:
+- **Greedy** (temperature 0): always take the most likely token. Deterministic.
+- **Temperature:** below 1 = more focused, above 1 = more random.
+- **Top-k:** only consider the k most likely tokens.
+- **Top-p** (nucleus): only consider the smallest set of tokens whose probabilities add up to p.
+- **Min-p:** drop tokens less than min_p × (probability of the best token).
+- **Repetition penalty:** make tokens already used less likely.
+
+→ `engine/sampler.py`.
+
+### Context window (context length)
+The maximum number of tokens (prompt + reply) the model can handle in **one request**. Ours defaults
+to 4096 (`--max-seq`). Every request has **its own** context window. See Stage 5.
+
+### KV cache
+When generating token 500, attention needs the keys and values of tokens 1–499. Recomputing them each time
+would be enormously wasteful, so we **store** each token's K and V the first time they're computed, in
+the **KV cache**, and reuse them for every later token. This is *the* most important inference
+optimisation. Cost: memory (about 57 KB per token for Qwen-1.5B in float32).
+→ `KVCache` (`engine/model.py`). See Steps 4–5.
+
+### Prefill vs decode
+The two phases of generating:
+- **Prefill:** process all prompt tokens in **one** pass. Lots of tokens per pass, so it's fast per token.
+- **Decode:** generate the reply **one token per pass**, each new token fed back in. Slow per token.
+
+Why decode is slower per token is explained in Stage 2 (memory-bound).
+
+### Forward pass
+One run of the model on some input tokens, producing logits. Prefill is one (or a few, chunked) forward
+passes; decode is one forward pass per generated token.
+
+### Detokenization, streaming
+**Detokenization** turns token IDs back into text. **Streaming** sends text to the user piece by piece as
+it's generated instead of waiting for the whole answer. Subtlety: one emoji can span several tokens, so we
+hold text back until a character is complete.
+→ `StreamDecoder`. See Step 6.
+
+### Number formats (dtypes): float32, bfloat16
+How each number is stored. **float32** uses 4 bytes (precise). **bfloat16** uses 2 bytes (less precise,
+half the memory). Models are usually shipped in bfloat16; we convert to float32 because this CPU has no
+fast bfloat16 math (Step 10).
+
+### API, server, endpoint, OpenAI-compatible
+The **server** is a program listening for HTTP requests (`python -m engine serve`). An **endpoint** is one
+URL it answers, e.g. `/v1/chat/completions`. **OpenAI-compatible** means it uses the same request/response
+format as OpenAI's API, so existing apps and libraries work with it just by changing the base URL.
+→ `engine/server.py`. See Step 7.
+
+### SSE (Server-Sent Events)
+The streaming format the API uses: the server keeps the HTTP connection open and sends one
+`data: {...}` line per text chunk.
+
+### Reference implementation, verification
+A known-correct implementation to compare against: Hugging Face `transformers`. We feed both the same
+input and check that the numbers match to ~0.00003. A hand-written model can be subtly wrong and still
+produce plausible text, so this check comes first.
+→ `tests/test_correctness.py`. See Step 5.
+
+---
+
+## Stage 2: Measuring speed
+
+### Throughput (tokens/s), latency, TTFT
+- **Throughput:** how many tokens are produced per second (total, across all users).
+- **Latency:** how long one user waits.
+- **TTFT (time to first token):** the wait before the first word appears, mostly prefill time.
+
+### Memory bandwidth
+How fast data can move from RAM to the CPU, in GB/s. Measured on this laptop: about **21 GB/s**.
+
+### Memory-bound vs compute-bound
+A task is **memory-bound** when it spends most of its time *waiting for data* to arrive from RAM, and
+**compute-bound** when it spends most of its time *doing math*. Decode is memory-bound: every token reads
+*all* the weights but does little math with each. So decode speed ≈ bandwidth ÷ model size. Prefill is
+compute-bound: each weight is used for many tokens.
+*Analogy:* a chef who can chop fast but whose ingredients arrive slowly is "delivery-bound".
+See Step 10.
+
+### Effective bandwidth
+Model size × tokens per second during decode: how close we are to the RAM's limit. 19 GB/s out of 21
+means "nearly as fast as this hardware allows".
+
+### Threads, cores, hyper-threads
+A **core** is one independent processor inside the CPU. **Threads** are streams of work; we split each
+matmul across several threads. **Hyper-threading** runs 2 threads on one core, and they *share* that
+core's math units.
+
+### P-cores and E-cores (hybrid CPU)
+This laptop's i5 has **2 performance cores** (fast, 4.6 GHz) and **8 efficiency cores** (slower, 3.4 GHz).
+Because each thread gets an equal share of the work, every step waits for the slowest thread. Adding slow
+cores can make things *slower*. The engine therefore uses 1 thread per P-core (2).
+See Step 16.
+
+### Profiling, overhead
+A **profiler** measures where time goes (e.g. "94% in matmuls"). **Overhead** is time spent on bookkeeping
+(Python code, launching operations) rather than useful math.
+
+### Benchmark, warm-up, noise
+A **benchmark** is a repeatable speed test (`python -m engine bench`). **Warm-up** runs are discarded
+because first runs include one-time costs. Laptop timings are **noisy** (background apps, CPU frequency
+changes), so we repeat runs and take the median or the minimum.
+
+---
+
+## Stage 3: Quantization
+
+### Quantization
+Storing weights with **fewer bits**, e.g. int8 (1 byte) instead of float32 (4 bytes): ¼ of the memory,
+and since decode is memory-bound, up to ~4× faster. The cost is a small rounding error.
+
+### int8, scale, symmetric per-channel quantization
+**int8** is a whole number from −127 to 127. To store a row of weights as int8:
+`scale = max(|row|) / 127`, then `q = round(weight / scale)`. To use it: `weight ≈ q × scale`.
+**Per-channel** means one scale per row. **Symmetric** means zero maps to zero.
+→ `quantize_rows` (`engine/quant.py`).
+
+### Group-wise quantization
+One scale per *group* of e.g. 32 weights instead of per row. More accurate, because one large weight
+only affects its own group. Used by llama.cpp's Q8_0 and Q4 formats (Stage 8).
+
+### Dequantization
+Converting int8 back to floats (`q × scale`) to do the math. *Where* and *how* you do it decides
+whether int8 is actually fast (Step 12: the naive way was 10× slower).
+
+### Activations, outliers
+**Activations** are the intermediate values flowing through the model (as opposed to the fixed weights).
+LLM activations contain a few huge **outliers**, which make them hard to quantize.
+
+### W8A16 vs W8A8
+Shorthand for the bits used for **W**eights and **A**ctivations. **W8A16:** int8 weights, activations
+kept in float (what we use). **W8A8:** both int8 (what FBGEMM did, and why it failed: Step 13).
+
+### Perplexity
+How "surprised" a model is by real text it didn't write. Lower is better. We compare it before and after a
+change: int8 moved it by only +0.08%.
+→ `python -m engine ppl`, `engine/evaluate.py`.
+
+### Top-1 agreement, KL divergence
+Two more ways to compare a changed model against the original. **Top-1 agreement:** how often both pick
+the same most-likely token. **KL divergence:** how different the full probability distributions are
+(0 = identical).
+
+### Kernel
+A small, highly optimised function that does one core operation (here, the int8 matmul), usually in
+C/C++/assembly.
+→ `engine/kernels/int8_linear.cpp`.
+
+### SIMD, AVX2, FMA, registers
+**SIMD** ("single instruction, multiple data") means one CPU instruction works on several numbers at
+once. **AVX2** is the SIMD instruction set on this CPU (8 floats at a time). **FMA** ("fused multiply-add")
+computes `a × b + c` in one instruction. **Registers** are the CPU's tiny, fastest storage slots (16 SIMD
+registers on AVX2).
+
+### CPU cache (L1 / L2 / L3)
+Small, very fast memory inside the CPU that keeps recently used data. L1 is tiny and fastest; L3 is
+12 MB here. Data that fits in cache doesn't need RAM, which can make small benchmarks look misleadingly
+fast (Step 12's "cache trap").
+
+### Fusion
+Combining several operations into one, e.g. the Q, K and V matrices stacked into one matmul. Fewer,
+bigger operations mean less overhead.
+See Step 15.
+
+### Amdahl's law / "the bottleneck moved"
+Speeding up one part only speeds up the share of time that part was taking. After int8 made matmuls 3×
+faster, other costs (overhead, small operations) became the new bottleneck.
+
+---
+
+## Stage 4: Prefix caching
+
+### Prefix, longest common prefix (LCP)
+A **prefix** is the beginning of a token list. The **longest common prefix** of two prompts is how many
+tokens they share from the start before they differ.
+
+### Prefix caching
+Keep the KV cache of a finished request. When a new prompt starts with the same tokens, reuse that part
+of the cache and compute only the rest. This is valid because of **causality**: a token's K/V depend
+only on the tokens before it, so the shared beginning has identical K/V.
+*Analogy:* re-reading a book you already read up to chapter 5. Pick up from your bookmark instead of
+starting over.
+→ `engine/prefix_cache.py`. See Steps 18–19.
+
+### Multi-turn conversation
+A chat with several back-and-forth messages. Each turn's prompt = the whole conversation so far, so
+consecutive turns share a long prefix, which is the perfect case for prefix caching.
+
+### Cache hit, cached tokens
+A **hit** is when a stored entry matches the start of the new prompt. **Cached tokens** is how many
+prompt tokens were reused instead of computed (reported in the API's `usage.prompt_tokens_details`).
+
+### LRU eviction, memory budget
+The cache has a size limit (`--prefix-cache-mb`). When full, it removes (**evicts**) the **L**east
+**R**ecently **U**sed entry first.
+
+### In place vs copy
+If a new prompt continues most of a cached entry, the engine takes that cache over (**in place**). If it
+shares only a short start (e.g. the same system prompt in a different conversation), it **copies** the
+shared part, so the other conversation's cache stays usable.
+
+---
+
+## Stage 5: Continuous batching
+
+### Request vs Sequence
+A **request** is the user-facing idea (one question + its reply). A **Sequence** is the engine's internal
+object tracking one request: its prompt, generated tokens, KV cache, sampler, and its state
+(prefilling → decoding → finished).
+→ `engine/batch.py`.
+
+### Batch, batch size
+A **batch** is the group of requests the engine processes **together in one forward pass**. The
+**batch size** is how many. `--max-batch 8` allows up to 8; extra requests wait their turn.
+*Analogy:* a bus. Each passenger is a request, and one trip (step) produces one token for everyone on
+board. Driving the route (reading the weights from RAM) costs about the same with 1 or 4 passengers.
+
+### Step (iteration)
+One forward pass that advances *every* running request: decoding requests get 1 new token each, and
+prefilling requests process a chunk of their prompt.
+→ `Engine.step()`.
+
+### Static vs continuous batching
+**Static batching** starts a group of requests together and accepts no new ones until all have finished
+(a bus that only departs when full and won't stop until everyone reaches the end). **Continuous
+batching** lets requests **join and leave between every step**.
+
+### Scheduler
+The logic deciding, each step, which requests run and how many tokens each contributes.
+
+### Chunked prefill
+A long new prompt is processed a **chunk** at a time (e.g. 256 tokens per step), mixed in with other
+users' decode tokens, so it doesn't freeze everyone else's streaming.
+
+### Flattened batching
+The new tokens of all requests are stacked into one matrix so every matmul runs **once** for everyone.
+Only attention is done per request.
+
+### Separate context per request
+Requests in a batch **share only the model weights** and the forward pass. Each has its **own** KV
+cache, positions and context window (4096 tokens *each*). Attention is computed per request, so no
+request can see another's tokens. The batching test proves it: batched and one-at-a-time text are identical.
+
+### KV memory per request
+Because each request has its own KV cache, RAM use grows with the number of users × the length of
+their contexts (Qwen-1.5B: ~57 KB/token, so 4 users × 4096 tokens ≈ 940 MB). This also limits batch size.
+
+### Throughput vs latency trade-off, fairness
+Batching raises **total** throughput and spreads waiting fairly (4 users all got their first word after
+3.2 s instead of 1.2 / 8.4 / 15.1 / 22.3 s), but the first user waits a bit longer than if they had been
+alone.
+
+### Paged KV cache (PagedAttention)
+vLLM's technique of storing the KV cache in fixed-size blocks, like pages in an operating system, to
+avoid wasted memory with hundreds of users and to share blocks between requests. Deferred here: there's no
+measured need at a handful of users.
+
+### Work stealing
+A way to share work among threads unevenly: fast threads that finish early "steal" chunks from slow ones,
+instead of every thread getting an equal share. It would let the slow E-cores help without holding back
+the P-cores. Planned for Stage 7.
+
+---
+
+## Stage 6: Speculative decoding (upcoming)
+
+### The idea
+Decode is memory-bound: checking **5 tokens** in one forward pass costs about the same as generating
+**1** (the weights are read once either way; the batching results showed this). So:
+1. A small, fast **draft model** quickly guesses the next few tokens.
+2. The big **target model** checks all the guesses in **one** forward pass.
+3. Keep the guesses it agrees with, plus one token of its own. Repeat.
+
+If the draft is right most of the time, you get several tokens for roughly the price of one big-model step.
+*Analogy:* a junior writer drafts a sentence and a senior editor approves it in one read instead of
+writing every word themselves.
+
+### Draft model, target model
+The **target** is the model whose quality you want (Qwen-1.5B). The **draft** is a much smaller, faster
+model (Qwen-0.5B). They must use the **same tokenizer**, so their token IDs mean the same thing.
+
+### Speculation length (k)
+How many tokens the draft guesses per round. Too few wastes the opportunity; too many wastes work when an
+early guess is wrong.
+
+### Verification, acceptance rate
+**Verification** is the target model's single forward pass over the draft's guesses. The **acceptance
+rate** is the fraction of guessed tokens the target agrees with. It decides the speed-up.
+
+### Lossless (rejection sampling)
+With greedy decoding, accepting a guess only when the target would have picked the same token gives
+**exactly** the target model's output, just faster. With random sampling, a technique called **rejection
+sampling** keeps the output distribution mathematically identical to the target's. Either way, quality is
+unchanged.
+
+### Prompt-lookup (n-gram) decoding
+A draft-free variant: guess the next tokens by finding the current text earlier in the prompt and copying
+what followed. It works well when answers repeat parts of the input (code edits, summaries).
+
+---
+
+## Stage 7: Rust core (upcoming)
+
+### Rust
+A systems programming language: as fast as C/C++, but its compiler prevents many memory bugs. We'll move
+the per-token hot loop and kernels into Rust.
+
+### FFI, bindings, PyO3
+**FFI** ("foreign function interface") is how one language calls another. **PyO3** is the Rust library
+for building Python modules, so Python can call our Rust code directly.
+
+### Intrinsics
+Functions that map directly to single CPU instructions (like the `_mm256_fmadd_ps` calls in our C++
+kernel). Rust has the same AVX2 intrinsics.
+
+### Thread pool, rayon
+A **thread pool** keeps worker threads alive and hands them tasks, avoiding start-up cost each time.
+**Rayon** is Rust's standard parallelism library, with built-in **work stealing** (see Stage 5).
+
+### Tiling / cache blocking
+Splitting a big matmul into small tiles that fit in the CPU cache, so data is reused while it's still
+close to the CPU instead of being fetched from RAM again. This is how BLAS libraries get their speed.
+
+### Testing against the reference
+The Python engine becomes the known-correct reference. Every Rust kernel must match it within a set
+tolerance, just as Python was checked against Hugging Face in Step 5.
+
+---
+
+## Stage 8: GGUF and 4-bit models (upcoming)
+
+### GGUF
+The single-file model format used by llama.cpp and Ollama. One file holds the weights (often already
+quantized), the tokenizer and the configuration. Supporting it lets us run the huge library of
+models already published in that format.
+
+### 4-bit quantization, packing
+Storing each weight in **4 bits** (16 possible values) = ½ byte. Two weights are **packed** into one byte.
+Memory for a 7B model: float32 28 GB → int8 7 GB → 4-bit ~4 GB, which fits in this laptop's RAM.
+
+### Quantization formats: Q8_0, Q4_0, Q4_K (k-quants)
+llama.cpp's named formats. **Q8_0:** int8 with one scale per block of 32 weights. **Q4_0:** 4-bit with one
+scale per block of 32. **K-quants** (Q4_K, Q5_K, …) use "super-blocks" with scales that are themselves
+quantized, for better accuracy at the same size.
+
+### Zero-point / asymmetric quantization
+Instead of mapping zero to zero (symmetric), store a **minimum** (offset) as well as a scale, so the 16
+available values cover the actual range of the weights more tightly.
+
+### Memory math for bigger models
+Weights RAM ≈ parameters × bits ÷ 8. A 7B model at 4 bits ≈ 3.5–4 GB, plus KV cache. Decode speed ≈
+bandwidth ÷ weight bytes, so on this laptop (≈ 20 GB/s), about 5 tokens/s for a 4 GB model.
