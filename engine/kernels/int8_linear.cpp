@@ -5,8 +5,11 @@
 // Two strategies, chosen by the number of input rows M:
 //   M == 1 (decode): memory-bound. Stream each int8 weight row once, widen to
 //                    float in registers, multiply-add with x. Hand-written AVX2.
-//   M  > 1 (prefill): compute-bound. Convert a cache-sized tile of weight rows
-//                    to float32 and let the optimized BLAS (MKL) do the matmul.
+//   M <= SMALL_M (a few sequences decoding together, short prefills): read each
+//                    int8 weight row once, apply it to all M inputs while it's
+//                    hot in cache (BUILD_LOG Step 21).
+//   M  > SMALL_M (long prefill): compute-bound. Convert a cache-sized tile of
+//                    weight rows to float32 and let the optimized BLAS (MKL) do it.
 
 #include <torch/extension.h>
 #include <ATen/Parallel.h>
@@ -48,9 +51,70 @@ inline float dot_i8_f32(const int8_t* w, const float* x, int64_t K) {
     return sum;
 }
 
+// dot(q_row, x[m]) for MB input rows at once. The int8 -> float conversion of
+// each 8 weights is done once and reused for all MB rows; MB independent
+// accumulators keep the FMA units busy. Templated so the compiler fully
+// unrolls the m-loop and keeps all accumulators in registers (AVX2 has 16).
+template <int MB>
+inline void dot_i8_f32_rows(const int8_t* w, const float* x, int64_t K, float* out) {
+    __m256 acc[MB];
+    for (int m = 0; m < MB; ++m) acc[m] = _mm256_setzero_ps();
+    int64_t k = 0;
+    for (; k + 8 <= K; k += 8) {
+        const __m256 wf = i8x8_to_f32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + k)));
+        for (int m = 0; m < MB; ++m)
+            acc[m] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x + m * K + k), acc[m]);
+    }
+    for (int m = 0; m < MB; ++m) {
+        float sum = hsum(acc[m]);
+        for (int64_t kk = k; kk < K; ++kk) sum += static_cast<float>(w[kk]) * x[m * K + kk];
+        out[m] = sum;
+    }
+}
+
+void dot_rows_dispatch(int mb, const int8_t* w, const float* x, int64_t K, float* out) {
+    switch (mb) {
+        case 1: dot_i8_f32_rows<1>(w, x, K, out); break;
+        case 2: dot_i8_f32_rows<2>(w, x, K, out); break;
+        case 3: dot_i8_f32_rows<3>(w, x, K, out); break;
+        case 4: dot_i8_f32_rows<4>(w, x, K, out); break;
+        case 5: dot_i8_f32_rows<5>(w, x, K, out); break;
+        case 6: dot_i8_f32_rows<6>(w, x, K, out); break;
+        case 7: dot_i8_f32_rows<7>(w, x, K, out); break;
+        default: dot_i8_f32_rows<8>(w, x, K, out); break;
+    }
+}
+
 }  // namespace
 
-torch::Tensor int8_linear(torch::Tensor x, torch::Tensor q, torch::Tensor scale) {
+// Small-M path. Output is computed transposed ([N, M]: contiguous writes per
+// weight row) and transposed back at the end.
+torch::Tensor int8_linear_small(torch::Tensor x, torch::Tensor q, torch::Tensor scale) {
+    x = x.contiguous();
+    const int64_t M = x.size(0), K = x.size(1), N = q.size(0);
+    const int8_t* qp = q.data_ptr<int8_t>();
+    const float* sp = scale.data_ptr<float>();
+    const float* xp = x.data_ptr<float>();
+    auto outT = torch::empty({N, M}, x.options());
+    float* op = outT.data_ptr<float>();
+    at::parallel_for(0, N, 16, [&](int64_t begin, int64_t end) {
+        for (int64_t n = begin; n < end; ++n) {
+            const int8_t* w = qp + n * K;      // K bytes: stays in L1 across row groups
+            float* o = op + n * M;
+            for (int64_t m0 = 0; m0 < M; m0 += 8) {
+                const int mb = static_cast<int>(std::min<int64_t>(8, M - m0));
+                dot_rows_dispatch(mb, w, xp + m0 * K, K, o + m0);
+                for (int j = 0; j < mb; ++j) o[m0 + j] *= sp[n];
+            }
+        }
+    });
+    return outT.t().contiguous();
+}
+
+torch::Tensor int8_linear_tiled(torch::Tensor x, torch::Tensor q, torch::Tensor scale);
+
+torch::Tensor int8_linear(torch::Tensor x, torch::Tensor q, torch::Tensor scale,
+                          int64_t small_m) {
     TORCH_CHECK(x.dim() == 2 && x.scalar_type() == torch::kFloat32, "x must be [M, K] float32");
     TORCH_CHECK(q.dim() == 2 && q.scalar_type() == torch::kInt8, "q must be [N, K] int8");
     TORCH_CHECK(scale.scalar_type() == torch::kFloat32, "scale must be float32");
@@ -77,7 +141,15 @@ torch::Tensor int8_linear(torch::Tensor x, torch::Tensor q, torch::Tensor scale)
         return out;
     }
 
-    // ---- Prefill path: tile-wise dequantize + BLAS.
+    if (M <= small_m) return int8_linear_small(x, q, scale);
+    return int8_linear_tiled(x, q, scale);
+}
+
+// Long-prefill path: tile-wise dequantize + BLAS.
+torch::Tensor int8_linear_tiled(torch::Tensor x, torch::Tensor q, torch::Tensor scale) {
+    const int64_t M = x.size(0), K = x.size(1), N = q.size(0);
+    const int8_t* qp = q.data_ptr<int8_t>();
+    const float* sp = scale.data_ptr<float>();
     // We compute out^T ([N, M]) so each tile's result is a contiguous block of rows.
     constexpr int64_t TILE = 256;
     auto outT = torch::empty({N, M}, x.options());
@@ -101,5 +173,8 @@ torch::Tensor int8_linear(torch::Tensor x, torch::Tensor q, torch::Tensor scale)
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("int8_linear", &int8_linear, "W8A16 linear: x[M,K] f32, q[N,K] i8, scale[N] f32");
+    m.def("int8_linear", &int8_linear, "W8A16 linear: x[M,K] f32, q[N,K] i8, scale[N] f32",
+          py::arg("x"), py::arg("q"), py::arg("scale"), py::arg("small_m") = 16);
+    m.def("int8_linear_small", &int8_linear_small, "small-M path only (for benchmarking)");
+    m.def("int8_linear_tiled", &int8_linear_tiled, "tile + BLAS path only (for benchmarking)");
 }

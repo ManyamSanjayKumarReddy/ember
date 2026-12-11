@@ -33,6 +33,33 @@ def _decode(model: Transformer, n_tokens: int, context: int):
     return time.perf_counter() - t
 
 
+def _decode_batch(model: Transformer, batch: int, n_steps: int, context: int):
+    """B sequences decoding together: one forward_batch per step."""
+    g = torch.Generator().manual_seed(batch)
+    caches = [model.new_cache(context + n_steps + 1) for _ in range(batch)]
+    for c in caches:
+        model.forward(torch.randint(0, model.cfg.vocab_size, (context,), generator=g), c, start=0)
+    toks = [torch.tensor([i]) for i in range(batch)]
+    t = time.perf_counter()
+    for _ in range(n_steps):
+        logits = model.forward_batch([(tok, c, c.length) for tok, c in zip(toks, caches)])
+        toks = [row.argmax().view(1) for row in logits]
+    return time.perf_counter() - t
+
+
+def run_batch(model: Transformer, batches=(1, 2, 4, 8), n_steps=32, repeats=2, log=print):
+    _decode_batch(model, 1, 4, 16)                      # warm-up
+    log("  | users | ms per step | total tok/s | per-user tok/s |")
+    log("  |---|---|---|---|")
+    out = {}
+    for b in batches:
+        secs = min(_decode_batch(model, b, n_steps, 32) for _ in range(repeats))
+        step_ms = secs / n_steps * 1000
+        out[b] = b * n_steps / secs
+        log(f"  | {b} | {step_ms:.1f} | {out[b]:.1f} | {n_steps / secs:.1f} |")
+    return out
+
+
 def run(model: Transformer, prompt_lens=(128, 512, 1024), gen_tokens=128,
         repeats=3, chunk=256, log=print) -> dict:
     gen = torch.Generator().manual_seed(0)

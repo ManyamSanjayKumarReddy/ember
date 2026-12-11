@@ -44,6 +44,14 @@ class GenRequest:
 
 
 class Scheduler:
+    """Continuous batching loop (BUILD_LOG Stage 5).
+
+    The worker thread owns the engine. Each iteration it admits newly arrived
+    requests, marks ones whose client disconnected, and runs one engine step,
+    which advances *every* active request by one forward pass. Requests join
+    and leave between steps, so a new request never waits for others to finish.
+    """
+
     def __init__(self, engine: Engine):
         self.engine = engine
         self.queue: queue.Queue[GenRequest] = queue.Queue()
@@ -54,19 +62,46 @@ class Scheduler:
         self.queue.put(req)
         return req
 
-    def _worker(self):
-        while True:
-            req = self.queue.get()
-            if req.cancelled:
-                continue
-            try:
-                for chunk in self.engine.generate(req.prompt_ids, req.params):
-                    if req.cancelled:
-                        break
-                    req.emit(chunk)
-            except Exception as e:  # report errors to the waiting client
-                req.emit(e)
+    def _admit(self, req: GenRequest):
+        if req.cancelled:
+            return
+        def on_chunk(chunk: Chunk, req=req):
+            req.emit(chunk)
+            if chunk.finish_reason:
+                req.emit(_DONE)
+        try:
+            seq = self.engine.new_sequence(req.prompt_ids, req.params, on_chunk=on_chunk)
+        except ValueError as e:              # e.g. prompt too long
+            req.emit(e)
             req.emit(_DONE)
+            return
+        seq.owner = req
+        self.engine.submit(seq)
+
+    def _worker(self):
+        eng = self.engine
+        while True:
+            if not eng.has_work():
+                self._admit(self.queue.get())        # idle: sleep until a request comes
+            while True:                              # admit everything that has arrived
+                try:
+                    self._admit(self.queue.get_nowait())
+                except queue.Empty:
+                    break
+            for seq in eng.running + eng.waiting:    # clients that went away
+                if seq.owner is not None and seq.owner.cancelled:
+                    seq.cancelled = True
+            try:
+                eng.step()
+            except Exception as e:                   # report to every affected client
+                for seq in eng.abort_all():
+                    if seq.owner is not None:
+                        seq.owner.emit(e)
+                        seq.owner.emit(_DONE)
+
+    @property
+    def active(self) -> int:
+        return len(self.engine.running)
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +233,8 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
     @app.get("/health")
     async def health():
         pc = engine.prefix_cache
-        return {"status": "ok", "model": engine.name, "queued": sched.queue.qsize(),
+        return {"status": "ok", "model": engine.name, "running": sched.active,
+                "waiting": len(engine.waiting) + sched.queue.qsize(),
                 "prefix_cache": {"entries": len(pc.entries), "mb": round(pc.nbytes() / 2**20, 1),
                                  "hits": pc.hits, "lookups": pc.lookups}}
 

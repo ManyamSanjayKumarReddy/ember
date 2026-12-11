@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 QUANT_MODES = ("none", "int8")  # int8 = W8A16 (weights int8, math in float32)
+SMALL_M = 16   # up to this many rows use the small-batch kernel (measured: BUILD_LOG Step 21)
 
 
 def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -41,14 +42,9 @@ class Int8Linear:
         from .kernels import ops
         shape, dtype = x.shape, x.dtype
         x = x.reshape(-1, shape[-1]).float()
-        if x.shape[0] == 1:   # decode: the hot path, keep it as short as possible
-            return ops().int8_linear(x, self.q, self.scale).reshape(*shape[:-1], -1).to(dtype)
-        if x.shape[0] <= 4:
-            # Few rows: the streaming (decode) kernel, once per row, beats the tile path.
-            out = torch.cat([ops().int8_linear(row, self.q, self.scale)
-                             for row in x.split(1)])
-        else:
-            out = ops().int8_linear(x, self.q, self.scale)
+        # The C++ side picks the path from the number of rows M: a streaming
+        # kernel for M=1, a small-batch kernel for M <= SMALL_M, tile+BLAS above.
+        out = ops().int8_linear(x, self.q, self.scale, SMALL_M)
         return out.reshape(*shape[:-1], -1).to(dtype)
 
 

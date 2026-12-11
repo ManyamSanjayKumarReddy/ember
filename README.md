@@ -51,9 +51,10 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/model.py` | **The transformer**: RMSNorm, RoPE, grouped-query attention, KV cache, SwiGLU MLP |
 | `engine/tokenizer.py` | Chat templates (Jinja) and streaming UTF-8-safe detokenization |
 | `engine/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
-| `engine/engine.py` | The generation loop: chunked prefill, then token-by-token decode |
+| `engine/engine.py` | **Continuous batching** scheduler: `step()` advances all requests in one forward pass |
+| `engine/batch.py` | One request's state machine: prefill → decode → finished; sampling, stop strings, streaming |
 | `engine/prefix_cache.py` | **Prefix caching**: reuse KV caches across chat turns and requests |
-| `engine/server.py` | OpenAI-compatible API, a scheduler thread, SSE streaming, cancellation |
+| `engine/server.py` | OpenAI-compatible API, batching worker loop, SSE streaming, cancellation |
 | `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
@@ -61,6 +62,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/__main__.py` | The CLI |
 | `tests/test_correctness.py` | Comparing against the reference implementation (and int8 vs float32) |
 | `tests/test_prefix_cache.py` | Prefix cache: identical output, branching, cancellation, eviction |
+| `tests/test_batching.py` | Batched vs one-at-a-time give identical text; slots; cancellation |
 | `experiments/` | One-off experiments referenced from the build log |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -78,6 +80,11 @@ Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Step
 however long the conversation gets. Without the cache it grew to 16.6 s by turn 6
 (9.4× less waiting over a 6-turn chat; BUILD_LOG Step 19). The API reports reused tokens in
 `usage.prompt_tokens_details.cached_tokens`.
+
+**Several users at once** (continuous batching, Qwen2.5-1.5B int8): 8 simultaneous streams get
+32 tok/s in total (3.1× one stream). 4 requests arriving together all finish in 13.7 s instead of 28.5 s,
+and the last user's first word arrives after 3.2 s instead of 22.3 s (BUILD_LOG Step 24).
+`python -m engine bench --quant int8 --batch 1,2,4,8` measures your machine.
 Measure your own machine with `python -m engine bench --quant none,int8`.
 
 ## Roadmap
@@ -86,7 +93,7 @@ Measure your own machine with `python -m engine bench --quant none,int8`.
 - [x] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
 - [x] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
 - [x] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
-- [ ] **Stage 5:** Continuous batching + paged KV cache: serve several requests at once
+- [x] **Stage 5:** Continuous batching: serve several requests at once (paged KV deferred: not needed at this scale)
 - [ ] **Stage 6:** Speculative decoding: a small model drafts, the big model verifies
 - [ ] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights

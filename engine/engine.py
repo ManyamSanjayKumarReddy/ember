@@ -1,4 +1,6 @@
-"""The generation loop: prefill the prompt, then decode one token at a time.
+"""The engine: loads a model and runs requests with continuous batching.
+
+Each request's prompt is prefilled, then it decodes one token per step:
 
     prompt ids ──► PREFILL (many tokens per forward pass, fills KV cache)
                        │
@@ -10,21 +12,24 @@
 Prefill is compute-bound (big matrix x matrix multiplies, fast per token).
 Decode is memory-bound (every token re-reads all weights from RAM), which is
 why "tokens per second" during decode is roughly RAM bandwidth / model size.
+
+Continuous batching (Stage 5): `step()` advances *all* running requests with a
+single forward pass, so the weights are read once per step for everyone.
+Requests join and leave between steps. Per-request state is in batch.py.
 """
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
 import torch
 
+from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
 from .model import Transformer
 from .prefix_cache import PrefixCache
-from .sampler import Sampler, SamplingParams
-from .tokenizer import StreamDecoder, Tokenizer
+from .sampler import SamplingParams
+from .tokenizer import Tokenizer
 
 
 
@@ -58,45 +63,11 @@ DEFAULT_THREADS = detect_threads()
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
 
-@dataclass
-class GenerationStats:
-    prompt_tokens: int = 0
-    cached_tokens: int = 0         # prompt tokens reused from the prefix cache
-    completion_tokens: int = 0
-    prefill_seconds: float = 0.0   # = time to first token (minus sampling, ~0)
-    decode_seconds: float = 0.0
-
-    @property
-    def prefill_tps(self) -> float:
-        computed = self.prompt_tokens - self.cached_tokens
-        return computed / self.prefill_seconds if self.prefill_seconds else 0.0
-
-    @property
-    def decode_tps(self) -> float:
-        # The first completion token comes from prefill, so decode produced n-1.
-        n = self.completion_tokens - 1
-        return n / self.decode_seconds if self.decode_seconds and n > 0 else 0.0
-
-    def summary(self) -> str:
-        cached = f" ({self.cached_tokens} cached)" if self.cached_tokens else ""
-        return (f"prompt {self.prompt_tokens} tok{cached} @ {self.prefill_tps:.1f} tok/s "
-                f"(TTFT {self.prefill_seconds * 1000:.0f} ms) | "
-                f"output {self.completion_tokens} tok @ {self.decode_tps:.1f} tok/s")
-
-
-@dataclass
-class Chunk:
-    text: str                           # new text since the previous chunk (may be "")
-    token_id: int | None = None
-    finish_reason: str | None = None    # set on the final chunk: "stop" or "length"
-    stats: GenerationStats | None = None
-
-
 class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
                  prefill_chunk: int = 256, quant: str = "none",
-                 prefix_cache_mb: int = 512):
+                 prefix_cache_mb: int = 512, max_batch: int = 8):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -104,7 +75,10 @@ class Engine:
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
                                        quant=quant)
         self.cfg = self.model.cfg
+        # Max tokens processed per step (decode tokens + prompt chunks).
         self.prefill_chunk = prefill_chunk
+        # Max sequences running at once; more wait in `self.waiting`.
+        self.max_batch = max_batch
         # Keeps KV caches of finished requests so a prompt that starts the same
         # way (e.g. the next chat turn) skips recomputing that part. 0 = off.
         self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024)
@@ -115,81 +89,104 @@ class Engine:
             stop_ids.add(eos)
         self.stop_ids = stop_ids
 
+        self.waiting: list[Sequence] = []   # submitted, no KV cache yet
+        self.running: list[Sequence] = []   # prefilling or decoding
+
     @property
     def max_seq(self) -> int:
         return self.model.max_seq
 
-    # ------------------------------------------------------------------
+    # ------------------------------------------------- continuous batching
+    def new_sequence(self, prompt_ids: list[int], params: SamplingParams,
+                     on_chunk=None) -> Sequence:
+        return Sequence(prompt_ids, params, tokenizer=self.tokenizer, stop_ids=self.stop_ids,
+                        max_seq=self.max_seq, on_chunk=on_chunk)
+
+    def submit(self, seq: Sequence) -> None:
+        self.waiting.append(seq)
+
+    def has_work(self) -> bool:
+        return bool(self.running or self.waiting)
+
+    def _admit(self) -> None:
+        while self.waiting and len(self.running) < self.max_batch:
+            seq = self.waiting.pop(0)
+            if seq.cancelled:
+                continue
+            # A KV cache with room for this request, possibly already holding a
+            # prefix of its prompt from an earlier request (Stage 4).
+            seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
+            seq.computed = seq.stats.cached_tokens = reused
+            self.running.append(seq)
+
+    def _retire(self, seq: Sequence) -> None:
+        self.running.remove(seq)
+        # cached_tokens() is exactly what the cache holds, so the stored entry is
+        # consistent even if the request was cancelled midway.
+        self.prefix_cache.release(seq.cache, seq.cached_tokens())
+
+    def _cleanup(self) -> None:
+        for seq in [s for s in self.running if s.done or s.cancelled]:
+            self._retire(seq)
+        self.waiting = [s for s in self.waiting if not s.cancelled]
+
+    def abort_all(self) -> list[Sequence]:
+        """Drop every request (used after an error). Returns the dropped sequences."""
+        dropped = self.running + self.waiting
+        for seq in dropped:
+            seq.cancelled = True
+        self._cleanup()
+        return dropped
+
+    def step(self) -> bool:
+        """One iteration: every running sequence advances by one forward pass.
+
+        Decoding sequences contribute 1 token each; the rest of the token
+        budget goes to prompt chunks of prefilling sequences, oldest first.
+        Returns False if there was nothing to do.
+        """
+        self._cleanup()
+        self._admit()
+        if not self.running:
+            return False
+
+        batch: list[tuple[Sequence, list[int]]] = []
+        budget = self.prefill_chunk
+        for seq in self.running:
+            if not seq.prefilling:
+                batch.append((seq, seq.next_tokens(1)))
+                budget -= 1
+        budget = max(budget, 16)   # always make some progress on waiting prompts
+        for seq in self.running:
+            if seq.prefilling and budget > 0:
+                tokens = seq.next_tokens(budget)
+                batch.append((seq, tokens))
+                budget -= len(tokens)
+
+        logits = self.model.forward_batch(
+            [(torch.tensor(tokens), seq.cache, seq.computed) for seq, tokens in batch])
+        for (seq, tokens), row in zip(batch, logits):
+            seq.advance(len(tokens), row)
+        self._cleanup()
+        return True
+
+    # ------------------------------------------------ single-request API
     def generate(self, prompt_ids: list[int], params: SamplingParams) -> Iterator[Chunk]:
-        if not prompt_ids:
-            raise ValueError("Prompt is empty")
-        if len(prompt_ids) >= self.max_seq:
-            raise ValueError(f"Prompt has {len(prompt_ids)} tokens; the limit is {self.max_seq - 1}")
-        max_new = min(params.max_tokens, self.max_seq - len(prompt_ids))
-
-        # Get a KV cache with room for this request, possibly already holding a
-        # prefix of this prompt from an earlier request (Stage 4).
-        t0 = time.perf_counter()
-        cache, reused = self.prefix_cache.acquire(prompt_ids, len(prompt_ids) + max_new)
-        history = list(prompt_ids)
+        """Generate for one prompt, streaming chunks. Runs the same scheduler as
+        the server (a batch of one, unless other sequences are also submitted)."""
+        seq = self.new_sequence(prompt_ids, params)
+        self.submit(seq)
         try:
-            yield from self._run(prompt_ids, params, cache, reused, max_new, history, t0)
+            while not seq.done:
+                self.step()
+                yield from seq.drain()
+            yield from seq.drain()
         finally:
-            # Runs on normal finish, on error, and when the consumer stops early
-            # (e.g. the HTTP client disconnected). history[:cache.length] is exactly
-            # what the cache holds, so the entry is always consistent.
-            self.prefix_cache.release(cache, history[:cache.length])
+            # Consumer stopped early (Ctrl-C, closed generator): free the slot now.
+            if not seq.done:
+                seq.cancelled = True
+                self._cleanup()
 
-    def _run(self, prompt_ids, params, cache, reused, max_new, history, t0) -> Iterator[Chunk]:
-        sampler = Sampler(params)
-        decoder = StreamDecoder(self.tokenizer)
-        stats = GenerationStats(prompt_tokens=len(prompt_ids), cached_tokens=reused)
-
-        # ---- Prefill the part of the prompt that isn't cached yet, in chunks so a
-        # long prompt doesn't need one gigantic [T x T] attention score matrix.
-        tokens = torch.tensor(prompt_ids, dtype=torch.long)
-        for s in range(reused, len(prompt_ids), self.prefill_chunk):
-            logits = self.model.forward(tokens[s:s + self.prefill_chunk], cache, start=s)
-        next_id = sampler(logits[-1], history)
-        stats.prefill_seconds = time.perf_counter() - t0
-
-        # ---- Decode loop.
-        text, sent = "", 0          # all text generated / how much was yielded
-        stops = [s for s in params.stop if s]
-        hold = max((len(s) for s in stops), default=1) - 1
-        finish = "length"
-        t1 = time.perf_counter()
-        while True:
-            if next_id in self.stop_ids:
-                finish = "stop"
-                break
-            stats.completion_tokens += 1
-            history.append(next_id)
-            text += decoder.push(next_id)
-
-            # Stop strings: if one appears, cut the text right before it.
-            if stops:
-                window = max(0, sent - hold)
-                hits = [i for i in (text.find(s, window) for s in stops) if i != -1]
-                if hits:
-                    text = text[:min(hits)]
-                    finish = "stop"
-                    break
-            # Hold back the last few characters: they might be the start of a stop string.
-            safe = len(text) - hold if stops else len(text)
-            if safe > sent:
-                yield Chunk(text[sent:safe], token_id=next_id)
-                sent = safe
-
-            if stats.completion_tokens >= max_new:
-                break
-            logits = self.model.forward(torch.tensor([next_id]), cache, start=cache.length)
-            next_id = sampler(logits[-1], history)
-
-        stats.decode_seconds = time.perf_counter() - t1
-        yield Chunk(text[sent:], finish_reason=finish, stats=stats)
-
-    # Convenience wrappers ------------------------------------------------
     def chat(self, messages: list[dict], params: SamplingParams) -> Iterator[Chunk]:
         return self.generate(self.tokenizer.encode_chat(messages), params)
 

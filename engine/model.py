@@ -243,25 +243,43 @@ class Transformer:
 
     # ------------------------------------------------------------- attention
     def _attention(self, x: torch.Tensor, L: LayerWeights, layer_idx: int,
-                   cache: KVCache, start: int) -> torch.Tensor:
+                   seqs: list, lens: list[int], cos: torch.Tensor,
+                   sin: torch.Tensor) -> torch.Tensor:
+        """x holds the new tokens of *all* sequences, stacked: [sum(lens), d]."""
         cfg = self.cfg
-        T = x.shape[0]
+        N = x.shape[0]
         H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
-        G = H // KVH
 
-        # Project the input into queries, keys and values (one fused matmul).
+        # Project every token of every sequence at once (one fused matmul):
+        # this is where batching pays off, since the weights are read once.
         q, k, v = linear(x, L.wqkv, L.bqkv).split([H * D, KVH * D, KVH * D], dim=-1)
-        q = q.reshape(T, H, D)
-        k = k.reshape(T, KVH, D)
-        v = v.reshape(T, KVH, D)
+        q = q.reshape(N, H, D)
+        k = k.reshape(N, KVH, D)
+        v = v.reshape(N, KVH, D)
 
         if L.q_norm is not None:  # Qwen3
             q = rms_norm(q, L.q_norm, cfg.rms_norm_eps)
             k = rms_norm(k, L.k_norm, cfg.rms_norm_eps)
 
-        # Encode positions start .. start+T-1 into q and k.
-        cos, sin = self.rope_cos[start:start + T], self.rope_sin[start:start + T]
+        # Encode each token's own position into its q and k.
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+
+        # Attention itself is per sequence: each has its own cache and length.
+        outs, off = [], 0
+        for (_, cache, start), T in zip(seqs, lens):
+            outs.append(self._attend(q[off:off + T], k[off:off + T], v[off:off + T],
+                                     layer_idx, cache, start))
+            off += T
+        out = outs[0] if len(outs) == 1 else torch.cat(outs)
+        return linear(out, L.wo)
+
+    def _attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                layer_idx: int, cache: KVCache, start: int) -> torch.Tensor:
+        """Attention for one sequence's T new tokens at positions start..start+T-1."""
+        cfg = self.cfg
+        T = q.shape[0]
+        H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        G = H // KVH
 
         # Save this step's keys/values, then read back everything seen so far.
         S = start + T
@@ -273,7 +291,7 @@ class Transformer:
         # Grouped-Query Attention: query heads h = kv*G + g share KV head kv.
         # Reshape queries into [KVH, G, T, D] so one KV head serves its G queries
         # by broadcasting (no copying of K/V).
-        q = q.view(T, KVH, G, D).permute(1, 2, 0, 3)        # [KVH, G, T, D]
+        q = q.reshape(T, KVH, G, D).permute(1, 2, 0, 3)     # [KVH, G, T, D]
         keys = keys.permute(1, 0, 2).unsqueeze(1)           # [KVH, 1, S, D]
         values = values.permute(1, 0, 2).unsqueeze(1)       # [KVH, 1, S, D]
 
@@ -288,10 +306,9 @@ class Transformer:
             k_pos = torch.arange(S).unsqueeze(0)            # [1, S]
             scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
 
-        probs = torch.softmax(scores.float(), dim=-1).to(x.dtype)
+        probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
         out = probs @ values                                # [KVH, G, T, D]
-        out = out.permute(2, 0, 1, 3).reshape(T, H * D)    # back to [T, H*D]
-        return linear(out, L.wo)
+        return out.permute(2, 0, 1, 3).reshape(T, H * D)   # back to [T, H*D]
 
     # ------------------------------------------------------------------- MLP
     @staticmethod
@@ -304,23 +321,51 @@ class Transformer:
     @torch.inference_mode()
     def forward(self, tokens: torch.Tensor, cache: KVCache, start: int,
                 all_logits: bool = False) -> torch.Tensor:
-        """Run T new tokens (at positions start..start+T-1) through the model.
+        """Run T new tokens (at positions start..start+T-1) of one sequence.
 
         Returns float32 logits: [T, V] if all_logits else [1, V] (just the last
         token, which is all generation needs; this skips a big matmul).
         """
-        T = tokens.shape[0]
-        if start + T > cache.max_seq:
-            raise ValueError(f"Context full: {start + T} > {cache.max_seq} tokens")
+        return self.forward_batch([(tokens, cache, start)], all_logits=all_logits)
 
-        x = self.embed[tokens].to(self.dtype)               # [T, d]
+    @torch.inference_mode()
+    def forward_batch(self, seqs: list[tuple[torch.Tensor, KVCache, int]],
+                      all_logits: bool = False) -> torch.Tensor:
+        """Run new tokens of several sequences together (continuous batching).
+
+        seqs: (tokens [T_i], that sequence's KV cache, position of its first new token).
+        Sequences may be at different stages: one prefilling a 200-token chunk
+        while others decode a single token each.
+
+        Returns float32 logits for the last new token of each sequence: [len(seqs), V].
+        With all_logits (single sequence only): logits for every token, [T, V].
+        """
+        lens = [len(t) for t, _, _ in seqs]
+        for (_, cache, start), T in zip(seqs, lens):
+            if start + T > cache.max_seq:
+                raise ValueError(f"Context full: {start + T} > {cache.max_seq} tokens")
+
+        tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
+        if len(seqs) == 1:
+            s0 = seqs[0][2]
+            cos, sin = self.rope_cos[s0:s0 + lens[0]], self.rope_sin[s0:s0 + lens[0]]
+        else:
+            positions = torch.cat([torch.arange(s, s + T) for (_, _, s), T in zip(seqs, lens)])
+            cos, sin = self.rope_cos[positions], self.rope_sin[positions]
+
+        x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
         eps = self.cfg.rms_norm_eps
         for i, L in enumerate(self.layers):
-            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, cache, start)
+            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
-        cache.length = start + T
+        for (_, cache, start), T in zip(seqs, lens):
+            cache.length = start + T
 
-        if not all_logits:
-            x = x[-1:]
+        if all_logits:
+            assert len(seqs) == 1, "all_logits is only supported for a single sequence"
+        else:
+            # Row index of each sequence's last token in the stacked matrix.
+            last = torch.tensor(lens).cumsum(0) - 1
+            x = x[last]
         x = rms_norm(x, self.final_norm, eps)
-        return linear(x, self.lm_head).float()              # [T or 1, V]
+        return linear(x, self.lm_head).float()

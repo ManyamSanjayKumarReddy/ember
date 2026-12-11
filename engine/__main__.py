@@ -41,6 +41,8 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
+    ap.add_argument("--max-batch", type=int, default=8,
+                    help="max requests processed together (continuous batching)")
     ap.add_argument("--temperature", type=float)
     ap.add_argument("--top-k", type=int)
     ap.add_argument("--top-p", type=float)
@@ -55,7 +57,8 @@ def build(args):
     from .engine import Engine
     print(f"Loading {args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
-                 quant=args.quant, prefix_cache_mb=args.prefix_cache_mb)
+                 quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
+                 max_batch=args.max_batch)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -146,8 +149,12 @@ def cmd_bench(args):
                                          quant=quant)
                 print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
                       f"dtype={dtype} quant={quant} threads={threads}")
-                bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens,
-                          repeats=args.repeats)
+                if args.batch:
+                    bench.run_batch(model, [int(b) for b in args.batch.split(",")],
+                                    n_steps=args.gen_tokens, repeats=args.repeats)
+                else:
+                    bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens,
+                              repeats=args.repeats)
                 del model
 
 
@@ -201,6 +208,8 @@ def main(argv=None):
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-seq", type=int, default=4096)
     p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--batch", default=None,
+                   help="comma list of user counts, e.g. 1,2,4,8: decode throughput when batched")
     p.set_defaults(func=cmd_bench)
 
     p = sub.add_parser("ppl", help="perplexity on a text file (accuracy check)")
