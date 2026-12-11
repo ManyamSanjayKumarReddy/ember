@@ -53,7 +53,38 @@ def test_kv_cache_matches_full_pass():
     assert diff < 1e-3, diff
 
 
+def test_int8_close_to_float32():
+    """Int8 can't match exactly, but must stay very close (BUILD_LOG Steps 13-15).
+
+    Measured on 512 tokens: on a short prompt, a single near-tie flipping its
+    top-1 choice swings the percentage a lot (that's what happened with 12 tokens).
+    """
+    from tokenizers import Tokenizer
+    text = (ROOT / "docs/BUILD_LOG.md").read_text()      # any real text in the repo
+    tokens = torch.tensor(Tokenizer.from_file(f"{MODEL}/tokenizer.json").encode(text).ids[:512])
+    f32 = Transformer.load(MODEL, max_seq=600)
+    a = f32.forward(tokens, f32.new_cache(), start=0, all_logits=True)
+    del f32
+    i8 = Transformer.load(MODEL, max_seq=600, quant="int8")
+    b = i8.forward(tokens, i8.new_cache(), start=0, all_logits=True)
+    agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item()
+    # KL divergence: how different the two probability distributions are (0 = same).
+    kl = (a.softmax(-1) * (a.log_softmax(-1) - b.log_softmax(-1))).sum(-1).mean().item()
+
+    # The decode path (M=1 kernel, via the KV cache) must equal the prefill path.
+    c = i8.new_cache()
+    i8.forward(tokens[:-1], c, start=0)
+    last = i8.forward(tokens[-1:], c, start=len(tokens) - 1)
+    step_diff = (last[0] - b[-1]).abs().max().item()
+    print(f"int8 vs float32: top-1 agreement {agree:.1%}, KL {kl:.4f}, "
+          f"decode-vs-prefill diff {step_diff:.1e}")
+    assert agree >= 0.93, agree
+    assert kl < 0.01, kl
+    assert step_diff < 1e-2, step_diff
+
+
 if __name__ == "__main__":
     test_logits_match_reference()
     test_kv_cache_matches_full_pass()
+    test_int8_close_to_float32()
     print("OK")

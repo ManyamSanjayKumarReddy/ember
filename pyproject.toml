@@ -10,6 +10,7 @@ dependencies = [
     "jinja2",
     "fastapi",
     "uvicorn",
+    "ninja",  # builds the C++ kernel on first use
 ]
 
 [project.optional-dependencies]

@@ -25,7 +25,34 @@ from .model import Transformer
 from .sampler import Sampler, SamplingParams
 from .tokenizer import StreamDecoder, Tokenizer
 
-DEFAULT_THREADS = 4
+
+
+def detect_threads() -> int:
+    """One thread per *performance* core.
+
+    Measured in BUILD_LOG Steps 10 and 16: work is split evenly between threads,
+    so every layer waits for the slowest one. On hybrid Intel CPUs (P-cores +
+    E-cores) adding slow E-cores or hyper-threads makes decode *slower*.
+    We count physical cores running at the highest max frequency.
+    """
+    import os
+    from pathlib import Path
+    cores: dict[tuple, int] = {}
+    for cpu in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):
+        try:
+            freq = int((cpu / "cpufreq/cpuinfo_max_freq").read_text())
+            pkg = (cpu / "topology/physical_package_id").read_text().strip()
+            core = (cpu / "topology/core_id").read_text().strip()
+        except (OSError, ValueError):
+            continue
+        cores[(pkg, core)] = freq
+    if not cores:                       # not Linux, or no cpufreq info
+        return max(1, (os.cpu_count() or 2) // 2)
+    top = max(cores.values())
+    return sum(1 for f in cores.values() if f >= top * 0.95)
+
+
+DEFAULT_THREADS = detect_threads()
 
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
@@ -64,14 +91,13 @@ class Chunk:
 class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
-                 prefill_chunk: int = 256):
-        # Measured in BUILD_LOG Step 10: decode saturates RAM bandwidth with few
-        # threads, and using all 12 (incl. hyper-threads + E-cores) halves decode speed.
+                 prefill_chunk: int = 256, quant: str = "none"):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
         self.tokenizer = Tokenizer(model_dir)
-        self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq)
+        self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
+                                       quant=quant)
         self.cfg = self.model.cfg
         self.prefill_chunk = prefill_chunk
 

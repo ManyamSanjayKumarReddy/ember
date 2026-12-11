@@ -25,8 +25,10 @@ python -m engine serve                            # API at http://127.0.0.1:8000
 python tests/test_correctness.py                  # check against Hugging Face
 ```
 
-Use `--model models/<dir>` to pick a model (or set `ENGINE_MODEL`), `--temperature 0`
-for deterministic output, and `--help` on any command for all options.
+Use `--model models/<dir>` to pick a model (or set `ENGINE_MODEL`), `--quant int8` for
+1-byte weights (about ¼ of the RAM, 2–3× faster generation, ~0.1% accuracy cost),
+`--temperature 0` for deterministic output, and `--help` on any command for all options.
+The int8 kernel is C++, compiled automatically on first use (~15 s; needs `g++` and `ninja`).
 
 ### Using the API
 
@@ -51,26 +53,30 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
 | `engine/engine.py` | The generation loop: chunked prefill, then token-by-token decode |
 | `engine/server.py` | OpenAI-compatible API, a scheduler thread, SSE streaming, cancellation |
+| `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
+| `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
+| `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/__main__.py` | The CLI |
-| `tests/test_correctness.py` | Comparing against the reference implementation |
+| `tests/test_correctness.py` | Comparing against the reference implementation (and int8 vs float32) |
+| `experiments/` | One-off experiments referenced from the build log |
 
-## Current speed (i5-1334U laptop, CPU, 4 threads)
+## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
 
-| Model | dtype | Prefill | Decode |
-|---|---|---|---|
-| SmolLM2-135M | float32 | ~650 tok/s | ~20 tok/s |
-| Qwen2.5-0.5B | float32 | ~200 tok/s | ~9 tok/s |
-| Qwen2.5-0.5B | bfloat16 | ~50 tok/s | ~15 tok/s |
+| Model | Weights | RAM | Prefill | Decode | Perplexity |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B | float32 | 1.98 GB | ~200 tok/s | ~10 tok/s | 18.88 |
+| Qwen2.5-0.5B | **int8** | **0.63 GB** | ~200 tok/s | **~30 tok/s** | 18.89 |
+| SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
 
-Decode is limited by RAM bandwidth (~21 GB/s on this laptop): see BUILD_LOG Step 10.
-Measure your own machine with `python -m engine bench`.
+Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16.
+Measure your own machine with `python -m engine bench --quant none,int8`.
 
 ## Roadmap
 
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
 - [x] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
-- [ ] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
+- [x] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
 - [ ] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [ ] **Stage 5:** Continuous batching + paged KV cache: serve several requests at once
 - [ ] **Stage 6:** Speculative decoding: a small model drafts, the big model verifies

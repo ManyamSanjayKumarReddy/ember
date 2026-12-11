@@ -3,7 +3,8 @@
     python -m engine chat  [--model DIR]            interactive chat
     python -m engine run   "prompt" [--raw]         one-shot generation
     python -m engine serve [--port 8000]            OpenAI-compatible API server
-    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8]
+    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8]
+    python -m engine ppl   [--quant none,int8]      accuracy check (perplexity)
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ def model_default_params(model_dir: str):
 def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
+    ap.add_argument("--quant", default="none", choices=["none", "int8"],
+                    help="int8 = 1-byte weights (4x less RAM, faster decode)")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--temperature", type=float)
@@ -49,7 +52,8 @@ def add_common(ap: argparse.ArgumentParser):
 def build(args):
     from .engine import Engine
     print(f"Loading {args.model} ...", file=sys.stderr)
-    eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads)
+    eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
+                 quant=args.quant)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -133,13 +137,35 @@ def cmd_bench(args):
     lens = tuple(int(x) for x in args.prompt_lens.split(","))
     for dtype in args.dtype.split(","):
         from .engine import DEFAULT_THREADS
-        for threads in (args.threads or str(DEFAULT_THREADS)).split(","):
-            torch.set_num_threads(int(threads))
-            model = Transformer.load(args.model, dtype=DTYPES[dtype], max_seq=args.max_seq)
-            print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
-                  f"dtype={dtype} threads={threads}")
-            bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens, repeats=args.repeats)
-            del model
+        for quant in args.quant.split(","):
+            for threads in (args.threads or str(DEFAULT_THREADS)).split(","):
+                torch.set_num_threads(int(threads))
+                model = Transformer.load(args.model, dtype=DTYPES[dtype], max_seq=args.max_seq,
+                                         quant=quant)
+                print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
+                      f"dtype={dtype} quant={quant} threads={threads}")
+                bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens,
+                          repeats=args.repeats)
+                del model
+
+
+def cmd_ppl(args):
+    import torch
+    from .engine import DEFAULT_THREADS, DTYPES
+    from .evaluate import perplexity
+    from .model import Transformer
+    from .tokenizer import Tokenizer
+    torch.set_num_threads(DEFAULT_THREADS)
+    ids = Tokenizer(args.model).encode(Path(args.text).read_text(), add_special_tokens=False)
+    ids = ids[:args.max_tokens]
+    for quant in args.quant.split(","):
+        model = Transformer.load(args.model, dtype=DTYPES[args.dtype], max_seq=args.window,
+                                 quant=quant)
+        r = perplexity(model, ids, window=args.window)
+        print(f"{Path(args.model).name} dtype={args.dtype} quant={quant}: "
+              f"perplexity {r['ppl']:.3f} over {r['tokens']} tokens "
+              f"(weights {model.weight_bytes() / 1e9:.2f} GB)")
+        del model
 
 
 def main(argv=None):
@@ -172,7 +198,17 @@ def main(argv=None):
     p.add_argument("--gen-tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-seq", type=int, default=4096)
+    p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
     p.set_defaults(func=cmd_bench)
+
+    p = sub.add_parser("ppl", help="perplexity on a text file (accuracy check)")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--text", default=str(ROOT / "data/eval.txt"))
+    p.add_argument("--dtype", default="float32")
+    p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--window", type=int, default=512)
+    p.add_argument("--max-tokens", type=int, default=8192)
+    p.set_defaults(func=cmd_ppl)
 
     args = ap.parse_args(argv)
     args.func(args)

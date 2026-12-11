@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .config import ModelConfig
+from .quant import Int8Embedding, Int8Linear, fuse, linear
 
 
 # ----------------------------------------------------------------------------
@@ -105,19 +106,16 @@ class KVCache:
 # ----------------------------------------------------------------------------
 @dataclass
 class LayerWeights:
+    # Q, K and V projections stacked into one matrix (and gate + up likewise), so
+    # each needs a single matmul call instead of several (BUILD_LOG Step 15).
     attn_norm: torch.Tensor
-    wq: torch.Tensor
-    wk: torch.Tensor
-    wv: torch.Tensor
+    wqkv: torch.Tensor            # [(H + 2*KVH) * D, d]
+    bqkv: torch.Tensor | None
     wo: torch.Tensor
-    bq: torch.Tensor | None
-    bk: torch.Tensor | None
-    bv: torch.Tensor | None
     q_norm: torch.Tensor | None
     k_norm: torch.Tensor | None
     mlp_norm: torch.Tensor
-    w_gate: torch.Tensor
-    w_up: torch.Tensor
+    w_gate_up: torch.Tensor       # [2 * intermediate, d]: gate rows, then up rows
     w_down: torch.Tensor
 
 
@@ -138,26 +136,24 @@ class Transformer:
         self.layers: list[LayerWeights] = []
         for i in range(cfg.n_layers):
             p = f"model.layers.{i}."
+            a = p + "self_attn."
+            biases = [opt(a + n + "_proj.bias") for n in "qkv"]
             self.layers.append(LayerWeights(
                 attn_norm=w(p + "input_layernorm.weight"),
-                wq=w(p + "self_attn.q_proj.weight"),
-                wk=w(p + "self_attn.k_proj.weight"),
-                wv=w(p + "self_attn.v_proj.weight"),
-                wo=w(p + "self_attn.o_proj.weight"),
-                bq=opt(p + "self_attn.q_proj.bias"),
-                bk=opt(p + "self_attn.k_proj.bias"),
-                bv=opt(p + "self_attn.v_proj.bias"),
-                q_norm=opt(p + "self_attn.q_norm.weight"),
-                k_norm=opt(p + "self_attn.k_norm.weight"),
+                wqkv=fuse([w(a + "q_proj.weight"), w(a + "k_proj.weight"), w(a + "v_proj.weight")]),
+                bqkv=torch.cat(biases) if biases[0] is not None else None,
+                wo=w(a + "o_proj.weight"),
+                q_norm=opt(a + "q_norm.weight"),
+                k_norm=opt(a + "k_norm.weight"),
                 mlp_norm=w(p + "post_attention_layernorm.weight"),
-                w_gate=w(p + "mlp.gate_proj.weight"),
-                w_up=w(p + "mlp.up_proj.weight"),
+                w_gate_up=fuse([w(p + "mlp.gate_proj.weight"), w(p + "mlp.up_proj.weight")]),
                 w_down=w(p + "mlp.down_proj.weight"),
             ))
         self.final_norm = w("model.norm.weight")
-        # Many small models reuse the embedding matrix as the output layer.
+        # Many small models reuse the embedding matrix as the output layer
+        # ("tied" embeddings); then the file has no separate lm_head.
         self.lm_head = opt("lm_head.weight")
-        if self.lm_head is None or cfg.tie_word_embeddings:
+        if self.lm_head is None:
             self.lm_head = self.embed
         leftover = [k for k in weights if "rotary_emb" not in k]
         if leftover:
@@ -168,7 +164,7 @@ class Transformer:
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
-             max_seq: int = 4096) -> "Transformer":
+             max_seq: int = 4096, quant: str = "none") -> "Transformer":
         model_dir = Path(model_dir)
         cfg = ModelConfig.from_dir(model_dir)
         max_seq = min(max_seq, cfg.max_position_embeddings)
@@ -186,8 +182,20 @@ class Transformer:
             # so we never hold both the bf16 and float32 copy of the whole model.
             with safe_open(model_dir / fname, framework="pt") as f:
                 for name in f.keys():
-                    weights[name] = f.get_tensor(name).to(dtype).contiguous()
-        return cls(cfg, weights, max_seq, dtype)
+                    t = f.get_tensor(name)
+                    if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight")):
+                        # Quantize right away: the float copy of this one tensor is
+                        # freed before the next is read, so peak RAM stays small.
+                        weights[name] = Int8Linear(t)
+                    elif quant == "int8" and name == "model.embed_tokens.weight":
+                        weights[name] = Int8Embedding(t)
+                        if cfg.tie_word_embeddings:   # output layer shares this matrix
+                            weights.setdefault("lm_head.weight", Int8Linear(t))
+                    else:
+                        weights[name] = t.to(dtype).contiguous()
+        model = cls(cfg, weights, max_seq, dtype)
+        model.quant = quant
+        return model
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)
@@ -198,8 +206,8 @@ class Transformer:
         for L in self.layers:
             tensors += [t for t in vars(L).values() if t is not None]
         for t in tensors:
-            if t.data_ptr() not in seen:
-                seen.add(t.data_ptr())
+            if id(t) not in seen:
+                seen.add(id(t))
                 total += t.nbytes
         return total
 
@@ -211,10 +219,11 @@ class Transformer:
         H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
         G = H // KVH
 
-        # Project the input into queries, keys and values.
-        q = F.linear(x, L.wq, L.bq).view(T, H, D)
-        k = F.linear(x, L.wk, L.bk).view(T, KVH, D)
-        v = F.linear(x, L.wv, L.bv).view(T, KVH, D)
+        # Project the input into queries, keys and values (one fused matmul).
+        q, k, v = linear(x, L.wqkv, L.bqkv).split([H * D, KVH * D, KVH * D], dim=-1)
+        q = q.reshape(T, H, D)
+        k = k.reshape(T, KVH, D)
+        v = v.reshape(T, KVH, D)
 
         if L.q_norm is not None:  # Qwen3
             q = rms_norm(q, L.q_norm, cfg.rms_norm_eps)
@@ -252,13 +261,14 @@ class Transformer:
         probs = torch.softmax(scores.float(), dim=-1).to(x.dtype)
         out = probs @ values                                # [KVH, G, T, D]
         out = out.permute(2, 0, 1, 3).reshape(T, H * D)    # back to [T, H*D]
-        return F.linear(out, L.wo)
+        return linear(out, L.wo)
 
     # ------------------------------------------------------------------- MLP
     @staticmethod
     def _mlp(x: torch.Tensor, L: LayerWeights) -> torch.Tensor:
         # SwiGLU: a "gate" decides, per hidden unit, how much of "up" passes.
-        return F.linear(F.silu(F.linear(x, L.w_gate)) * F.linear(x, L.w_up), L.w_down)
+        gate, up = linear(x, L.w_gate_up).chunk(2, dim=-1)
+        return linear(F.silu(gate) * up, L.w_down)
 
     # --------------------------------------------------------------- forward
     @torch.inference_mode()
@@ -273,7 +283,7 @@ class Transformer:
         if start + T > cache.max_seq:
             raise ValueError(f"Context full: {start + T} > {cache.max_seq} tokens")
 
-        x = self.embed[tokens]                              # [T, d]
+        x = self.embed[tokens].to(self.dtype)               # [T, d]
         eps = self.cfg.rms_norm_eps
         for i, L in enumerate(self.layers):
             x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, cache, start)
@@ -283,4 +293,4 @@ class Transformer:
         if not all_logits:
             x = x[-1:]
         x = rms_norm(x, self.final_norm, eps)
-        return F.linear(x, self.lm_head).float()            # [T or 1, V]
+        return linear(x, self.lm_head).float()              # [T or 1, V]
