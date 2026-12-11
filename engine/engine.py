@@ -22,6 +22,7 @@ from typing import Iterator
 import torch
 
 from .model import Transformer
+from .prefix_cache import PrefixCache
 from .sampler import Sampler, SamplingParams
 from .tokenizer import StreamDecoder, Tokenizer
 
@@ -60,13 +61,15 @@ DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch
 @dataclass
 class GenerationStats:
     prompt_tokens: int = 0
+    cached_tokens: int = 0         # prompt tokens reused from the prefix cache
     completion_tokens: int = 0
     prefill_seconds: float = 0.0   # = time to first token (minus sampling, ~0)
     decode_seconds: float = 0.0
 
     @property
     def prefill_tps(self) -> float:
-        return self.prompt_tokens / self.prefill_seconds if self.prefill_seconds else 0.0
+        computed = self.prompt_tokens - self.cached_tokens
+        return computed / self.prefill_seconds if self.prefill_seconds else 0.0
 
     @property
     def decode_tps(self) -> float:
@@ -75,7 +78,8 @@ class GenerationStats:
         return n / self.decode_seconds if self.decode_seconds and n > 0 else 0.0
 
     def summary(self) -> str:
-        return (f"prompt {self.prompt_tokens} tok @ {self.prefill_tps:.1f} tok/s "
+        cached = f" ({self.cached_tokens} cached)" if self.cached_tokens else ""
+        return (f"prompt {self.prompt_tokens} tok{cached} @ {self.prefill_tps:.1f} tok/s "
                 f"(TTFT {self.prefill_seconds * 1000:.0f} ms) | "
                 f"output {self.completion_tokens} tok @ {self.decode_tps:.1f} tok/s")
 
@@ -91,7 +95,8 @@ class Chunk:
 class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
-                 prefill_chunk: int = 256, quant: str = "none"):
+                 prefill_chunk: int = 256, quant: str = "none",
+                 prefix_cache_mb: int = 512):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -100,6 +105,9 @@ class Engine:
                                        quant=quant)
         self.cfg = self.model.cfg
         self.prefill_chunk = prefill_chunk
+        # Keeps KV caches of finished requests so a prompt that starts the same
+        # way (e.g. the next chat turn) skips recomputing that part. 0 = off.
+        self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024)
 
         stop_ids = set(self.cfg.eos_token_ids)
         eos = self.tokenizer.token_id(self.tokenizer.eos_token)
@@ -119,18 +127,28 @@ class Engine:
             raise ValueError(f"Prompt has {len(prompt_ids)} tokens; the limit is {self.max_seq - 1}")
         max_new = min(params.max_tokens, self.max_seq - len(prompt_ids))
 
-        # Only allocate as much KV cache as this request can use.
-        cache = self.model.new_cache(len(prompt_ids) + max_new)
+        # Get a KV cache with room for this request, possibly already holding a
+        # prefix of this prompt from an earlier request (Stage 4).
+        t0 = time.perf_counter()
+        cache, reused = self.prefix_cache.acquire(prompt_ids, len(prompt_ids) + max_new)
+        history = list(prompt_ids)
+        try:
+            yield from self._run(prompt_ids, params, cache, reused, max_new, history, t0)
+        finally:
+            # Runs on normal finish, on error, and when the consumer stops early
+            # (e.g. the HTTP client disconnected). history[:cache.length] is exactly
+            # what the cache holds, so the entry is always consistent.
+            self.prefix_cache.release(cache, history[:cache.length])
+
+    def _run(self, prompt_ids, params, cache, reused, max_new, history, t0) -> Iterator[Chunk]:
         sampler = Sampler(params)
         decoder = StreamDecoder(self.tokenizer)
-        stats = GenerationStats(prompt_tokens=len(prompt_ids))
-        history = list(prompt_ids)
+        stats = GenerationStats(prompt_tokens=len(prompt_ids), cached_tokens=reused)
 
-        # ---- Prefill: process the prompt in chunks so a long prompt doesn't
-        # need one gigantic [T x T] attention score matrix all at once.
-        t0 = time.perf_counter()
+        # ---- Prefill the part of the prompt that isn't cached yet, in chunks so a
+        # long prompt doesn't need one gigantic [T x T] attention score matrix.
         tokens = torch.tensor(prompt_ids, dtype=torch.long)
-        for s in range(0, len(prompt_ids), self.prefill_chunk):
+        for s in range(reused, len(prompt_ids), self.prefill_chunk):
             logits = self.model.forward(tokens[s:s + self.prefill_chunk], cache, start=s)
         next_id = sampler(logits[-1], history)
         stats.prefill_seconds = time.perf_counter() - t0

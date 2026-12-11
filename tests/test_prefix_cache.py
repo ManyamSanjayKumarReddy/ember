@@ -1,0 +1,124 @@
+"""Prefix cache tests (BUILD_LOG Stage 4).
+
+Run:  python tests/test_prefix_cache.py      (uses SmolLM, ~1 minute)
+"""
+import os
+import sys
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from engine import Engine, SamplingParams  # noqa: E402
+
+MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
+GREEDY = SamplingParams(temperature=0, max_tokens=40)
+_engines: dict = {}
+
+
+def engine(cache_mb: int) -> Engine:
+    if cache_mb not in _engines:
+        _engines[cache_mb] = Engine(MODEL, prefix_cache_mb=cache_mb)
+    _engines[cache_mb].prefix_cache.clear()
+    return _engines[cache_mb]
+
+
+def first_logits(eng: Engine, prompt: list[int]) -> torch.Tensor:
+    """Logits for the first generated token, going through the cache machinery."""
+    cache, reused = eng.prefix_cache.acquire(prompt, len(prompt) + 1)
+    t = torch.tensor(prompt)
+    logits = eng.model.forward(t[reused:], cache, start=reused)
+    eng.prefix_cache.release(cache, prompt)
+    return logits[-1], reused
+
+
+def test_multi_turn_chat_matches_no_cache():
+    cached, plain = engine(256), engine(0)
+    convo = [{"role": "system", "content": "You are concise."}]
+    for turn, question in enumerate(["What is 2+2?", "And times 10?", "Name a prime number."]):
+        convo.append({"role": "user", "content": question})
+        ids = cached.tokenizer.encode_chat(convo)
+        in_cache = len(cached.prefix_cache.entries[-1].tokens) if turn else 0
+        text_c, last_c = cached.complete(convo, GREEDY)
+        text_p, last_p = plain.complete(convo, GREEDY)
+        print(f"turn {turn}: prompt {len(ids)} tok, {in_cache} in cache, "
+              f"{last_c.stats.cached_tokens} reused | same text: {text_c == text_p}")
+        assert text_c == text_p, (text_c, text_p)
+        # Everything the previous turn left in the cache (prompt + reply) must be
+        # reused. This also proves the chat template re-encodes the reply to the
+        # exact tokens that were generated.
+        assert last_c.stats.cached_tokens == in_cache, (last_c.stats.cached_tokens, in_cache)
+        assert last_p.stats.cached_tokens == 0
+        convo.append({"role": "assistant", "content": text_c})
+
+
+def test_logits_identical_with_reuse():
+    eng, ref = engine(256), engine(0)
+    a = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 4)
+    b = a + eng.tokenizer.encode(" Then it ran into the forest", add_special_tokens=False)
+    first_logits(eng, a)                       # fills the cache with prompt a
+    got, reused = first_logits(eng, b)         # b starts with a
+    want, _ = first_logits(ref, b)
+    diff = (got - want).abs().max().item()
+    print(f"reused {reused}/{len(b)} tokens, max logit diff {diff:.1e}")
+    assert reused == len(a)
+    assert diff < 1e-3
+
+
+def test_branches_share_system_prompt_without_clobbering():
+    eng = engine(256)
+    system = eng.tokenizer.encode("You are a helpful assistant who answers briefly.")  # 9 tokens
+    # A has a long tail of its own, so B (sharing only the system prompt) must *copy*
+    # the shared part rather than take A's cache over (see PrefixCache.acquire).
+    conv_a = system + eng.tokenizer.encode(" Question A: tell me about the ocean and the sky and"
+                                           " the mountains and rivers and forests and deserts"
+                                           " and all the animals living there", add_special_tokens=False)
+    conv_b = system + eng.tokenizer.encode(" Question B: what is red?", add_special_tokens=False)
+    first_logits(eng, conv_a)
+    _, reused_b = first_logits(eng, conv_b)    # shares only the system prompt -> copy
+    from engine.prefix_cache import common_prefix_len
+    shared = common_prefix_len(conv_a, conv_b)    # the system prompt + " Question"
+    assert len(system) <= shared < len(conv_a) // 2
+    assert reused_b == shared, (reused_b, shared)
+    _, reused_a = first_logits(eng, conv_a)    # A's entry must still be intact
+    print(f"entries {len(eng.prefix_cache.entries)}, B reused {reused_b}, A again reused {reused_a}")
+    assert reused_a == len(conv_a) - 1         # everything except the last token
+
+
+def test_cancelled_generation_leaves_valid_entry():
+    eng, ref = engine(256), engine(0)
+    prompt = eng.tokenizer.encode_chat([{"role": "user", "content": "Tell me a long story."}])
+    gen = eng.generate(prompt, SamplingParams(temperature=0, max_tokens=100))
+    for i, _ in enumerate(gen):
+        if i == 5:
+            break
+    gen.close()                                # what the server does on disconnect
+    entry = eng.prefix_cache.entries[-1]
+    assert entry.cache.length == len(entry.tokens)
+    probe = entry.tokens + eng.tokenizer.encode(" and then", add_special_tokens=False)
+    got, reused = first_logits(eng, probe)
+    want, _ = first_logits(ref, probe)
+    print(f"after cancel: entry {len(entry.tokens)} tok, reused {reused}, "
+          f"diff {(got - want).abs().max().item():.1e}")
+    assert reused == len(entry.tokens)
+    assert (got - want).abs().max().item() < 1e-3
+
+
+def test_eviction_respects_budget():
+    eng = engine(256)
+    eng.prefix_cache.max_bytes = 3 * eng.model.new_cache(200).nbytes()
+    for i in range(10):
+        first_logits(eng, eng.tokenizer.encode(f"Document number {i}: " + "words " * 150))
+    print(f"entries kept {len(eng.prefix_cache.entries)}, "
+          f"{eng.prefix_cache.nbytes() / 2**20:.1f} MB of {eng.prefix_cache.max_bytes / 2**20:.1f} MB")
+    assert eng.prefix_cache.nbytes() <= eng.prefix_cache.max_bytes
+    assert 1 <= len(eng.prefix_cache.entries) <= 3
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            print(f"--- {name}")
+            fn()
+    print("OK")

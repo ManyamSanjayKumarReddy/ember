@@ -142,7 +142,9 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
         def usage(stats):
             return {"prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.completion_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.completion_tokens}
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                    # Same field OpenAI uses for its own prompt caching.
+                    "prompt_tokens_details": {"cached_tokens": stats.cached_tokens}}
 
         if not body.stream:
             parts, last = [], None
@@ -195,7 +197,10 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "model": engine.name, "queued": sched.queue.qsize()}
+        pc = engine.prefix_cache
+        return {"status": "ok", "model": engine.name, "queued": sched.queue.qsize(),
+                "prefix_cache": {"entries": len(pc.entries), "mb": round(pc.nbytes() / 2**20, 1),
+                                 "hits": pc.hits, "lookups": pc.lookups}}
 
     @app.get("/v1/models")
     async def models():

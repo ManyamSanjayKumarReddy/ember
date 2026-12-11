@@ -52,6 +52,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/tokenizer.py` | Chat templates (Jinja) and streaming UTF-8-safe detokenization |
 | `engine/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
 | `engine/engine.py` | The generation loop: chunked prefill, then token-by-token decode |
+| `engine/prefix_cache.py` | **Prefix caching**: reuse KV caches across chat turns and requests |
 | `engine/server.py` | OpenAI-compatible API, a scheduler thread, SSE streaming, cancellation |
 | `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
@@ -59,6 +60,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/__main__.py` | The CLI |
 | `tests/test_correctness.py` | Comparing against the reference implementation (and int8 vs float32) |
+| `tests/test_prefix_cache.py` | Prefix cache: identical output, branching, cancellation, eviction |
 | `experiments/` | One-off experiments referenced from the build log |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -71,6 +73,11 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s | ~10.6 tok/s | 10.37 |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16.
+
+**Multi-turn chat** (prefix caching, Qwen2.5-1.5B int8): the wait before each reply stays at ~1 s
+however long the conversation gets. Without the cache it grew to 16.6 s by turn 6
+(9.4× less waiting over a 6-turn chat; BUILD_LOG Step 19). The API reports reused tokens in
+`usage.prompt_tokens_details.cached_tokens`.
 Measure your own machine with `python -m engine bench --quant none,int8`.
 
 ## Roadmap
@@ -78,7 +85,7 @@ Measure your own machine with `python -m engine bench --quant none,int8`.
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
 - [x] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
 - [x] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
-- [ ] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
+- [x] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [ ] **Stage 5:** Continuous batching + paged KV cache: serve several requests at once
 - [ ] **Stage 6:** Speculative decoding: a small model drafts, the big model verifies
 - [ ] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference

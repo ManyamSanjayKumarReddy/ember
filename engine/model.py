@@ -100,6 +100,36 @@ class KVCache:
     def nbytes(self) -> int:
         return self.k.nbytes + self.v.nbytes
 
+    def ensure_capacity(self, n: int, limit: int) -> None:
+        """Make room for at least n positions (never more than `limit`).
+
+        Grows by reallocating and copying the filled part. Growing to at least
+        double the old size means repeated small growths stay cheap overall.
+        """
+        if n <= self.max_seq:
+            return
+        new = min(max(n, 2 * self.max_seq), limit)
+        if new < n:
+            raise ValueError(f"Context full: need {n} positions, limit is {limit}")
+        shape = (self.k.shape[0], new, *self.k.shape[2:])
+        for name in ("k", "v"):
+            old = getattr(self, name)
+            grown = torch.zeros(shape, dtype=old.dtype)
+            grown[:, :self.length] = old[:, :self.length]
+            setattr(self, name, grown)
+        self.max_seq = new
+
+    def copy_prefix(self, n: int, capacity: int) -> "KVCache":
+        """A new cache holding a copy of this cache's first n positions."""
+        out = KVCache.__new__(KVCache)
+        shape = (self.k.shape[0], capacity, *self.k.shape[2:])
+        out.k = torch.zeros(shape, dtype=self.k.dtype)
+        out.v = torch.zeros(shape, dtype=self.v.dtype)
+        out.k[:, :n] = self.k[:, :n]
+        out.v[:, :n] = self.v[:, :n]
+        out.max_seq, out.length = capacity, n
+        return out
+
 
 # ----------------------------------------------------------------------------
 # Weights

@@ -39,6 +39,8 @@ def add_common(ap: argparse.ArgumentParser):
                     help="int8 = 1-byte weights (4x less RAM, faster decode)")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
     ap.add_argument("--threads", type=int, default=None)
+    ap.add_argument("--prefix-cache-mb", type=int, default=512,
+                    help="RAM for reusing KV caches across requests/turns (0 = off)")
     ap.add_argument("--temperature", type=float)
     ap.add_argument("--top-k", type=int)
     ap.add_argument("--top-p", type=float)
@@ -53,7 +55,7 @@ def build(args):
     from .engine import Engine
     print(f"Loading {args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
-                 quant=args.quant)
+                 quant=args.quant, prefix_cache_mb=args.prefix_cache_mb)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
