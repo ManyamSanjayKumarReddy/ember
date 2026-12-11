@@ -9,7 +9,7 @@ Stages 6–8 are not built yet; their sections are here so you can read ahead.
 **Contents:** [The big picture](#the-big-picture) ·
 [Stage 1](#stage-1-a-working-engine) · [Stage 2](#stage-2-measuring-speed) ·
 [Stage 3](#stage-3-quantization) · [Stage 4](#stage-4-prefix-caching) ·
-[Stage 5](#stage-5-continuous-batching) · [Stage 6](#stage-6-speculative-decoding-upcoming) ·
+[Stage 5](#stage-5-continuous-batching) · [Stage 6](#stage-6-speculative-decoding) ·
 [Stage 7](#stage-7-rust-core-upcoming) · [Stage 8](#stage-8-gguf-and-4-bit-models-upcoming)
 
 ---
@@ -414,7 +414,7 @@ the P-cores. Planned for Stage 7.
 
 ---
 
-## Stage 6: Speculative decoding (upcoming)
+## Stage 6: Speculative decoding
 
 ### The idea
 Decode is memory-bound: checking **5 tokens** in one forward pass costs about the same as generating
@@ -448,6 +448,47 @@ unchanged.
 ### Prompt-lookup (n-gram) decoding
 A draft-free variant: guess the next tokens by finding the current text earlier in the prompt and copying
 what followed. It works well when answers repeat parts of the input (code edits, summaries).
+
+### Bonus token
+When the target checks k guesses, its forward pass also produces the distribution for the token *after*
+the last guess. So a round where every guess is accepted yields **k + 1** tokens, and even a round where
+the first guess is wrong still yields 1 (the target's own correction). Speculation never produces *fewer*
+tokens per round than plain decoding; it can only cost more *time* per round.
+
+### Residual distribution
+With sampling, when the target rejects a guess d, the replacement is drawn from max(0, p − q),
+renormalized: "what the target wants more than the draft offered". Together with accepting d with
+probability min(1, p(d)/q(d)), this makes every output token follow p exactly (`engine/speculative.py`, `verify`).
+
+### Rollback
+Verification writes K/V for every guess into the target's KV cache. Rejected guesses are undone simply by
+setting the cache's `length` back to the last valid position. The stale entries get overwritten by the next
+step, so nothing needs to be copied or erased. The draft's cache is rolled back the same way.
+
+### Expected tokens per round
+If each guess is accepted with probability α (given the ones before it were), one round with k guesses
+yields on average 1 + α + α² + … + α^k = (1 − α^(k+1)) / (1 − α) tokens. At α = 0.9, k = 4 that is 4.1;
+at α = 0.5 it is only 1.9, however large k is.
+
+### Draft cost and fixed per-step costs
+What makes speculation pay is how **cheap** a guess is compared with a target step. A model with ⅓ of the
+parameters is *not* ⅓ of the time per step: every forward pass also pays for the vocabulary projection
+(lm_head), Python and thread wake-ups. Our 0.5B draft costs ~0.45 of the 1.5B target per guess, which
+caps the gain at ~1.3×. Published 2–3× speed-ups use drafts 10–50× smaller than the target.
+
+### Adaptive speculation
+Choosing k **each round** instead of fixing it: estimate α from recent rounds, measure how long draft
+guesses and verify passes take on this machine, and pick the k (possibly 0 = don't guess) with the most
+expected tokens per second. A **probe** (an occasional 1-guess round) notices when the text becomes
+predictable again. For n-gram the probe is free: after a plain step, check whether its guess *would* have
+matched.
+
+### Benchmark conditions: thermal throttling, interleaving, best of N
+A laptop CPU slows itself down when it is **on battery** (power saving) or **hot** (thermal throttling, here
+above ~85 °C after a few minutes of full load), and other programs steal cores. So: plug in, close busy
+apps, and **interleave** what you compare (run A, B, C, A, B, C, …, not A A A, B B B) so slowdowns hit
+every option equally. Repeat and keep each option's **best** run (the least-disturbed one). Even then,
+differences under ~10% are noise on this machine.
 
 ---
 

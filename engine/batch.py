@@ -31,6 +31,9 @@ class GenerationStats:
     completion_tokens: int = 0
     prefill_seconds: float = 0.0   # arrival -> first token (time to first token)
     decode_seconds: float = 0.0    # first token -> finished
+    spec_rounds: int = 0           # speculative decoding (Stage 6): rounds run,
+    spec_drafted: int = 0          # tokens guessed by the drafter,
+    spec_accepted: int = 0         # and guesses the target model accepted
 
     @property
     def prefill_tps(self) -> float:
@@ -45,9 +48,14 @@ class GenerationStats:
 
     def summary(self) -> str:
         cached = f" ({self.cached_tokens} cached)" if self.cached_tokens else ""
+        spec = ""
+        if self.spec_drafted:
+            spec = (f" | speculative: {self.spec_accepted}/{self.spec_drafted} guesses accepted "
+                    f"({self.spec_accepted / self.spec_drafted:.0%}), "
+                    f"{(self.completion_tokens - 1) / max(self.spec_rounds, 1):.1f} tok/round")
         return (f"prompt {self.prompt_tokens} tok{cached} @ {self.prefill_tps:.1f} tok/s "
                 f"(TTFT {self.prefill_seconds * 1000:.0f} ms) | "
-                f"output {self.completion_tokens} tok @ {self.decode_tps:.1f} tok/s")
+                f"output {self.completion_tokens} tok @ {self.decode_tps:.1f} tok/s{spec}")
 
 
 @dataclass
@@ -79,6 +87,16 @@ class Sequence:
         self.history = list(prompt_ids)
         self.cache: KVCache | None = None
         self.computed = 0
+        # Draft model state for speculative decoding (Stage 6): its own KV cache
+        # holding history[:draft_computed], and its own sampler.
+        self.draft_cache: KVCache | None = None
+        self.draft_computed = 0
+        self.draft_sampler: Sampler | None = None
+        # Adaptive speculation (Step 30): recent acceptance rate, and how many
+        # rounds in a row we chose not to guess (to probe again now and then).
+        self.spec_acc = None               # speculative.Acceptance, created on first use
+        self.spec_idle = 0
+        self.spec_probe_gap = 8
 
         self.text, self.sent = "", 0       # generated text / how much was emitted
         self.stops = [s for s in params.stop if s]

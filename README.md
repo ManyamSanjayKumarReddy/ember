@@ -56,15 +56,19 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/engine.py` | **Continuous batching** scheduler: `step()` advances all requests in one forward pass |
 | `engine/batch.py` | One request's state machine: prefill → decode → finished; sampling, stop strings, streaming |
 | `engine/prefix_cache.py` | **Prefix caching**: reuse KV caches across chat turns and requests |
+| `engine/speculative.py` | **Speculative decoding**: lossless accept/reject rule, n-gram drafter, adaptive k |
 | `engine/server.py` | OpenAI-compatible API, batching worker loop, SSE streaming, cancellation |
 | `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
+| `engine/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |
 | `engine/__main__.py` | The CLI |
 | `tests/test_correctness.py` | Comparing against the reference implementation (and int8 vs float32) |
 | `tests/test_prefix_cache.py` | Prefix cache: identical output, branching, cancellation, eviction |
 | `tests/test_batching.py` | Batched vs one-at-a-time give identical text; slots; cancellation |
+| `tests/test_speculative_math.py` | The accept/reject rule reproduces the target distribution; the adaptive-k policy |
+| `tests/test_speculative.py` | Speculative output is identical to plain decoding (draft model and n-gram) |
 | `experiments/` | One-off experiments referenced from the build log |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -89,6 +93,22 @@ and the last user's first word arrives after 3.2 s instead of 22.3 s (BUILD_LOG 
 `python -m engine bench --quant int8 --batch 1,2,4,8` measures your machine.
 Measure your own machine with `python -m engine bench --quant none,int8`.
 
+**Speculative decoding** (Qwen2.5-1.5B int8, one user, greedy, decode tok/s; BUILD_LOG Steps 25–30).
+The output is identical to plain decoding, just faster when the text is predictable:
+
+| | chat | write code | rewrite/edit code |
+|---|---|---|---|
+| no speculation | 11.0 | 11.2 | 10.9 |
+| `--draft ngram --spec-k 8` (adaptive) | 11.0 | 11.9 | **21.5 (2.0×)** |
+| `--draft models/Qwen2.5-0.5B-Instruct` (k=4) | 10.3 | **14.4 (1.3×)** | 13.9 (1.3×) |
+
+```bash
+python -m engine chat --quant int8 --model models/Qwen2.5-1.5B-Instruct --draft ngram --spec-k 8 --stats
+```
+`--draft ngram` copies text the conversation already contains: free, no extra memory, and it adapts so it
+never slows chat down. A draft model must share the target's tokenizer. Speculation is used when one
+request is running; with several, the engine batches instead.
+
 ## Roadmap
 
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
@@ -96,6 +116,6 @@ Measure your own machine with `python -m engine bench --quant none,int8`.
 - [x] **Stage 3:** Int8 weight quantization: ¼ the memory of float32, faster decode, bigger models fit
 - [x] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [x] **Stage 5:** Continuous batching: serve several requests at once (paged KV deferred: not needed at this scale)
-- [ ] **Stage 6:** Speculative decoding: a small model drafts, the big model verifies
+- [x] **Stage 6:** Speculative decoding: a small model or n-gram lookup drafts, the big model verifies (lossless, adaptive)
 - [ ] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights

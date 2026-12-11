@@ -20,6 +20,7 @@ Requests join and leave between steps. Per-request state is in batch.py.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -28,7 +29,8 @@ import torch
 from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
 from .model import Transformer
 from .prefix_cache import PrefixCache
-from .sampler import SamplingParams
+from .sampler import Sampler, SamplingParams
+from .speculative import Acceptance, StepCosts, choose_k, ngram_propose, verify
 from .tokenizer import Tokenizer
 
 
@@ -67,7 +69,8 @@ class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
                  prefill_chunk: int = 256, quant: str = "none",
-                 prefix_cache_mb: int = 512, max_batch: int = 8):
+                 prefix_cache_mb: int = 512, max_batch: int = 8,
+                 draft: str | None = None, spec_k: int = 4, adaptive: bool = True):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -91,6 +94,23 @@ class Engine:
 
         self.waiting: list[Sequence] = []   # submitted, no KV cache yet
         self.running: list[Sequence] = []   # prefilling or decoding
+
+        # Speculative decoding (Stage 6): "ngram" (guess by copying earlier text)
+        # or a directory with a smaller model that shares this model's tokenizer.
+        self.draft = draft
+        self.spec_k = spec_k                # max guesses per round
+        # Adaptive: pick 0..spec_k guesses each round from the recent acceptance
+        # rate and the measured step costs (Step 30). False = always spec_k.
+        self.adaptive = adaptive
+        self.spec_costs = StepCosts()
+        self.draft_model: Transformer | None = None
+        if draft and draft != "ngram":
+            self.draft_model = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq,
+                                                quant=quant)
+            if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size or \
+                    self.draft_model.cfg.vocab_size != self.cfg.vocab_size:
+                raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")
+            self.draft_prefix_cache = PrefixCache(self.draft_model, prefix_cache_mb * 1024 * 1024 // 2)
 
     @property
     def max_seq(self) -> int:
@@ -124,6 +144,8 @@ class Engine:
         # cached_tokens() is exactly what the cache holds, so the stored entry is
         # consistent even if the request was cancelled midway.
         self.prefix_cache.release(seq.cache, seq.cached_tokens())
+        if seq.draft_cache is not None:
+            self.draft_prefix_cache.release(seq.draft_cache, seq.history[:seq.draft_computed])
 
     def _cleanup(self) -> None:
         for seq in [s for s in self.running if s.done or s.cancelled]:
@@ -150,6 +172,13 @@ class Engine:
         if not self.running:
             return False
 
+        # Alone and decoding: use the spare capacity to check guesses (Stage 6).
+        if (self.draft and len(self.running) == 1 and not self.waiting
+                and not self.running[0].prefilling):
+            self._speculative_step(self.running[0])
+            self._cleanup()
+            return True
+
         batch: list[tuple[Sequence, list[int]]] = []
         budget = self.prefill_chunk
         for seq in self.running:
@@ -169,6 +198,126 @@ class Engine:
             seq.advance(len(tokens), row)
         self._cleanup()
         return True
+
+    # ----------------------------------------------- speculative decoding
+    def _speculative_step(self, seq: Sequence) -> None:
+        """Draft up to k tokens, verify them with ONE target forward pass, keep the
+        accepted ones (+ one target token), roll back the rest. BUILD_LOG Stage 6."""
+        # Never guess past max_tokens (also keeps every position inside the caches).
+        k_max = min(self.spec_k, seq.max_new - seq.stats.completion_tokens)
+        k = self._choose_k(seq, k_max) if self.adaptive else k_max
+        probe = None
+        if self.draft == "ngram":
+            drafts = ngram_propose(seq.history, k) if k > 0 else []
+            q_rows: list = [None] * len(drafts)
+            if self.adaptive and k == 0 and k_max > 0:
+                # Free probe: would the n-gram guess have been right? For a guess
+                # that is certain, P(target samples d) = p(d) = P(accept d), so
+                # this measures the acceptance rate without paying for a verify.
+                probe = ngram_propose(seq.history, 1)
+        else:
+            drafts, q_rows = self._draft_model_propose(seq, k) if k > 0 else ([], [])
+
+        old = seq.computed                       # history[old] is the pending token
+        pending = seq.history[-1]
+        t = time.perf_counter()
+        logits = self.model.forward(torch.tensor([pending] + drafts), seq.cache, start=old,
+                                    all_logits=True)          # [len(drafts) + 1, V]
+        self.spec_costs.observe_target(len(drafts) + 1, time.perf_counter() - t)
+        if not drafts:                           # nothing to check: a plain decode step
+            before = len(seq.history)
+            seq.advance(1, logits[-1])
+            if probe and len(seq.history) > before:
+                seq.spec_acc.update(1, int(seq.history[-1] == probe[0]))
+            return
+
+        # The target's distribution at each position, given the guesses before it.
+        p_rows = [seq.sampler.distribution(logits[i], seq.history + drafts[:i])
+                  for i in range(len(drafts) + 1)]
+        tokens, n_accepted = verify(p_rows, q_rows, drafts, seq.sampler.rng)
+
+        # Hand the kept tokens to the normal output path (stop strings, streaming,
+        # max_tokens). It may finish early, e.g. on a stop token.
+        before = len(seq.history)
+        for t in tokens:
+            if seq.done:
+                break
+            seq._accept(t)
+        appended = len(seq.history) - before
+
+        # Rollback: the cache holds [pending, d1..dk]; only pending and the accepted
+        # guesses that made it into history are valid. Later writes overwrite the rest.
+        valid = old + 1 + min(n_accepted, appended)
+        seq.computed = seq.cache.length = valid
+        if seq.draft_cache is not None:
+            # The draft cache holds history up to `pending` plus d1..d(k-1).
+            seq.draft_computed = min(seq.draft_computed, old + 1 + min(n_accepted, appended))
+            seq.draft_cache.length = seq.draft_computed
+
+        seq.stats.spec_rounds += 1
+        seq.stats.spec_drafted += len(drafts)
+        seq.stats.spec_accepted += n_accepted
+        if seq.spec_acc is not None:
+            seq.spec_acc.update(len(drafts), n_accepted)
+
+    PROBE_GAP = (8, 64)  # model drafter: rounds without guessing before a 1-guess probe
+
+    def _choose_k(self, seq: Sequence, k_max: int) -> int:
+        if seq.spec_acc is None:
+            seq.spec_acc = Acceptance()
+            seq.spec_probe_gap = self.PROBE_GAP[0]
+        if k_max <= 0 or self.spec_costs.target_time(1) is None:
+            return 0                             # first, measure a plain decode step
+        model_draft = self.draft != "ngram"
+        k = choose_k(seq.spec_acc.alpha, k_max, self.spec_costs, model_draft=model_draft)
+        if k > 0:
+            seq.spec_idle = 0
+            seq.spec_probe_gap = self.PROBE_GAP[0]     # guessing pays: probe eagerly again
+        elif model_draft:
+            # Guessing looks unprofitable. Still try 1 guess now and then: the text
+            # may have changed (prose -> code) and we'd never notice otherwise. A
+            # probe isn't free (the draft must catch up first), so if probes keep
+            # failing, wait twice as long before the next one.
+            seq.spec_idle += 1
+            if seq.spec_idle >= seq.spec_probe_gap:
+                seq.spec_idle = 0
+                seq.spec_probe_gap = min(2 * seq.spec_probe_gap, self.PROBE_GAP[1])
+                k = 1
+        return k
+
+    def _draft_model_propose(self, seq: Sequence, k: int) -> tuple[list[int], list]:
+        dm = self.draft_model
+        if seq.draft_cache is None:
+            seq.draft_cache, seq.draft_computed = self.draft_prefix_cache.acquire(
+                seq.history, len(seq.prompt) + seq.max_new)
+            seed = None if seq.params.seed is None else seq.params.seed + 1
+            seq.draft_sampler = Sampler(SamplingParams(**{**seq.params.__dict__, "seed": seed}))
+
+        # Catch up on tokens the draft hasn't seen (the prompt on the first round,
+        # or tokens produced by normal batched steps), ending with the pending token.
+        t_start = time.perf_counter()
+        hist = seq.history
+        todo = torch.tensor(hist[seq.draft_computed:])
+        for s in range(0, len(todo), self.prefill_chunk):
+            logits = dm.forward(todo[s:s + self.prefill_chunk], seq.draft_cache,
+                                start=seq.draft_computed + s)
+        seq.draft_computed = len(hist)
+
+        drafts, q_rows = [], []
+        for i in range(k):
+            q = seq.draft_sampler.distribution(logits[-1], hist + drafts)
+            d = seq.draft_sampler.draw(q)
+            drafts.append(d)
+            q_rows.append(q)
+            if d in self.stop_ids or i == k - 1:
+                break                            # no point guessing past an end token
+            logits = dm.forward(torch.tensor([d]), seq.draft_cache, start=len(hist) + i)
+            seq.draft_computed += 1
+        # Cost per guess, overheads included (Step 30): the whole call / guesses.
+        # Skip calls that first caught up on a backlog (the prompt, idle rounds).
+        if len(todo) <= 2:
+            self.spec_costs.observe_draft((time.perf_counter() - t_start) / len(drafts))
+        return drafts, q_rows
 
     # ------------------------------------------------ single-request API
     def generate(self, prompt_ids: list[int], params: SamplingParams) -> Iterator[Chunk]:

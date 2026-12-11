@@ -36,20 +36,27 @@ class Sampler:
             self.rng.seed()
 
     def __call__(self, logits: torch.Tensor, history: list[int]) -> int:
-        """logits: float32 [V]; history: token ids seen so far (prompt + output)."""
+        """Pick the next token. logits: float32 [V]; history: token ids so far."""
+        if self.p.temperature <= 0:
+            return int(torch.argmax(self._penalized(logits, history)))
+        return self.draw(self.distribution(logits, history))
+
+    def draw(self, probs: torch.Tensor) -> int:
+        return int(torch.multinomial(probs, 1, generator=self.rng))
+
+    def distribution(self, logits: torch.Tensor, history: list[int]) -> torch.Tensor:
+        """The exact probabilities this sampler draws from (sums to 1).
+
+        Greedy (temperature 0) is the distribution with all probability on the
+        top token. Speculative decoding (Stage 6) needs these distributions to
+        decide which draft tokens to accept.
+        """
         p = self.p
-        logits = logits.clone()
-
-        if p.repetition_penalty != 1.0 and history:
-            seen = torch.tensor(sorted(set(history)), dtype=torch.long)
-            vals = logits[seen]
-            # Positive scores are divided, negative ones multiplied:
-            # both make the token less likely.
-            logits[seen] = torch.where(vals > 0, vals / p.repetition_penalty,
-                                       vals * p.repetition_penalty)
-
+        logits = self._penalized(logits, history)
         if p.temperature <= 0:
-            return int(torch.argmax(logits))
+            probs = torch.zeros_like(logits)
+            probs[torch.argmax(logits)] = 1.0
+            return probs
 
         logits = logits / p.temperature
 
@@ -70,4 +77,15 @@ class Sampler:
         if p.min_p > 0.0:
             probs[probs < p.min_p * probs.max()] = 0.0
 
-        return int(torch.multinomial(probs / probs.sum(), 1, generator=self.rng))
+        return probs / probs.sum()
+
+    def _penalized(self, logits: torch.Tensor, history: list[int]) -> torch.Tensor:
+        logits = logits.clone()
+        if self.p.repetition_penalty != 1.0 and history:
+            seen = torch.tensor(sorted(set(history)), dtype=torch.long)
+            vals = logits[seen]
+            # Positive scores are divided, negative ones multiplied:
+            # both make the token less likely.
+            logits[seen] = torch.where(vals > 0, vals / self.p.repetition_penalty,
+                                       vals * self.p.repetition_penalty)
+        return logits

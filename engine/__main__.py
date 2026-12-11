@@ -43,6 +43,12 @@ def add_common(ap: argparse.ArgumentParser):
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
     ap.add_argument("--max-batch", type=int, default=8,
                     help="max requests processed together (continuous batching)")
+    ap.add_argument("--draft", default=None,
+                    help="speculative decoding: 'ngram', or a smaller model dir with the same tokenizer")
+    ap.add_argument("--spec-k", type=int, default=4,
+                    help="max tokens guessed per speculative round (n-gram: try 8)")
+    ap.add_argument("--fixed-k", action="store_true",
+                    help="always guess --spec-k tokens (default: adapt k to the acceptance rate)")
     ap.add_argument("--temperature", type=float)
     ap.add_argument("--top-k", type=int)
     ap.add_argument("--top-p", type=float)
@@ -58,7 +64,8 @@ def build(args):
     print(f"Loading {args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
-                 max_batch=args.max_batch)
+                 max_batch=args.max_batch, draft=args.draft, spec_k=args.spec_k,
+                 adaptive=not args.fixed_k)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -139,6 +146,8 @@ def cmd_bench(args):
     from . import bench
     from .engine import DTYPES
     from .model import Transformer
+    from .sysinfo import print_benchmark_warnings
+    print_benchmark_warnings()
     lens = tuple(int(x) for x in args.prompt_lens.split(","))
     for dtype in args.dtype.split(","):
         from .engine import DEFAULT_THREADS
