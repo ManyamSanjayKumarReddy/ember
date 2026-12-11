@@ -25,6 +25,8 @@ from .model import Transformer
 from .sampler import Sampler, SamplingParams
 from .tokenizer import StreamDecoder, Tokenizer
 
+DEFAULT_THREADS = 4
+
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
 
@@ -63,8 +65,9 @@ class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
                  prefill_chunk: int = 256):
-        if threads:
-            torch.set_num_threads(threads)
+        # Measured in BUILD_LOG Step 10: decode saturates RAM bandwidth with few
+        # threads, and using all 12 (incl. hyper-threads + E-cores) halves decode speed.
+        torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
         self.tokenizer = Tokenizer(model_dir)

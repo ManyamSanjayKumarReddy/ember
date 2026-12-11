@@ -3,6 +3,7 @@
     python -m engine chat  [--model DIR]            interactive chat
     python -m engine run   "prompt" [--raw]         one-shot generation
     python -m engine serve [--port 8000]            OpenAI-compatible API server
+    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8]
 """
 
 from __future__ import annotations
@@ -124,6 +125,23 @@ def cmd_serve(args):
     uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
 
 
+def cmd_bench(args):
+    import torch
+    from . import bench
+    from .engine import DTYPES
+    from .model import Transformer
+    lens = tuple(int(x) for x in args.prompt_lens.split(","))
+    for dtype in args.dtype.split(","):
+        from .engine import DEFAULT_THREADS
+        for threads in (args.threads or str(DEFAULT_THREADS)).split(","):
+            torch.set_num_threads(int(threads))
+            model = Transformer.load(args.model, dtype=DTYPES[dtype], max_seq=args.max_seq)
+            print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
+                  f"dtype={dtype} threads={threads}")
+            bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens, repeats=args.repeats)
+            del model
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m engine", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -145,6 +163,16 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices")
     p.add_argument("--port", type=int, default=8000)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("bench", help="measure prefill/decode speed")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--dtype", default="float32", help="comma list, e.g. float32,bfloat16")
+    p.add_argument("--threads", default=None, help="comma list, e.g. 4,8,12")
+    p.add_argument("--prompt-lens", default="128,512,1024")
+    p.add_argument("--gen-tokens", type=int, default=128)
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--max-seq", type=int, default=4096)
+    p.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)
     args.func(args)

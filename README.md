@@ -51,20 +51,31 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
 | `engine/engine.py` | The generation loop: chunked prefill, then token-by-token decode |
 | `engine/server.py` | OpenAI-compatible API, a scheduler thread, SSE streaming, cancellation |
+| `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/__main__.py` | The CLI |
 | `tests/test_correctness.py` | Comparing against the reference implementation |
 
-## Current speed (i5-1334U laptop, float32, CPU)
+## Current speed (i5-1334U laptop, CPU, 4 threads)
 
-| Model | Prefill | Decode |
-|---|---|---|
-| SmolLM2-135M | ~360 tok/s | ~20 tok/s |
-| Qwen2.5-0.5B | ~150 tok/s | ~7 tok/s |
+| Model | dtype | Prefill | Decode |
+|---|---|---|---|
+| SmolLM2-135M | float32 | ~650 tok/s | ~20 tok/s |
+| Qwen2.5-0.5B | float32 | ~200 tok/s | ~9 tok/s |
+| Qwen2.5-0.5B | bfloat16 | ~50 tok/s | ~15 tok/s |
+
+Decode is limited by RAM bandwidth (~21 GB/s on this laptop): see BUILD_LOG Step 10.
+Measure your own machine with 
+qwen2 Qwen2.5-0.5B-Instruct | dtype=float32 threads=4
+  prefill   128 tokens:    187.9 tok/s   (    681 ms)
+  prefill   512 tokens:    169.5 tok/s   (   3021 ms)
+  prefill  1024 tokens:    154.3 tok/s   (   6636 ms)
+  decode    128 tokens:      8.7 tok/s   ( 114.3 ms/token)
+  weights 1.98 GB -> effective bandwidth during decode: 17.3 GB/s.
 
 ## Roadmap
 
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
-- [ ] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
+- [x] **Stage 2:** Benchmark tool; measure where time goes (dtype, threads, Python overhead)
 - [ ] **Stage 3:** Int8 weight quantization: half the memory, faster decode, bigger models fit
 - [ ] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [ ] **Stage 5:** Continuous batching + paged KV cache: serve several requests at once
