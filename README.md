@@ -68,6 +68,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-0.5B | float32 | 1.98 GB | ~200 tok/s | ~10 tok/s | 18.88 |
 | Qwen2.5-0.5B | **int8** | **0.63 GB** | ~200 tok/s | **~30 tok/s** | 18.89 |
 | SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
+| Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s | ~10.6 tok/s | 10.37 |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16.
 Measure your own machine with `python -m engine bench --quant none,int8`.
