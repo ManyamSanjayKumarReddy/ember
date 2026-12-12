@@ -10,7 +10,7 @@ Stages 6–8 are not built yet; their sections are here so you can read ahead.
 [Stage 1](#stage-1-a-working-engine) · [Stage 2](#stage-2-measuring-speed) ·
 [Stage 3](#stage-3-quantization) · [Stage 4](#stage-4-prefix-caching) ·
 [Stage 5](#stage-5-continuous-batching) · [Stage 6](#stage-6-speculative-decoding) ·
-[Stage 7](#stage-7-rust-core-upcoming) · [Stage 8](#stage-8-gguf-and-4-bit-models-upcoming)
+[Stage 7](#stage-7-rust-core) · [Stage 8](#stage-8-gguf-and-4-bit-models-upcoming)
 
 ---
 
@@ -492,23 +492,55 @@ differences under ~10% are noise on this machine.
 
 ---
 
-## Stage 7: Rust core (upcoming)
+## Stage 7: Rust core
 
-### Rust
-A systems programming language: as fast as C/C++, but its compiler prevents many memory bugs. We'll move
-the per-token hot loop and kernels into Rust.
+### Rust, Cargo, crate
+**Rust** is a systems programming language: as fast as C/C++, but its compiler refuses many memory bugs
+(use-after-free, data races) at compile time. **Cargo** is its build tool and package manager. A **crate**
+is a Rust package (ours lives in `rust/`); crates from others (like `rayon`) are downloaded by Cargo.
 
-### FFI, bindings, PyO3
+### Release build
+Rust (like C++) compiles slowly-but-checked code in *debug* mode and fully optimized code in *release* mode
+(`--release`). Benchmarks only mean anything in release mode, where code can easily be 10–50× faster.
+
+### FFI, bindings, PyO3, maturin
 **FFI** ("foreign function interface") is how one language calls another. **PyO3** is the Rust library
-for building Python modules, so Python can call our Rust code directly.
+for writing Python modules in Rust; **maturin** builds such a crate into a module Python can `import`.
+This lets us swap one piece at a time from Python to Rust and compare the two directly.
 
-### Intrinsics
-Functions that map directly to single CPU instructions (like the `_mm256_fmadd_ps` calls in our C++
-kernel). Rust has the same AVX2 intrinsics.
+### unsafe
+Rust's escape hatch: a block where *you* promise the compiler that raw pointer access or CPU-specific
+instructions are valid. Kernels use a small `unsafe` core wrapped in a safe function that checks sizes
+first, so the rest of the program can't misuse it.
 
-### Thread pool, rayon
-A **thread pool** keeps worker threads alive and hands them tasks, avoiding start-up cost each time.
-**Rayon** is Rust's standard parallelism library, with built-in **work stealing** (see Stage 5).
+### Intrinsics, target features
+**Intrinsics** are functions that map directly to single CPU instructions (like `_mm256_fmadd_ps` in our
+C++ kernel). Rust has the same ones in `std::arch`. `#[target_feature(enable = "avx2,fma")]` tells the
+compiler a function may use those instructions; we check at runtime that the CPU really has them.
+
+### Thread pool, rayon, work stealing
+A **thread pool** keeps worker threads alive and hands them tasks, avoiding the start-up cost each time.
+**Rayon** is Rust's standard parallelism library. With **work stealing**, the work is cut into many small
+pieces; a thread that runs out of work takes pieces from a busy thread's queue.
+
+### Hybrid CPU, static vs dynamic scheduling
+This laptop's CPU has 2 fast **P-cores** (performance, 4.6 GHz, each running 2 threads) and 8 slower
+**E-cores** (efficiency, 3.4 GHz, simpler). **Static scheduling** (what OpenMP/PyTorch do by default) gives
+every thread an equal share of the work up front, so everyone waits for the slowest core. That's why we
+used only 2 threads so far. **Dynamic scheduling** (work stealing) lets fast cores simply do more pieces,
+so slow cores can only help, not hold everyone back.
+
+### Roofline: memory-bound vs compute-bound ceilings
+Every kernel has two speed limits: how fast memory can deliver the bytes (~21 GB/s here) and how fast the
+cores can do the arithmetic. The lower one is the **roofline** for that kernel. Decode is already at ~90%
+of the memory limit, so no language can make it much faster. Prefill is far from it, limited by
+arithmetic, which is where more cores and better instructions help.
+
+### AVX-VNNI, W8A8
+**AVX-VNNI** (`vpdpbusd`) multiplies 32 pairs of 8-bit integers and adds them into 32-bit sums in one
+instruction: 4× the multiplies per instruction of float32 FMA, and no 16-bit overflow (which broke FBGEMM in
+Step 13). Using it needs the *activations* in int8 too (**W8A8**): each input row gets its own scale, chosen
+on the fly ("dynamic quantization").
 
 ### Tiling / cache blocking
 Splitting a big matmul into small tiles that fit in the CPU cache, so data is reused while it's still

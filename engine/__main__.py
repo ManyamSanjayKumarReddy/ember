@@ -3,8 +3,8 @@
     python -m engine chat  [--model DIR]            interactive chat
     python -m engine run   "prompt" [--raw]         one-shot generation
     python -m engine serve [--port 8000]            OpenAI-compatible API server
-    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8]
-    python -m engine ppl   [--quant none,int8]      accuracy check (perplexity)
+    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
+    python -m engine ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--quant", default="none", choices=["none", "int8"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode)")
+    ap.add_argument("--prefill", default="w8a16", choices=["w8a16", "w8a8"],
+                    help="int8 prompt processing: w8a8 = Rust AVX-VNNI kernel (faster, +0.5%% perplexity)")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
@@ -65,7 +67,7 @@ def build(args):
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
                  max_batch=args.max_batch, draft=args.draft, spec_k=args.spec_k,
-                 adaptive=not args.fixed_k)
+                 adaptive=not args.fixed_k, prefill=args.prefill)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -156,14 +158,16 @@ def cmd_bench(args):
                 torch.set_num_threads(int(threads))
                 model = Transformer.load(args.model, dtype=DTYPES[dtype], max_seq=args.max_seq,
                                          quant=quant)
-                print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
-                      f"dtype={dtype} quant={quant} threads={threads}")
-                if args.batch:
-                    bench.run_batch(model, [int(b) for b in args.batch.split(",")],
-                                    n_steps=args.gen_tokens, repeats=args.repeats)
-                else:
-                    bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens,
-                              repeats=args.repeats)
+                for prefill in args.prefill.split(","):
+                    prefill = model.set_prefill(prefill)
+                    print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
+                          f"dtype={dtype} quant={quant} prefill={prefill} threads={threads}")
+                    if args.batch:
+                        bench.run_batch(model, [int(b) for b in args.batch.split(",")],
+                                        n_steps=args.gen_tokens, repeats=args.repeats)
+                    else:
+                        bench.run(model, prompt_lens=lens, gen_tokens=args.gen_tokens,
+                                  repeats=args.repeats)
                 del model
 
 
@@ -179,10 +183,12 @@ def cmd_ppl(args):
     for quant in args.quant.split(","):
         model = Transformer.load(args.model, dtype=DTYPES[args.dtype], max_seq=args.window,
                                  quant=quant)
-        r = perplexity(model, ids, window=args.window)
-        print(f"{Path(args.model).name} dtype={args.dtype} quant={quant}: "
-              f"perplexity {r['ppl']:.3f} over {r['tokens']} tokens "
-              f"(weights {model.weight_bytes() / 1e9:.2f} GB)")
+        for prefill in args.prefill.split(","):
+            prefill = model.set_prefill(prefill)
+            r = perplexity(model, ids, window=args.window)
+            print(f"{Path(args.model).name} dtype={args.dtype} quant={quant} prefill={prefill}: "
+                  f"perplexity {r['ppl']:.3f} over {r['tokens']} tokens "
+                  f"(weights {model.weight_bytes() / 1e9:.2f} GB)")
         del model
 
 
@@ -217,6 +223,7 @@ def main(argv=None):
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-seq", type=int, default=4096)
     p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--prefill", default="w8a16", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--batch", default=None,
                    help="comma list of user counts, e.g. 1,2,4,8: decode throughput when batched")
     p.set_defaults(func=cmd_bench)
@@ -226,6 +233,7 @@ def main(argv=None):
     p.add_argument("--text", default=str(ROOT / "data/eval.txt"))
     p.add_argument("--dtype", default="float32")
     p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--prefill", default="w8a16", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--window", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=8192)
     p.set_defaults(func=cmd_ppl)

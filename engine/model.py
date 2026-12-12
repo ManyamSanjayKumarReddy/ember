@@ -12,6 +12,7 @@ Shape names used in comments:
 from __future__ import annotations
 
 import json
+import sys
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -194,7 +195,7 @@ class Transformer:
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
-             max_seq: int = 4096, quant: str = "none") -> "Transformer":
+             max_seq: int = 4096, quant: str = "none", prefill: str = "w8a16") -> "Transformer":
         model_dir = Path(model_dir)
         cfg = ModelConfig.from_dir(model_dir)
         max_seq = min(max_seq, cfg.max_position_embeddings)
@@ -225,7 +226,28 @@ class Transformer:
                         weights[name] = t.to(dtype).contiguous()
         model = cls(cfg, weights, max_seq, dtype)
         model.quant = quant
+        model.prefill = model.set_prefill(prefill)
         return model
+
+    def set_prefill(self, mode: str) -> str:
+        """Choose how int8 layers process prompt chunks (quant.PREFILL_MODES).
+        Returns the mode actually used: W8A8 falls back to W8A16 (with a warning)
+        when it can't run here. lm_head always stays W8A16."""
+        from .kernels import w8a8_available
+        from .quant import PREFILL_MODES, Int8Linear, w8a8_group
+        if mode not in PREFILL_MODES:
+            raise ValueError(f"prefill must be one of {PREFILL_MODES}")
+        if mode == "w8a8":
+            reason = (w8a8_available() if self.quant == "int8"
+                      else "it needs int8 weights (--quant int8)")
+            if reason:
+                print(f"warning: --prefill w8a8 unavailable: {reason}; using w8a16", file=sys.stderr)
+                mode = "w8a16"
+        for L in self.layers:
+            for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down):
+                if isinstance(w, Int8Linear):
+                    w.prefill = mode if w8a8_group(w.shape[1]) else "w8a16"
+        return mode
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)

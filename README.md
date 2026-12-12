@@ -32,6 +32,13 @@ Use `--model models/<dir>` to pick a model (or set `ENGINE_MODEL`), `--quant int
 `--temperature 0` for deterministic output, and `--help` on any command for all options.
 The int8 kernel is C++, compiled automatically on first use (~15 s; needs `g++` and `ninja`).
 
+**Optional Rust kernels** (Stage 7; needs [Rust](https://rustup.rs) and a CPU with AVX-VNNI for W8A8):
+```bash
+pip install ./rust                        # builds the engine_rs module (maturin, ~1 min)
+python tests/test_rust_kernels.py         # checks them against the reference math
+python -m engine chat --quant int8 --prefill w8a8 --stats   # faster prompt processing
+```
+
 ### Using the API
 
 ```python
@@ -60,6 +67,9 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/server.py` | OpenAI-compatible API, batching worker loop, SSE streaming, cancellation |
 | `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
+| `rust/src/kernels.rs` | The same decode kernel in **Rust**: `std::arch` intrinsics, rayon work stealing |
+| `rust/src/w8a8.rs` | **W8A8 prefill kernel**: int8 × int8 with AVX-VNNI, 5×2 register tiles, group scales |
+| `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |
@@ -69,6 +79,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `tests/test_batching.py` | Batched vs one-at-a-time give identical text; slots; cancellation |
 | `tests/test_speculative_math.py` | The accept/reject rule reproduces the target distribution; the adaptive-k policy |
 | `tests/test_speculative.py` | Speculative output is identical to plain decoding (draft model and n-gram) |
+| `tests/test_rust_kernels.py` | Rust kernels vs C++ and vs a float simulation; W8A8 through the model |
 | `experiments/` | One-off experiments referenced from the build log |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -109,6 +120,19 @@ python -m engine chat --quant int8 --model models/Qwen2.5-1.5B-Instruct --draft 
 never slows chat down. A draft model must share the target's tokenizer. Speculation is used when one
 request is running; with several, the engine batches instead.
 
+**Faster prompts with `--prefill w8a8`** (Rust AVX-VNNI kernel, Qwen2.5-1.5B int8; BUILD_LOG Steps 31–34).
+Activations are rounded to int8 too (one scale per 128 values), so the multiply runs on int8 instructions
+across all 10 cores:
+
+| | 1024-token prompt (time to first token) | perplexity cost |
+|---|---|---|
+| `--prefill w8a16` (default, C++ + MKL) | 21–25 s | none |
+| `--prefill w8a8` | **13–14 s (1.5–2×)** | +0.5% |
+
+The kernel alone is 2.7× faster; the engine gets less because the cores idle (and slow down) between
+kernel calls while PyTorch does the rest of the layer. Generation speed is unchanged: it's limited by RAM.
+(Measured on battery; numbers will be updated on AC power.)
+
 ## Roadmap
 
 - [x] **Stage 1:** Correct engine in Python + CLI + OpenAI-compatible server
@@ -118,4 +142,5 @@ request is running; with several, the engine batches instead.
 - [x] **Stage 5:** Continuous batching: serve several requests at once (paged KV deferred: not needed at this scale)
 - [x] **Stage 6:** Speculative decoding: a small model or n-gram lookup drafts, the big model verifies (lossless, adaptive)
 - [ ] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
+  (in progress: Rust decode kernel ✓, W8A8 prefill ✓ 1.5–2× faster prompts; next: the whole layer in Rust)
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights

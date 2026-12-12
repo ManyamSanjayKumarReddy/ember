@@ -16,6 +16,19 @@ import torch.nn.functional as F
 
 QUANT_MODES = ("none", "int8")  # int8 = W8A16 (weights int8, math in float32)
 SMALL_M = 16   # up to this many rows use the small-batch kernel (measured: BUILD_LOG Step 21)
+# How int8 layers handle prompt chunks (more than SMALL_M rows):
+#   w8a16: C++, weights -> float32 tiles + MKL (exact same math as decode)
+#   w8a8:  Rust AVX-VNNI kernel, activations rounded to int8 too, one scale per
+#          group of values (2.7x faster, +0.5% perplexity; BUILD_LOG Steps 33-34)
+PREFILL_MODES = ("w8a16", "w8a8")
+
+
+def w8a8_group(k: int) -> int | None:
+    """Activation group size for a layer with k inputs (None: W8A8 not possible)."""
+    for g in (128, 64, 32):
+        if k % g == 0:
+            return g
+    return None
 
 
 def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -37,15 +50,32 @@ class Int8Linear:
         self.q, self.scale = q, scale
         self.shape = tuple(q.shape)
         self.nbytes = self.q.nbytes + self.scale.nbytes
+        self.prefill = "w8a16"      # see PREFILL_MODES; set by Transformer.load
+        self._w8a8 = None           # (group, weight group sums), made on first W8A8 call
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from .kernels import ops
         shape, dtype = x.shape, x.dtype
         x = x.reshape(-1, shape[-1]).float()
-        # The C++ side picks the path from the number of rows M: a streaming
-        # kernel for M=1, a small-batch kernel for M <= SMALL_M, tile+BLAS above.
-        out = ops().int8_linear(x, self.q, self.scale, SMALL_M)
+        if self.prefill == "w8a8" and x.shape[0] > SMALL_M:
+            out = self._w8a8_linear(x)
+        else:
+            # The C++ side picks the path from the number of rows M: a streaming
+            # kernel for M=1, a small-batch kernel for M <= SMALL_M, tile+BLAS above.
+            out = ops().int8_linear(x, self.q, self.scale, SMALL_M)
         return out.reshape(*shape[:-1], -1).to(dtype)
+
+    def _w8a8_linear(self, x: torch.Tensor) -> torch.Tensor:
+        from .kernels import rust
+        if self._w8a8 is None:
+            # Per-group weight sums, to undo the kernel's +128 activation offset.
+            # torch tensors and numpy arrays share memory: no copies here.
+            g = w8a8_group(self.shape[1])
+            self._w8a8 = (g, rust().w8a8_weight_sums(self.q.numpy(), g), self.q.numpy(),
+                          self.scale.numpy())
+            self.nbytes += self._w8a8[1].nbytes
+        g, wsum, qn, sn = self._w8a8
+        return torch.from_numpy(rust().w8a8_linear(x.contiguous().numpy(), qn, sn, wsum, g))
 
 
 class Int8Embedding:

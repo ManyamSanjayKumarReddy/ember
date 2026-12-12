@@ -1,0 +1,111 @@
+"""The Rust kernels (Stage 7) must agree with the reference math.
+
+- int8 decode kernel == the C++ kernel (same math; only summation order differs)
+- W8A8 prefill kernel == a float simulation of "round activations to int8 per group,
+  multiply by the int8 weights"
+- through the model: W8A8 prefill gives (almost) the same next-token distribution
+
+Skipped when engine_rs isn't built (pip install ./rust) or the CPU has no AVX-VNNI.
+The kernels' own unit tests: cd rust && cargo test --release
+Run:  python tests/test_rust_kernels.py
+"""
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from engine.kernels import ops, rust, w8a8_available  # noqa: E402
+from engine.quant import SMALL_M, Int8Linear, quantize_rows, w8a8_group  # noqa: E402
+
+SMOL = ROOT / "models/SmolLM2-135M-Instruct"
+
+
+def skip_reason():
+    return w8a8_available()
+
+
+def fake_w8a8(x, q, scale, group):
+    """W8A8 in float64: activations rounded per group (float32 rounding, as the kernel)."""
+    xg = x.reshape(x.shape[0], -1, group)
+    s = xg.abs().amax(-1, keepdim=True).clamp(min=1e-8) / 127
+    xq = (torch.round(xg / s).clamp(-127, 127) * s).reshape(x.shape)
+    return (xq.double() @ q.double().T) * scale.double()
+
+
+def test_decode_kernel_matches_cpp():
+    torch.manual_seed(0)
+    q, scale = quantize_rows(torch.randn(1000, 1536))
+    for m in (1, 3, 16):
+        x = torch.randn(m, 1536)
+        ref = ops().int8_linear(x, q, scale, SMALL_M)
+        out = torch.from_numpy(rust().int8_linear(x.numpy(), q.numpy(), scale.numpy()))
+        rel = ((out - ref).abs().max() / ref.abs().max()).item()
+        assert rel < 1e-5, (m, rel)
+
+
+def test_w8a8_matches_simulation():
+    torch.manual_seed(0)
+    for n, k in ((2048, 1536), (577, 576), (130, 8960)):   # odd n: partial output blocks
+        g = w8a8_group(k)
+        q, scale = quantize_rows(torch.randn(n, k))
+        x = torch.randn(37, k) * torch.linspace(0.1, 10, k)   # uneven per-channel sizes
+        wsum = rust().w8a8_weight_sums(q.numpy(), g)
+        out = torch.from_numpy(rust().w8a8_linear(x.numpy(), q.numpy(), scale.numpy(), wsum, g))
+        ref = fake_w8a8(x, q, scale, g)
+        rel = ((out.double() - ref).abs().max() / ref.abs().max()).item()
+        assert rel < 1e-5, (n, k, g, rel)
+
+
+def test_int8linear_w8a8_path():
+    torch.manual_seed(0)
+    lin = Int8Linear(torch.randn(300, 576))
+    lin.prefill = "w8a8"
+    x = torch.randn(40, 576)
+    ref = fake_w8a8(x, lin.q, lin.scale, 64).float()           # 576 = 4.5 x 128 -> group 64
+    assert torch.allclose(lin(x), ref, rtol=1e-4, atol=1e-4)
+    # few rows (decode) still use the exact W8A16 path
+    x1 = torch.randn(1, 576)
+    assert torch.allclose(lin(x1), ops().int8_linear(x1, lin.q, lin.scale, SMALL_M))
+
+
+def test_model_w8a8_prefill():
+    from engine.model import Transformer
+    from engine.tokenizer import Tokenizer
+    text = ROOT / "data/eval.txt"
+    if not SMOL.exists() or not text.exists():
+        print("  (SmolLM or data/eval.txt missing: skipping the model check)")
+        return
+    m = Transformer.load(SMOL, quant="int8", max_seq=512, prefill="w8a8")
+    assert m.prefill == "w8a8"
+    # real text: on random tokens the predictions are flat and the top token flips easily
+    ids = torch.tensor(Tokenizer(SMOL).encode(text.read_text()[:4000], add_special_tokens=False)[:300])
+    a = m.forward(ids, m.new_cache(), 0, all_logits=True)
+    m.set_prefill("w8a16")
+    b = m.forward(ids, m.new_cache(), 0, all_logits=True)
+    kl = F.kl_div(F.log_softmax(a, -1), F.log_softmax(b, -1), log_target=True,
+                  reduction="batchmean").item()
+    agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item()
+    print(f"  SmolLM-135M W8A8 vs W8A16: KL {kl:.4f}, same top token {agree:.1%}")
+    assert kl < 0.05 and agree > 0.9, (kl, agree)
+
+
+def test_fallback_without_int8():
+    from engine.model import Transformer
+    if not SMOL.exists():
+        return
+    m = Transformer.load(SMOL, quant="none", max_seq=128, prefill="w8a8")   # warns
+    assert m.prefill == "w8a16"
+
+
+if __name__ == "__main__":
+    reason = skip_reason()
+    if reason:
+        print(f"SKIP: {reason}")
+        sys.exit(0)
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"ok  {name}")

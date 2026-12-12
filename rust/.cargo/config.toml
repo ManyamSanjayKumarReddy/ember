@@ -1,0 +1,4 @@
+# Compile for this machine's CPU (like -march=native in the C++ kernel), so the
+# compiler may use AVX2/FMA/AVX-VNNI everywhere, not just in our hand-written parts.
+[build]
+rustflags = ["-C", "target-cpu=native"]

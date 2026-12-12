@@ -70,13 +70,14 @@ class Engine:
                  max_seq: int = 4096, threads: int | None = None,
                  prefill_chunk: int = 256, quant: str = "none",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
-                 draft: str | None = None, spec_k: int = 4, adaptive: bool = True):
+                 draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
+                 prefill: str = "w8a16"):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
         self.tokenizer = Tokenizer(model_dir)
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
-                                       quant=quant)
+                                       quant=quant, prefill=prefill)
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         self.prefill_chunk = prefill_chunk
@@ -106,7 +107,7 @@ class Engine:
         self.draft_model: Transformer | None = None
         if draft and draft != "ngram":
             self.draft_model = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq,
-                                                quant=quant)
+                                                quant=quant, prefill=prefill)
             if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size or \
                     self.draft_model.cfg.vocab_size != self.cfg.vocab_size:
                 raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")
