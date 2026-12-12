@@ -1,11 +1,12 @@
-//! One whole transformer layer for a prompt chunk, in Rust (BUILD_LOG Step 35).
+//! One whole transformer layer in Rust: prompt chunks (BUILD_LOG Step 35) and, since
+//! Step 41, decode steps too, with int8 or packed GGUF (4/6/8-bit) weights.
 //!
 //! Why: with PyTorch doing the small ops between our matmuls, the cores idle
 //! between kernel calls and clock down (Step 34b). Here one thread pool runs the
 //! entire layer, so the cores stay busy and the small ops use all of them too.
 //!
-//! The math is exactly `Transformer._attention` + `_mlp` in engine/model.py with
-//! W8A8 matmuls (Llama / Qwen2-style layer: optional QKV bias, no q/k norms):
+//! The math is exactly `Transformer._attention` + `_mlp` in engine/model.py
+//! (Llama / Qwen2-style layer: optional QKV bias, no q/k norms):
 //!
 //! ```text
 //! x += Wo · attention(RoPE(Wqkv · rmsnorm(x) + b), KV cache)
@@ -17,10 +18,16 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::kernels::{int8_linear, DEFAULT_CHUNK};
+use crate::kquants::{linear_q8, quantize_acts32, Format};
 use crate::pool;
 use crate::w8a8::{quantize_acts, w8a8_linear};
 
-/// Time spent in each phase of `prefill_layer`, summed over calls (nanoseconds).
+/// Up to this many rows, int8 weights use the exact W8A16 kernel (decode, speculative
+/// verify): the same math as the PyTorch path's. Same value as SMALL_M in engine/quant.py.
+pub const SMALL_ROWS: usize = 16;
+
+/// Time spent in each phase of `forward_layer`, summed over calls (nanoseconds).
 /// Cheap (a clock read per phase per layer); read and reset with `take_profile`.
 pub const PHASES: [&str; 8] =
     ["norm", "qkv matmul", "rope+cache", "attention", "o matmul", "gate_up matmul", "silu", "down matmul"];
@@ -39,32 +46,76 @@ impl Clock {
     }
 }
 
-/// An int8 weight matrix [n, k] ready for W8A8: per-row scales, per-group sums.
-pub struct Linear<'a> {
-    pub q: &'a [i8],
-    pub scale: &'a [f32],
-    pub wsum: &'a [f32],
-    pub n: usize,
-    pub k: usize,
-    pub group: usize,
+/// A weight matrix [n, k] in one of the formats the layer can multiply with.
+pub enum Weight<'a> {
+    /// Our int8 (per-row scales). ≤ SMALL_ROWS rows: W8A16 (exact decode math);
+    /// more: W8A8 with activation groups of `group` (wsum = per-group weight sums).
+    Int8 { q: &'a [i8], scale: &'a [f32], wsum: &'a [f32], group: usize, n: usize, k: usize },
+    /// A GGUF file's packed formats; several parts (e.g. Q, K, V) are stacked row-wise
+    /// and share one rounding of the input (W4A8, Step 40b). Part = (raw rows, format, rows).
+    Packed { parts: Vec<(&'a [u8], Format, usize)>, n: usize, k: usize },
 }
 
-impl Linear<'_> {
-    /// out[t, n] = self · x[t, k], with x rounded to int8 per group.
+impl Weight<'_> {
+    pub fn n(&self) -> usize {
+        match self { Weight::Int8 { n, .. } | Weight::Packed { n, .. } => *n }
+    }
+    pub fn k(&self) -> usize {
+        match self { Weight::Int8 { k, .. } | Weight::Packed { k, .. } => *k }
+    }
+    /// Do the stored arrays have the sizes [n, k] needs?
+    fn consistent(&self) -> bool {
+        match self {
+            Weight::Int8 { q, scale, wsum, group, n, k } => {
+                q.len() == n * k && scale.len() == *n && *group > 0 && group % 32 == 0
+                    && k % group == 0 && wsum.len() == n * (k / group)
+            }
+            Weight::Packed { parts, n, k } => {
+                k % 32 == 0 && parts.iter().map(|p| p.2).sum::<usize>() == *n
+                    && parts.iter().all(|(w, f, rows)| k % f.block() == 0 && w.len() == rows * f.row_bytes(*k))
+            }
+        }
+    }
+    /// out[t, n] = self . x[t, k]
     fn apply(&self, x: &[f32], t: usize, out: &mut [f32]) {
-        let a = quantize_acts(x, t, self.k, self.group);
-        w8a8_linear(&a, self.q, self.scale, self.wsum, self.n, out);
+        match self {
+            Weight::Int8 { q, scale, wsum, group, n, k } => {
+                if t <= SMALL_ROWS {
+                    int8_linear(x, t, q, scale, *n, *k, out, DEFAULT_CHUNK);
+                } else {
+                    let a = quantize_acts(x, t, *k, *group);
+                    w8a8_linear(&a, q, scale, wsum, *n, out);
+                }
+            }
+            Weight::Packed { parts, n, k } => {
+                let a = quantize_acts32(x, t, *k);
+                if parts.len() == 1 {
+                    let (w, f, rows) = parts[0];
+                    linear_q8(&a, w, f, rows, out);
+                    return;
+                }
+                let mut col = 0;
+                for &(w, f, rows) in parts {
+                    let mut part = vec![0f32; t * rows];
+                    linear_q8(&a, w, f, rows, &mut part);
+                    for i in 0..t {
+                        out[i * n + col..i * n + col + rows].copy_from_slice(&part[i * rows..(i + 1) * rows]);
+                    }
+                    col += rows;
+                }
+            }
+        }
     }
 }
 
 pub struct LayerWeights<'a> {
     pub attn_norm: &'a [f32],
-    pub wqkv: Linear<'a>,
+    pub wqkv: Weight<'a>,
     pub bqkv: Option<&'a [f32]>,
-    pub wo: Linear<'a>,
+    pub wo: Weight<'a>,
     pub mlp_norm: &'a [f32],
-    pub w_gate_up: Linear<'a>,
-    pub w_down: Linear<'a>,
+    pub w_gate_up: Weight<'a>,
+    pub w_down: Weight<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,16 +133,13 @@ pub struct Dims {
 /// k_cache / v_cache [max_seq, kv_heads, head_dim]. cos/sin: [t, head_dim/2].
 /// Returns an error (and changes nothing) if the shapes don't fit together.
 #[allow(clippy::too_many_arguments)]
-pub fn prefill_layer(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims,
+pub fn forward_layer(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims,
                      k_cache: &mut [f32], v_cache: &mut [f32], start: usize,
                      cos: &[f32], sin: &[f32]) -> Result<(), String> {
     let Dims { d, heads, kv_heads, head_dim: hd, inter, eps } = dims;
     let (qd, kvd) = (heads * hd, kv_heads * hd);
     let nqkv = qd + 2 * kvd;
-    let lin_ok = |l: &Linear, n: usize, k: usize| {
-        l.n == n && l.k == k && l.q.len() == n * k && l.scale.len() == n && l.group > 0
-            && l.group % 32 == 0 && k % l.group == 0 && l.wsum.len() == n * (k / l.group)
-    };
+    let lin_ok = |l: &Weight, n: usize, k: usize| l.n() == n && l.k() == k && l.consistent();
     let checks = [
         (x.len() == t * d, "x must be [t, d]"),
         (k_cache.len() >= (start + t) * kvd && v_cache.len() == k_cache.len(), "KV cache too small"),
@@ -226,6 +274,22 @@ fn attention(qkv: &[f32], nqkv: usize, keys: &[f32], values: &[f32], start: usiz
     let simd = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     let simd = false;
+    if out.len() / qd <= ROWS {
+        // Few rows (decode): a block of rows would be a single task, one core doing all of
+        // attention. Instead one task per (row, head), so every core helps (Step 41).
+        let heads = dims.heads;
+        out.par_chunks_mut(dims.head_dim).enumerate().for_each_init(Vec::new, |scores, (idx, o)| {
+            let ctx = Block { qkv, nqkv, keys, values, start, dims, i0: idx / heads };
+            #[cfg(target_arch = "x86_64")]
+            if simd {
+                // SAFETY: AVX2 and FMA were detected just above.
+                unsafe { attend_head_avx2(&ctx, idx % heads, scores, o) };
+                return;
+            }
+            attend_head::<false>(&ctx, idx % heads, scores, o);
+        });
+        return;
+    }
     // One task per block of ROWS rows (all heads): the work stealing pool evens out
     // that later rows (which see more keys) take longer.
     out.par_chunks_mut(ROWS * qd).enumerate().for_each_init(Vec::new, |scores, (b, o)| {
@@ -256,6 +320,43 @@ struct Block<'a> {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn attend_block_avx2(ctx: &Block, scores: &mut Vec<f32>, out: &mut [f32]) {
     attend_block::<true>(ctx, scores, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attend_head_avx2(ctx: &Block, h: usize, scores: &mut Vec<f32>, out: &mut [f32]) {
+    attend_head::<true>(ctx, h, scores, out)
+}
+
+/// Attention of one query head h of row i0: out [hd].
+#[inline(always)]
+fn attend_head<const FMA: bool>(c: &Block, h: usize, scores: &mut Vec<f32>, out: &mut [f32]) {
+    let Dims { heads, kv_heads, head_dim: hd, .. } = c.dims;
+    let (kvh, kvd) = (h / (heads / kv_heads), kv_heads * hd);
+    let q = &c.qkv[c.i0 * c.nqkv + h * hd..][..hd];
+    let n = c.start + c.i0 + 1;
+    let scale = 1.0 / (hd as f32).sqrt();
+    scores.clear();
+    let mut max = f32::NEG_INFINITY;
+    for j in 0..n {
+        let s = dot8::<FMA>(q, &c.keys[j * kvd + kvh * hd..][..hd]) * scale;
+        max = max.max(s);
+        scores.push(s);
+    }
+    let mut sum = 0f32;
+    for s in scores.iter_mut() {
+        *s = (*s - max).exp();
+        sum += *s;
+    }
+    out.fill(0.0);
+    for (j, &p) in scores.iter().enumerate() {
+        let v = &c.values[j * kvd + kvh * hd..][..hd];
+        for (o, &v) in out.iter_mut().zip(v) {
+            *o = madd::<FMA>(p, v, *o);
+        }
+    }
+    let inv = 1.0 / sum;
+    out.iter_mut().for_each(|o| *o *= inv);
 }
 
 /// a * b + c; one instruction with FMA, otherwise two (mul_add without hardware
@@ -376,8 +477,10 @@ mod tests {
     fn attention_matches_reference() {
         let mut seed = 7;
         // t not a multiple of ROWS (partial last block); hd = 12 has a dot-product tail;
-        // start > 0 means earlier keys are already in the cache.
-        for (heads, kv_heads, hd, start, t) in [(6, 2, 16, 5, 7), (4, 4, 12, 0, 9), (3, 1, 8, 0, 1)] {
+        // start > 0 means earlier keys are already in the cache. t ≤ ROWS takes the
+        // per-(row, head) decode path.
+        for (heads, kv_heads, hd, start, t) in
+            [(6, 2, 16, 5, 7), (4, 4, 12, 0, 9), (3, 1, 8, 0, 1), (8, 2, 12, 20, 1), (8, 2, 16, 20, 3)] {
             let d = Dims { d: 0, heads, kv_heads, head_dim: hd, inter: 0, eps: 0.0 };
             let nqkv = (heads + 2 * kv_heads) * hd;
             let qkv = rand_vec(t * nqkv, &mut seed);

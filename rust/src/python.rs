@@ -76,32 +76,57 @@ fn w8a8_linear<'py>(
     Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
 }
 
-/// An int8 weight matrix for W8A8, as Python passes it: (q [n, k], scale [n], wsum [n, k/group], group).
-type LinArg<'py> = (PyReadonlyArray2<'py, i8>, PyReadonlyArray1<'py, f32>, PyReadonlyArray2<'py, f32>, usize);
-
-fn lin<'a>(a: &'a LinArg) -> PyResult<layer::Linear<'a>> {
-    Ok(layer::Linear {
-        q: a.0.as_slice()?, scale: a.1.as_slice()?, wsum: a.2.as_slice()?,
-        n: a.0.shape()[0], k: a.0.shape()[1], group: a.3,
-    })
+/// A layer weight as Python passes it: either our int8, as the tuple
+/// (q int8 [n, k], scale [n], wsum [n, k/group], group), or a GGUF file's packed rows,
+/// as a list of parts [(raw uint8 [rows, bytes per row], ggml type id), ...] stacked row-wise.
+#[derive(FromPyObject)]
+enum WArg<'py> {
+    Int8((PyReadonlyArray2<'py, i8>, PyReadonlyArray1<'py, f32>, PyReadonlyArray2<'py, f32>, usize)),
+    Packed(Vec<(PyReadonlyArray2<'py, u8>, u32)>),
 }
 
-/// One whole transformer layer for a prompt chunk (BUILD_LOG Step 35): updates
-/// x [t, d] in place and writes keys/values into k_cache/v_cache
+impl WArg<'_> {
+    fn weight(&self) -> PyResult<layer::Weight<'_>> {
+        match self {
+            WArg::Int8((q, scale, wsum, group)) => Ok(layer::Weight::Int8 {
+                q: q.as_slice()?, scale: scale.as_slice()?, wsum: wsum.as_slice()?,
+                group: *group, n: q.shape()[0], k: q.shape()[1],
+            }),
+            WArg::Packed(parts) => {
+                let mut out = Vec::with_capacity(parts.len());
+                let (mut n, mut k) = (0, None);
+                for (raw, type_id) in parts {
+                    let (fmt, kk) = gguf_format(*type_id, raw.shape()[1])?;
+                    if k.is_some_and(|k| k != kk) {
+                        return Err(PyValueError::new_err("packed parts have different widths"));
+                    }
+                    k = Some(kk);
+                    n += raw.shape()[0];
+                    out.push((raw.as_slice()?, fmt, raw.shape()[0]));
+                }
+                let k = k.ok_or_else(|| PyValueError::new_err("a packed weight needs at least one part"))?;
+                Ok(layer::Weight::Packed { parts: out, n, k })
+            }
+        }
+    }
+}
+
+/// One whole transformer layer (BUILD_LOG Steps 35, 41), for a prompt chunk or a decode
+/// step: updates x [t, d] in place and writes keys/values into k_cache/v_cache
 /// [max_seq, kv_heads, head_dim] (this layer's slice of the KV cache) at
 /// positions start..start+t. cos/sin: [t, head_dim/2].
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn prefill_layer<'py>(
+fn forward_layer<'py>(
     py: Python<'py>,
     mut x: PyReadwriteArray2<'py, f32>,
     attn_norm: PyReadonlyArray1<'py, f32>,
-    wqkv: LinArg<'py>,
+    wqkv: WArg<'py>,
     bqkv: Option<PyReadonlyArray1<'py, f32>>,
-    wo: LinArg<'py>,
+    wo: WArg<'py>,
     mlp_norm: PyReadonlyArray1<'py, f32>,
-    w_gate_up: LinArg<'py>,
-    w_down: LinArg<'py>,
+    w_gate_up: WArg<'py>,
+    w_down: WArg<'py>,
     mut k_cache: PyReadwriteArray3<'py, f32>,
     mut v_cache: PyReadwriteArray3<'py, f32>,
     start: usize,
@@ -111,18 +136,18 @@ fn prefill_layer<'py>(
 ) -> PyResult<()> {
     let (t, d) = (x.shape()[0], x.shape()[1]);
     let (kv_heads, hd) = (k_cache.shape()[1], k_cache.shape()[2]);
-    if hd == 0 || wo.0.shape()[1] % hd != 0 {
+    let (wqkv, wo, w_gate_up, w_down) = (wqkv.weight()?, wo.weight()?, w_gate_up.weight()?, w_down.weight()?);
+    if hd == 0 || wo.k() % hd != 0 {
         return Err(PyValueError::new_err("wo's width must be a multiple of head_dim"));
     }
-    let dims = layer::Dims { d, heads: wo.0.shape()[1] / hd, kv_heads, head_dim: hd,
-                             inter: w_down.0.shape()[1], eps };
+    let dims = layer::Dims { d, heads: wo.k() / hd, kv_heads, head_dim: hd, inter: w_down.k(), eps };
     let w = layer::LayerWeights {
-        attn_norm: attn_norm.as_slice()?, wqkv: lin(&wqkv)?, bqkv: bqkv.as_ref().map(|b| b.as_slice()).transpose()?,
-        wo: lin(&wo)?, mlp_norm: mlp_norm.as_slice()?, w_gate_up: lin(&w_gate_up)?, w_down: lin(&w_down)?,
+        attn_norm: attn_norm.as_slice()?, wqkv, bqkv: bqkv.as_ref().map(|b| b.as_slice()).transpose()?,
+        wo, mlp_norm: mlp_norm.as_slice()?, w_gate_up, w_down,
     };
     let (xs, kc, vc) = (x.as_slice_mut()?, k_cache.as_slice_mut()?, v_cache.as_slice_mut()?);
     let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
-    py.detach(|| layer::prefill_layer(xs, t, &w, dims, kc, vc, start, cs, ss))
+    py.detach(|| layer::forward_layer(xs, t, &w, dims, kc, vc, start, cs, ss))
         .map_err(PyValueError::new_err)
 }
 
@@ -179,7 +204,7 @@ fn dequantize<'py>(py: Python<'py>, w: PyReadonlyArray2<'py, u8>, type_id: u32)
     Ok(Array2::from_shape_vec((n, k), out).expect("shape").into_pyarray(py))
 }
 
-/// Seconds spent in each phase of prefill_layer since the last call: [(phase, seconds)].
+/// Seconds spent in each phase of forward_layer since the last call: [(phase, seconds)].
 #[pyfunction]
 fn layer_profile() -> Vec<(&'static str, f64)> {
     layer::take_profile()
@@ -208,7 +233,7 @@ fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(int8_linear, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_weight_sums, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_linear, m)?)?;
-    m.add_function(wrap_pyfunction!(prefill_layer, m)?)?;
+    m.add_function(wrap_pyfunction!(forward_layer, m)?)?;
     m.add_function(wrap_pyfunction!(layer_profile, m)?)?;
     m.add_function(wrap_pyfunction!(quant_linear, m)?)?;
     m.add_function(wrap_pyfunction!(quant_linear_q8, m)?)?;

@@ -436,9 +436,17 @@ const IN_GROUP: usize = 4;
 pub fn quant_linear_q8(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
     assert!(k % fmt.block() == 0 && k % 32 == 0, "k must be a multiple of the block size");
     assert_eq!(x.len(), m * k, "x must be [m, k]");
+    let a = quantize_acts32(x, m, k);
+    linear_q8(&a, w, fmt, n, out);
+}
+
+/// out[m, n] = (already rounded) inputs `a` . W[n, k]^T: lets several weight matrices that
+/// share an input (Q, K, V) round it only once.
+pub fn linear_q8(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
+    let (m, k) = (a.m, a.k);
+    assert!(k % fmt.block() == 0, "k must be a multiple of the block size");
     assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
     assert_eq!(out.len(), m * n, "out must be [m, n]");
-    let a = quantize_acts32(x, m, k);
     let vnni = crate::w8a8::has_avx_vnni();
     let rb = fmt.row_bytes(k);
     let mut out_t = if m == 1 { Vec::new() } else { vec![0f32; n * m] };
@@ -455,7 +463,7 @@ pub fn quant_linear_q8(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: 
                         macro_rules! go {
                             ($R:literal) => {{
                                 // SAFETY: VNNI detected; row is whole blocks; i0 + R <= m.
-                                let v = unsafe { vnni::dot_rows::<$R>(fmt, row, &a, i0) };
+                                let v = unsafe { vnni::dot_rows::<$R>(fmt, row, a, i0) };
                                 acc[i0..i0 + $R].copy_from_slice(&v);
                             }};
                         }
@@ -464,7 +472,7 @@ pub fn quant_linear_q8(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: 
                         continue;
                     }
                     for i in i0..i0 + g {
-                        acc[i] = dot_q8_scalar(fmt, row, &a, i);
+                        acc[i] = dot_q8_scalar(fmt, row, a, i);
                     }
                     i0 += g;
                 }

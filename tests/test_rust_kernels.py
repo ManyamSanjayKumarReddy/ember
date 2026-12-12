@@ -4,6 +4,7 @@
 - W8A8 prefill kernel == a float simulation of "round activations to int8 per group,
   multiply by the int8 weights"
 - through the model: W8A8 prefill gives (almost) the same next-token distribution
+- decode steps through whole Rust layers == the PyTorch path (Step 41)
 
 Skipped when engine_rs isn't built (pip install ./rust) or the CPU has no AVX-VNNI.
 The kernels' own unit tests: cd rust && cargo test --release
@@ -110,7 +111,34 @@ def test_model_w8a8_prefill():
         assert kl < 0.05 and agree > 0.9, (name, kl, agree)
 
 
-def test_prefill_layer_rejects_bad_shapes():
+def decode_logits(m, ids, prompt_len):
+    """Teacher-forced decode: the prompt in one chunk, then one token at a time.
+    Returns the logits of every decode step [len(ids) - prompt_len, V]."""
+    c = m.new_cache()
+    m.forward(ids[:prompt_len], c, 0)
+    return torch.cat([m.forward(ids[i:i + 1], c, i) for i in range(prompt_len, len(ids))])
+
+
+def test_rust_decode_matches_pytorch():
+    """Decode steps in whole Rust layers (Step 41) do the same math as the PyTorch path
+    (W8A16 matmuls are continuous, unlike W8A8): only the summation order differs."""
+    from engine.model import Transformer
+    from engine.tokenizer import Tokenizer
+    text = ROOT / "data/eval.txt"
+    if not SMOL.exists() or not text.exists():
+        return
+    m = Transformer.load(SMOL, quant="int8", max_seq=256, prefill="w8a16")
+    assert m.rust_layers and not m.rust_chunks   # w8a16 prompt chunks stay in PyTorch
+    ids = torch.tensor(Tokenizer(SMOL).encode(text.read_text()[:2000], add_special_tokens=False)[:120])
+    rs = decode_logits(m, ids, 100)
+    m.rust_layers = False
+    pt = decode_logits(m, ids, 100)
+    rel = ((rs - pt).abs().max() / pt.abs().max()).item()
+    print(f"  SmolLM-135M int8 decode, Rust layers vs PyTorch: max relative diff {rel:.1e}")
+    assert rel < 1e-4 and torch.equal(rs.argmax(-1), pt.argmax(-1)), rel
+
+
+def test_forward_layer_rejects_bad_shapes():
     from engine.model import Transformer
     if not SMOL.exists():
         return
@@ -118,7 +146,7 @@ def test_prefill_layer_rejects_bad_shapes():
     c = m.new_cache()
     x = torch.zeros(20, m.cfg.hidden_size + 1).numpy()      # wrong width
     try:
-        rust().prefill_layer(x, *m._rust_layer_args()[0], c.k[0].numpy(), c.v[0].numpy(), 0,
+        rust().forward_layer(x, *m._rust_layer_args()[0], c.k[0].numpy(), c.v[0].numpy(), 0,
                              m.rope_cos[:20].numpy(), m.rope_sin[:20].numpy(), 1e-6)
     except ValueError as e:      # a Python error, not a crash
         print(f"  bad shapes rejected: {e}")

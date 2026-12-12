@@ -3,6 +3,7 @@
 - tokenizer rebuilt from the file == the Hugging Face tokenizer of the same model (if both are here)
 - config from metadata == config.json (except fields GGUF stores differently)
 - the packed 4-bit model predicts like the original model on real text (4-bit error only)
+- whole Rust layers (Step 41) give the same predictions as the PyTorch path, prompt and decode
 Skipped for files/models that aren't downloaded.
 Run:  python tests/test_gguf_model.py
 """
@@ -63,6 +64,32 @@ def test_packed_model_predicts_like_original():
     agree = (ref.argmax(-1) == q4.argmax(-1)).float().mean().item()
     print(f"  packed Q4_K_M vs original: KL {kl:.3f}, same top token {agree:.1%}")
     assert kl < 0.3 and agree > 0.75, (kl, agree)    # a wrong bit anywhere gives KL >> 1
+
+
+def test_rust_layers_match_pytorch():
+    """Packed weights in whole Rust layers vs the PyTorch path with the same kernels. Inputs
+    are rounded to int8 (W4A8), a discontinuous step (BUILD_LOG Step 35), so tiny float
+    differences can flip a rounding: compare the distributions, not the bits. Nudging the
+    input by 1e-6 moves the PyTorch path itself by as much (KL ~0.004; BUILD_LOG Step 41)."""
+    from engine.model import Transformer
+    m = Transformer.load(GGUF, max_seq=256)
+    assert m.rust_layers and m.rust_chunks
+    ids = torch.tensor(Tokenizer(GGUF).encode(TEXT[:3000], add_special_tokens=False)[:140])
+
+    def run():   # a prompt chunk, then teacher-forced decode steps
+        c = m.new_cache()
+        out = [m.forward(ids[:100], c, 0, all_logits=True)]
+        out += [m.forward(ids[i:i + 1], c, i) for i in range(100, len(ids))]
+        return torch.cat(out).float()
+
+    rs = run()
+    m.rust_layers = False
+    pt = run()
+    lp, lq = F.log_softmax(pt, -1), F.log_softmax(rs, -1)
+    kl = (lp.exp() * (lp - lq)).sum(-1).mean().item()
+    agree = (rs.argmax(-1) == pt.argmax(-1)).float().mean().item()
+    print(f"  Q4_K_M, Rust layers vs PyTorch path: KL {kl:.5f}, same top token {agree:.1%}")
+    assert kl < 0.02 and agree > 0.95, (kl, agree)
 
 
 if __name__ == "__main__":

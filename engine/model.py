@@ -287,22 +287,39 @@ class Transformer:
             for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down):
                 if isinstance(w, Int8Linear):
                     w.prefill = mode if w8a8_group(w.shape[1]) else "w8a16"
-        # Whole layers in Rust (Step 35) for Llama/Qwen2-style float32 layers
-        # whose four matmuls can all run W8A8.
-        self.rust_layers = mode == "w8a8" and self.dtype == torch.float32 and all(
-            L.q_norm is None and all(isinstance(w, Int8Linear) and w.prefill == "w8a8"
-                                     for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down))
-            for L in self.layers)
+        # Whole layers in Rust (Steps 35, 41) for Llama/Qwen2-style float32 layers whose
+        # four matmuls Rust can do: int8 (W8A16 for decode, W8A8 for prompt chunks) or
+        # packed GGUF formats. rust_chunks: prompt chunks too (int8 ones only with w8a8).
+        from .kernels import rust
+        from .quant import GGUFLinear, rust_supports
+
+        def rust_can(w) -> bool:
+            if isinstance(w, GGUFLinear):
+                return all(rust_supports(tid) for _, tid in w.parts)
+            return isinstance(w, Int8Linear) and w8a8_group(w.shape[1]) is not None
+
+        mats = [w for L in self.layers for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down)]
+        self.rust_layers = (rust() is not None and self.dtype == torch.float32
+                            and all(L.q_norm is None for L in self.layers)
+                            and all(rust_can(w) for w in mats))
+        self.rust_chunks = self.rust_layers and (
+            mode == "w8a8" or not any(isinstance(w, Int8Linear) for w in mats))
         self.prefill = mode
         return mode
 
     def _rust_layer_args(self) -> list[tuple]:
-        """Per layer, the weights as numpy arrays (shared memory), built once."""
+        """Per layer, the weights in the form engine_rs.forward_layer takes (numpy arrays
+        sharing memory with the model's): built once."""
+        from .quant import GGUFLinear
+
+        def arg(w):   # int8: a (q, scale, wsum, group) tuple; GGUF: a list of parts
+            return list(w.parts) if isinstance(w, GGUFLinear) else w.w8a8_args()
+
         if getattr(self, "_rust_args", None) is None:
             self._rust_args = [
-                (L.attn_norm.numpy(), L.wqkv.w8a8_args(),
-                 None if L.bqkv is None else L.bqkv.numpy(), L.wo.w8a8_args(),
-                 L.mlp_norm.numpy(), L.w_gate_up.w8a8_args(), L.w_down.w8a8_args())
+                (L.attn_norm.numpy(), arg(L.wqkv),
+                 None if L.bqkv is None else L.bqkv.numpy(), arg(L.wo),
+                 L.mlp_norm.numpy(), arg(L.w_gate_up), arg(L.w_down))
                 for L in self.layers]
         return self._rust_args
 
@@ -434,14 +451,16 @@ class Transformer:
 
         x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
         eps = self.cfg.rms_norm_eps
-        if len(seqs) == 1 and lens[0] > SMALL_M and getattr(self, "rust_layers", False):
-            # A prompt chunk with --prefill w8a8: each whole layer in Rust (Step 35).
+        if len(seqs) == 1 and getattr(self, "rust_layers", False) and (
+                lens[0] <= SMALL_M or self.rust_chunks):
+            # One sequence (a decode step, a speculative check or a prompt chunk):
+            # each whole layer in Rust (Steps 35, 41).
             from .kernels import rust
             x = x.contiguous()
             xn, cn, sn = x.numpy(), cos.contiguous().numpy(), sin.contiguous().numpy()
             cache, start = seqs[0][1], seqs[0][2]
             for i, args in enumerate(self._rust_layer_args()):
-                rust().prefill_layer(xn, *args, cache.k[i].numpy(), cache.v[i].numpy(),
+                rust().forward_layer(xn, *args, cache.k[i].numpy(), cache.v[i].numpy(),
                                      start, cn, sn, eps)
         else:
             for i, L in enumerate(self.layers):

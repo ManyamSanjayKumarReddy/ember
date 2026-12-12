@@ -640,3 +640,12 @@ the extra unpacking arithmetic is nearly free because the CPU was waiting for me
 ### Memory math for bigger models
 Weights RAM ≈ parameters × bits ÷ 8. A 7B model at ~4.8 bits ≈ 4.4 GB, plus KV cache. Decode speed ≈
 bandwidth ÷ weight bytes, so on this laptop (≈ 20 GB/s), about 4–5 tokens/s for a 4.4 GB model.
+
+### Spin-waiting threads (OpenMP wait policy)
+When a parallel loop ends, thread-pool workers don't go to sleep at once: they spin (busy-loop) for a while in
+case more work comes, because waking a sleeping thread costs microseconds. Great when one library runs
+back-to-back loops; harmful when two thread pools take turns (PyTorch's OpenMP and our Rust rayon pool), since
+each pool's spinning threads occupy the cores the other one needs. Step 41: the 4-bit decode step through the
+PyTorch path took 269 ms per token for this reason, versus 60 ms with whole layers in Rust (one handoff per
+layer). `OMP_WAIT_POLICY=PASSIVE` makes OpenMP threads sleep at once: it helps the mixed case but slows
+pure-OpenMP code, so the real fix is not mixing the pools in hot loops.
