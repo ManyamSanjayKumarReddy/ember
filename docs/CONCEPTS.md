@@ -10,7 +10,7 @@ Stages 6–8 are not built yet; their sections are here so you can read ahead.
 [Stage 1](#stage-1-a-working-engine) · [Stage 2](#stage-2-measuring-speed) ·
 [Stage 3](#stage-3-quantization) · [Stage 4](#stage-4-prefix-caching) ·
 [Stage 5](#stage-5-continuous-batching) · [Stage 6](#stage-6-speculative-decoding) ·
-[Stage 7](#stage-7-rust-core) · [Stage 8](#stage-8-gguf-and-4-bit-models-upcoming)
+[Stage 7](#stage-7-rust-core) · [Stage 8](#stage-8-gguf-and-4-bit-models)
 
 ---
 
@@ -574,26 +574,69 @@ cache" idea as tiling.
 
 ---
 
-## Stage 8: GGUF and 4-bit models (upcoming)
+## Stage 8: GGUF and 4-bit models
 
 ### GGUF
-The single-file model format used by llama.cpp and Ollama. One file holds the weights (often already
-quantized), the tokenizer and the configuration. Supporting it lets us run the huge library of
-models already published in that format.
+The single-file model format used by llama.cpp and Ollama. One file holds the configuration, the tokenizer
+and the weights (usually already quantized). Layout: a small **header** (magic bytes `GGUF`, version, counts),
+then **metadata** as key → value pairs (`qwen2.block_count = 28`, `tokenizer.ggml.tokens = [...]`), then one
+**tensor info** per weight (name, shape, format, where its bytes start), then the raw tensor data, each
+tensor starting at a multiple of the **alignment** (32 bytes by default).
 
-### 4-bit quantization, packing
-Storing each weight in **4 bits** (16 possible values) = ½ byte. Two weights are **packed** into one byte.
-Memory for a 7B model: float32 28 GB → int8 7 GB → 4-bit ~4 GB, which fits in this laptop's RAM.
+### Binary parsing, little-endian
+Reading a file as raw bytes: "the next 4 bytes are an unsigned 32-bit integer", "then 8 bytes of length,
+then that many bytes of UTF-8 text". **Little-endian** = the lowest byte comes first (how x86 and ARM store
+numbers), so the bytes `03 00 00 00` mean 3.
 
-### Quantization formats: Q8_0, Q4_0, Q4_K (k-quants)
-llama.cpp's named formats. **Q8_0:** int8 with one scale per block of 32 weights. **Q4_0:** 4-bit with one
-scale per block of 32. **K-quants** (Q4_K, Q5_K, …) use "super-blocks" with scales that are themselves
-quantized, for better accuracy at the same size.
+### Memory-mapped file (mmap)
+Asking the OS to make a file *look like* memory: nothing is read up front; a page (4 KB) is loaded from disk
+the first time it's touched, and the OS can drop it again under memory pressure. Lets a 4 GB model "load"
+instantly, and the weights are shared between processes using the same file.
+
+### 4-bit quantization, packing, nibbles
+Storing each weight in **4 bits** (16 possible values) = ½ byte. Two weights are **packed** into one byte:
+the low **nibble** (bits 0–3) and the high nibble (bits 4–7). Unpacking is two cheap instructions
+(`and 0x0F`, `shift right 4`). Memory for a 7B model: float32 28 GB → int8 7 GB → 4-bit ~4 GB.
+
+### Block quantization
+Instead of one scale per row (our int8, Stage 3), one scale per small **block** of weights (32 in llama.cpp).
+A big weight only spoils the precision of its own 32 neighbours. Essential at 4 bits, where there are only
+16 levels to share.
+
+### Quantization formats: Q8_0, Q4_0, Q4_K, Q6_K (k-quants)
+llama.cpp's named formats. **Q8_0:** int8, one float16 scale per block of 32 (8.5 bits per weight).
+**Q4_0:** 4-bit, one scale per 32 (4.5 bits). **K-quants** group 8 blocks of 32 into a **super-block** of 256:
+one float16 scale for the super-block, and 6-bit scales for each block *relative* to it, so the per-block
+scales cost little. **Q4_K** = 4.5 bits per weight with a scale *and* a minimum per block; **Q6_K** = 6.56
+bits. A "**Q4_K_M**" file mixes them: most tensors Q4_K, the most sensitive ones (part of `ffn_down`/`attn_v`,
+the output layer) Q6_K.
 
 ### Zero-point / asymmetric quantization
-Instead of mapping zero to zero (symmetric), store a **minimum** (offset) as well as a scale, so the 16
-available values cover the actual range of the weights more tightly.
+Instead of mapping zero to zero (symmetric: w = scale · q), also store a **minimum** (offset):
+w = scale · q − min. The 16 levels then cover the actual range of a block (e.g. −0.1…+0.5) instead of a range
+symmetric around zero (−0.5…+0.5), which wastes levels. Q4_K is asymmetric; Q4_0, Q8_0 and Q6_K are symmetric.
+
+### AWQ (activation-aware weight quantization) rescaling
+Before quantizing, multiply channel c of a norm by s_c and divide column c of the next matrix by s_c: the
+model computes exactly the same thing, but the columns that meet large activations get "easier" to quantize.
+Qwen's official GGUF files are made this way, so their weights can't be compared one by one with the original
+model's (Step 39); only the model's output can.
+
+### W4A8: integer dot products for 4-bit weights
+Round the *input* row to int8 once per token (a scale per 32 values), then multiply it with the unpacked 4-bit
+weights using integer instructions (`vpdpbusd`: 32 multiply-adds at once), applying the block scales once per
+32 weights. Far less work than turning every weight into a float (Step 40b: 106 → 54 ms per token).
+
+### Consistent rounding (letting errors cancel)
+When an approximate result is computed as several terms (e.g. Σ(q−32)·x = Σq·x − 32·Σx), compute all of them
+from the *same* rounded input, so their rounding errors cancel. Mixing a rounded term with an exact one sounds
+more accurate but leaves an error proportional to the wrong thing (Step 40c: +1.3% perplexity vs +0.1%).
+
+### Dequantize on the fly
+The 4-bit weights stay packed in memory; the kernel unpacks each block into registers right before using it.
+Decode speed is set by bytes read from RAM, so reading 4.5 bits instead of 8.5 per weight is the speed-up;
+the extra unpacking arithmetic is nearly free because the CPU was waiting for memory anyway.
 
 ### Memory math for bigger models
-Weights RAM ≈ parameters × bits ÷ 8. A 7B model at 4 bits ≈ 3.5–4 GB, plus KV cache. Decode speed ≈
-bandwidth ÷ weight bytes, so on this laptop (≈ 20 GB/s), about 5 tokens/s for a 4 GB model.
+Weights RAM ≈ parameters × bits ÷ 8. A 7B model at ~4.8 bits ≈ 4.4 GB, plus KV cache. Decode speed ≈
+bandwidth ÷ weight bytes, so on this laptop (≈ 20 GB/s), about 4–5 tokens/s for a 4.4 GB model.

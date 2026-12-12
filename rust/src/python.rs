@@ -8,7 +8,7 @@ use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwri
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::{kernels, layer, pool, w8a8};
+use crate::{kernels, kquants, layer, pool, w8a8};
 
 /// out[m, n] = scale[n] * (x[m, :] . q[n, :]); x float32 [m, k], q int8 [n, k], scale float32 [n].
 #[pyfunction]
@@ -126,6 +126,59 @@ fn prefill_layer<'py>(
         .map_err(PyValueError::new_err)
 }
 
+fn gguf_format(type_id: u32, row_bytes: usize) -> PyResult<(kquants::Format, usize)> {
+    let fmt = kquants::Format::from_ggml(type_id)
+        .ok_or_else(|| PyValueError::new_err(format!("ggml type {type_id} not supported by the Rust kernels")))?;
+    if row_bytes % fmt.nbytes() != 0 {
+        return Err(PyValueError::new_err(format!("{row_bytes} bytes per row isn't a whole number of {fmt:?} blocks")));
+    }
+    Ok((fmt, row_bytes / fmt.nbytes() * fmt.block()))
+}
+
+/// GGUF weights kept packed (Stage 8): out[m, n] = x[m, k] . W^T, W given as its raw rows
+/// w uint8 [n, bytes per row] in ggml format `type_id` (8 Q8_0, 12 Q4_K, 14 Q6_K).
+#[pyfunction]
+fn quant_linear<'py>(py: Python<'py>, x: PyReadonlyArray2<'py, f32>, w: PyReadonlyArray2<'py, u8>,
+                     type_id: u32) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let (fmt, k) = gguf_format(type_id, w.shape()[1])?;
+    let (m, n) = (x.shape()[0], w.shape()[0]);
+    if x.shape()[1] != k {
+        return Err(PyValueError::new_err(format!("x has {} columns, the weights {k}", x.shape()[1])));
+    }
+    let (xs, ws) = (x.as_slice()?, w.as_slice()?);
+    let mut out = vec![0.0f32; m * n];
+    py.detach(|| kquants::quant_linear(xs, m, ws, fmt, n, k, &mut out));
+    Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
+}
+
+/// Like quant_linear, but x is rounded to int8 (one scale per 32 values) and the dot products
+/// are integer (AVX-VNNI): llama.cpp's approach, several times less work per weight (Step 40b).
+#[pyfunction]
+fn quant_linear_q8<'py>(py: Python<'py>, x: PyReadonlyArray2<'py, f32>, w: PyReadonlyArray2<'py, u8>,
+                        type_id: u32) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let (fmt, k) = gguf_format(type_id, w.shape()[1])?;
+    let (m, n) = (x.shape()[0], w.shape()[0]);
+    if x.shape()[1] != k {
+        return Err(PyValueError::new_err(format!("x has {} columns, the weights {k}", x.shape()[1])));
+    }
+    let (xs, ws) = (x.as_slice()?, w.as_slice()?);
+    let mut out = vec![0.0f32; m * n];
+    py.detach(|| kquants::quant_linear_q8(xs, m, ws, fmt, n, k, &mut out));
+    Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
+}
+
+/// Unpack raw GGUF rows w uint8 [n, bytes per row] (ggml format `type_id`) to float32 [n, k].
+#[pyfunction]
+fn dequantize<'py>(py: Python<'py>, w: PyReadonlyArray2<'py, u8>, type_id: u32)
+                   -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let (fmt, k) = gguf_format(type_id, w.shape()[1])?;
+    let n = w.shape()[0];
+    let ws = w.as_slice()?;
+    let mut out = vec![0.0f32; n * k];
+    py.detach(|| kquants::dequantize(ws, fmt, n, k, &mut out));
+    Ok(Array2::from_shape_vec((n, k), out).expect("shape").into_pyarray(py))
+}
+
 /// Seconds spent in each phase of prefill_layer since the last call: [(phase, seconds)].
 #[pyfunction]
 fn layer_profile() -> Vec<(&'static str, f64)> {
@@ -157,6 +210,9 @@ fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(w8a8_linear, m)?)?;
     m.add_function(wrap_pyfunction!(prefill_layer, m)?)?;
     m.add_function(wrap_pyfunction!(layer_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(quant_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(quant_linear_q8, m)?)?;
+    m.add_function(wrap_pyfunction!(dequantize, m)?)?;
     m.add_function(wrap_pyfunction!(has_avx_vnni, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;

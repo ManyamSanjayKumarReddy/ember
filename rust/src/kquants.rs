@@ -1,0 +1,590 @@
+//! llama.cpp weight formats, kept packed in memory and unpacked on the fly
+//! (BUILD_LOG Stage 8, Step 40).
+//!
+//! A weight row is a sequence of blocks (32 or 256 weights each). To multiply,
+//! we unpack one block into a small float buffer (it stays in the L1 cache),
+//! then take its dot product with every input row. Memory traffic is the
+//! packed bytes only: 4.5 bits per weight for Q4_K instead of 32 for float32.
+//!
+//! The unpacking does its float operations in the same order as
+//! engine/ggml_quants.py (itself bit-identical to llama.cpp), so the two agree
+//! bit for bit; the tests check that.
+
+use rayon::prelude::*;
+
+use crate::layer::dot8;
+use crate::pool;
+
+/// The formats implemented here, by their ggml type id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Q8_0,
+    Q4K,
+    Q6K,
+}
+
+impl Format {
+    pub fn from_ggml(type_id: u32) -> Option<Format> {
+        match type_id {
+            8 => Some(Format::Q8_0),
+            12 => Some(Format::Q4K),
+            14 => Some(Format::Q6K),
+            _ => None,
+        }
+    }
+    /// Weights per block.
+    pub fn block(self) -> usize {
+        match self {
+            Format::Q8_0 => 32,
+            Format::Q4K | Format::Q6K => 256,
+        }
+    }
+    /// Bytes per block.
+    pub fn nbytes(self) -> usize {
+        match self {
+            Format::Q8_0 => 34,
+            Format::Q4K => 144,
+            Format::Q6K => 210,
+        }
+    }
+    pub fn row_bytes(self, k: usize) -> usize {
+        k / self.block() * self.nbytes()
+    }
+}
+
+/// IEEE half precision (as stored in the files) -> f32, exactly.
+#[inline(always)]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign // +-0
+        } else {
+            // subnormal: shift the mantissa up until its leading 1 is in the implicit-bit place
+            let (mut e, mut m) = (113u32, man);
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (man << 13) // inf / NaN
+    } else {
+        sign | ((exp + 112) << 23) | (man << 13) // re-bias the exponent: 127 - 15 = 112
+    };
+    f32::from_bits(bits)
+}
+
+#[inline(always)]
+fn f16_at(b: &[u8], i: usize) -> f32 {
+    f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]))
+}
+
+/// Unpack one block (`fmt.nbytes()` bytes) into `out[..fmt.block()]`.
+#[inline(always)]
+pub fn dequant_block(fmt: Format, b: &[u8], out: &mut [f32]) {
+    match fmt {
+        Format::Q8_0 => {
+            // d (f16) | 32 x int8:  w = d * q
+            let d = f16_at(b, 0);
+            for (o, &q) in out[..32].iter_mut().zip(&b[2..34]) {
+                *o = d * (q as i8) as f32;
+            }
+        }
+        Format::Q4K => {
+            // d | dmin | 12 bytes: 8 six-bit scales and mins | 128 bytes of nibbles.
+            // Chunk c (32 bytes) holds sub-block 2c in its low nibbles, 2c+1 in its high ones.
+            // w = (d * scale_j) * q - (dmin * min_j)
+            let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
+            let s = &b[4..16];
+            for c in 0..4 {
+                let qs = &b[16 + 32 * c..16 + 32 * c + 32];
+                for half in 0..2 {
+                    let j = 2 * c + half;
+                    let (sc, mn) = if j < 4 {
+                        (s[j] & 63, s[j + 4] & 63)
+                    } else {
+                        ((s[j + 4] & 0x0f) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+                    };
+                    let (ds, ms) = (d * sc as f32, dmin * mn as f32);
+                    let o = &mut out[32 * j..32 * j + 32];
+                    for (o, &q) in o.iter_mut().zip(qs) {
+                        let q = if half == 0 { q & 0x0f } else { q >> 4 };
+                        *o = ds * q as f32 - ms;
+                    }
+                }
+            }
+        }
+        Format::Q6K => {
+            // ql (128: low 4 bits) | qh (64: high 2 bits) | 16 x int8 scales | d.
+            // Half h, l in 0..32: weights l, l+32, l+64, l+96 of the half come from
+            // ql[64h+l] low, ql[64h+l+32] low, ql[64h+l] high, ql[64h+l+32] high,
+            // with qh[32h+l] bits 0-1, 2-3, 4-5, 6-7 on top. w = (d * scale) * (q - 32)
+            let d = f16_at(b, 208);
+            let (ql, qh, sc) = (&b[0..128], &b[128..192], &b[192..208]);
+            for h in 0..2 {
+                for g in 0..4 {
+                    let base = 128 * h + 32 * g;
+                    for l in 0..32 {
+                        let lowb = ql[64 * h + l + 32 * (g & 1)];
+                        let low = if g < 2 { lowb & 0x0f } else { lowb >> 4 };
+                        let top = (qh[32 * h + l] >> (2 * g)) & 3;
+                        let q = (low | (top << 4)) as i32 - 32;
+                        let scale = d * (sc[(base + l) / 16] as i8) as f32;
+                        out[base + l] = scale * q as f32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unpack whole rows: w [n, row_bytes] -> out [n, k].
+pub fn dequantize(w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
+    assert_eq!(w.len(), n * fmt.row_bytes(k));
+    assert_eq!(out.len(), n * k);
+    let (bl, nb) = (fmt.block(), fmt.nbytes());
+    pool::get().install(|| {
+        out.par_chunks_mut(k).zip(w.par_chunks(fmt.row_bytes(k))).for_each(|(o, row)| {
+            for (ob, bb) in o.chunks_mut(bl).zip(row.chunks(nb)) {
+                dequant_block(fmt, bb, ob);
+            }
+        });
+    });
+}
+
+/// Weight rows per task.
+const ROWS_PER_TASK: usize = 8;
+
+/// out[m, n] = x[m, k] . W[n, k]^T, with W stored in `fmt` (rows of packed blocks).
+pub fn quant_linear(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
+    assert!(k % fmt.block() == 0, "k must be a multiple of the block size");
+    assert_eq!(x.len(), m * k, "x must be [m, k]");
+    assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
+    assert_eq!(out.len(), m * n, "out must be [m, n]");
+    #[cfg(target_arch = "x86_64")]
+    let simd = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
+
+    // Each task computes whole weight rows for all m inputs: out_t [n, m]. For m = 1 that
+    // is already `out`; otherwise transpose at the end (cheap next to the matmul).
+    let mut out_t = if m == 1 { Vec::new() } else { vec![0f32; n * m] };
+    let target: &mut [f32] = if m == 1 { out } else { &mut out_t };
+    pool::get().install(|| {
+        target.par_chunks_mut(ROWS_PER_TASK * m).enumerate().for_each(|(t, o)| {
+            let r0 = t * ROWS_PER_TASK;
+            #[cfg(target_arch = "x86_64")]
+            if simd {
+                // SAFETY: AVX2 and FMA detected above.
+                unsafe { rows_avx2(x, m, w, fmt, k, r0, o) };
+                return;
+            }
+            rows::<false>(x, m, w, fmt, k, r0, o);
+        });
+    });
+    if m > 1 {
+        for (r, row) in out_t.chunks(m).enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                out[i * n + r] = v;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows_avx2(x: &[f32], m: usize, w: &[u8], fmt: Format, k: usize, r0: usize, o: &mut [f32]) {
+    rows::<true>(x, m, w, fmt, k, r0, o)
+}
+
+/// Weight rows r0.. (o.len() / m of them): o[(r - r0) * m + i] = x_i . W_r
+#[inline(always)]
+fn rows<const FMA: bool>(x: &[f32], m: usize, w: &[u8], fmt: Format, k: usize, r0: usize, o: &mut [f32]) {
+    let (bl, nb, rb) = (fmt.block(), fmt.nbytes(), fmt.row_bytes(k));
+    let mut buf = [0f32; 256];
+    for (dr, acc) in o.chunks_mut(m).enumerate() {
+        let row = &w[(r0 + dr) * rb..][..rb];
+        acc.fill(0.0);
+        for (blk, bb) in row.chunks_exact(nb).enumerate() {
+            dequant_block(fmt, bb, &mut buf);
+            for (i, a) in acc.iter_mut().enumerate() {
+                *a += dot8::<FMA>(&buf[..bl], &x[i * k + blk * bl..][..bl]);
+            }
+        }
+    }
+}
+
+// ===================================================================================
+// Step 40b: integer dot products (W4A8 with AVX-VNNI), like llama.cpp.
+// The input rows are rounded to int8 once (one scale per 32 values); weights are
+// never converted to floats: unpacked to bytes and multiplied with vpdpbusd.
+// ===================================================================================
+
+/// Input rows rounded to int8, one scale per 32 values, plus per-16-value sums of the
+/// *rounded* inputs (for the formats' offset terms: Q4_K's minimums, Q6_K's "-32").
+/// Rounded, not exact: then the offset term's rounding error cancels the main term's, and
+/// what's left is sum_l w_l * (x_rounded_l - x_l), proportional to the real weights
+/// (Step 40c: exact sums cost +1.3% perplexity instead of ~+0.3%).
+pub struct Acts8 {
+    pub q: Vec<i8>,       // [m, k]
+    pub scale: Vec<f32>,  // [m, k / 32]
+    pub sum16: Vec<f32>,  // [m, k / 16]
+    pub m: usize,
+    pub k: usize,
+}
+
+pub fn quantize_acts32(x: &[f32], m: usize, k: usize) -> Acts8 {
+    assert!(k % 32 == 0 && x.len() == m * k);
+    let mut a = Acts8 { q: vec![0; m * k], scale: vec![0.0; m * k / 32], sum16: vec![0.0; m * k / 16], m, k };
+    for i in 0..m {
+        for g in 0..k / 32 {
+            let xs = &x[i * k + 32 * g..][..32];
+            let amax = xs.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s = amax / 127.0;
+            a.scale[i * k / 32 + g] = s;
+            if s > 0.0 {
+                for (q, &v) in a.q[i * k + 32 * g..][..32].iter_mut().zip(xs) {
+                    *q = (v / s).round_ties_even().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            for h in 0..2 {
+                let qsum: i32 = a.q[i * k + 32 * g + 16 * h..][..16].iter().map(|&q| q as i32).sum();
+                a.sum16[i * k / 16 + 2 * g + h] = s * qsum as f32;
+            }
+        }
+    }
+    a
+}
+
+#[inline(always)]
+fn k4_scale_min(s: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (s[j] & 63, s[j + 4] & 63)
+    } else {
+        ((s[j + 4] & 0x0f) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+    }
+}
+
+/// Reference version of the W4A8 dot product (plain Rust, integer sums exact):
+/// weight row `row` (packed) . input row i of `a`.
+pub fn dot_q8_scalar(fmt: Format, row: &[u8], a: &Acts8, i: usize) -> f32 {
+    let k = a.k;
+    let (xq, sx, s16) = (&a.q[i * k..][..k], &a.scale[i * k / 32..][..k / 32], &a.sum16[i * k / 16..][..k / 16]);
+    let isum = |w: &dyn Fn(usize) -> i32, off: usize, n: usize| -> i32 {
+        (0..n).map(|l| w(l) * xq[off + l] as i32).sum()
+    };
+    let mut total = 0f32;
+    for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
+        let base = blk * fmt.block();
+        match fmt {
+            Format::Q8_0 => {
+                let p = isum(&|l| b[2 + l] as i8 as i32, base, 32);
+                total += f16_at(b, 0) * sx[base / 32] * p as f32;
+            }
+            Format::Q4K => {
+                let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
+                for j in 0..8 {
+                    let (sc, mn) = k4_scale_min(&b[4..16], j);
+                    let qs = &b[16 + 32 * (j / 2)..][..32];
+                    let p = isum(&|l| (if j % 2 == 0 { qs[l] & 15 } else { qs[l] >> 4 }) as i32, base + 32 * j, 32);
+                    let sb = (base + 32 * j) / 32;
+                    total += d * sc as f32 * sx[sb] * p as f32
+                        - dmin * mn as f32 * (s16[2 * sb] + s16[2 * sb + 1]);
+                }
+            }
+            Format::Q6K => {
+                let d = f16_at(b, 208);
+                for h in 0..2 {
+                    for g in 0..4 {
+                        let w = |l: usize| {
+                            let lowb = b[64 * h + l + 32 * (g & 1)];
+                            let low = if g < 2 { lowb & 15 } else { lowb >> 4 };
+                            (low | (((b[128 + 32 * h + l] >> (2 * g)) & 3) << 4)) as i32
+                        };
+                        let off = base + 128 * h + 32 * g;
+                        for half in 0..2 {
+                            let sc = b[192 + 8 * h + 2 * g + half] as i8 as f32;
+                            let p = isum(&|l| w(16 * half + l), off + 16 * half, 16);
+                            total += d * sc * (sx[off / 32] * p as f32 - 32.0 * s16[off / 16 + half]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+mod vnni {
+    use super::{f16_at, k4_scale_min, Acts8, Format};
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    fn hsum(v: __m256) -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+
+    /// out[r] = weight row . input rows i0..i0+R. Same math as dot_q8_scalar.
+    /// Safety: AVX2 + FMA + AVX-VNNI available; row holds k / block whole blocks; i0 + R <= a.m.
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub unsafe fn dot_rows<const R: usize>(fmt: Format, row: &[u8], a: &Acts8, i0: usize) -> [f32; R] {
+        let k = a.k;
+        let xq: [&[i8]; R] = std::array::from_fn(|r| &a.q[(i0 + r) * k..][..k]);
+        let sx: [&[f32]; R] = std::array::from_fn(|r| &a.scale[(i0 + r) * k / 32..][..k / 32]);
+        let s16: [&[f32]; R] = std::array::from_fn(|r| &a.sum16[(i0 + r) * k / 16..][..k / 16]);
+        let mut facc = [_mm256_setzero_ps(); R];   // scaled integer sums, 8 lanes
+        let mut off = [0f32; R];                  // offset terms (scalar)
+        let m4 = _mm256_set1_epi8(0x0f);
+        let m2 = _mm256_set1_epi8(0x03);
+        let zero = _mm256_setzero_si256();
+        // SAFETY (all loads below): every block is fmt.nbytes() bytes inside `row`, and every
+        // 32-value input slice starts at base + offset < k with 32 values available.
+        unsafe {
+            for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
+                let base = blk * fmt.block();
+                let bp = b.as_ptr();
+                match fmt {
+                    Format::Q8_0 => {
+                        let d = f16_at(b, 0);
+                        let w = _mm256_loadu_si256(bp.add(2) as *const __m256i);
+                        let aw = _mm256_abs_epi8(w);
+                        for r in 0..R {
+                            let x = _mm256_loadu_si256(xq[r].as_ptr().add(base) as *const __m256i);
+                            // |w| (unsigned) x (x with w's sign) = w * x, summed in groups of 4
+                            let p = _mm256_dpbusd_avx_epi32(zero, aw, _mm256_sign_epi8(x, w));
+                            facc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * sx[r][base / 32]), facc[r]);
+                        }
+                    }
+                    Format::Q4K => {
+                        let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
+                        for c in 0..4 {
+                            let v = _mm256_loadu_si256(bp.add(16 + 32 * c) as *const __m256i);
+                            let lo = _mm256_and_si256(v, m4);
+                            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                            let (sc0, mn0) = k4_scale_min(&b[4..16], 2 * c);
+                            let (sc1, mn1) = k4_scale_min(&b[4..16], 2 * c + 1);
+                            let (sb0, sb1) = (base / 32 + 2 * c, base / 32 + 2 * c + 1);
+                            for r in 0..R {
+                                let xp = xq[r].as_ptr().add(base + 64 * c);
+                                let p0 = _mm256_dpbusd_avx_epi32(zero, lo, _mm256_loadu_si256(xp as *const __m256i));
+                                let p1 = _mm256_dpbusd_avx_epi32(zero, hi, _mm256_loadu_si256(xp.add(32) as *const __m256i));
+                                facc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d * sc0 as f32 * sx[r][sb0]), facc[r]);
+                                facc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d * sc1 as f32 * sx[r][sb1]), facc[r]);
+                                off[r] += dmin * mn0 as f32 * (s16[r][2 * sb0] + s16[r][2 * sb0 + 1])
+                                    + dmin * mn1 as f32 * (s16[r][2 * sb1] + s16[r][2 * sb1 + 1]);
+                            }
+                        }
+                    }
+                    Format::Q6K => {
+                        let d = f16_at(b, 208);
+                        for h in 0..2 {
+                            let ql0 = _mm256_loadu_si256(bp.add(64 * h) as *const __m256i);
+                            let ql1 = _mm256_loadu_si256(bp.add(64 * h + 32) as *const __m256i);
+                            let qh = _mm256_loadu_si256(bp.add(128 + 32 * h) as *const __m256i);
+                            // 6-bit weights 0..63 as unsigned bytes: low 4 bits | 2 high bits << 4
+                            let top = |shift: i32| -> __m256i {
+                                let t = match shift {
+                                    0 => qh,
+                                    2 => _mm256_srli_epi16::<2>(qh),
+                                    4 => _mm256_srli_epi16::<4>(qh),
+                                    _ => _mm256_srli_epi16::<6>(qh),
+                                };
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(t, m2))
+                            };
+                            let q = [
+                                _mm256_or_si256(_mm256_and_si256(ql0, m4), top(0)),
+                                _mm256_or_si256(_mm256_and_si256(ql1, m4), top(2)),
+                                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4), top(4)),
+                                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4), top(6)),
+                            ];
+                            for (g, &qg) in q.iter().enumerate() {
+                                let o = base + 128 * h + 32 * g;
+                                let (sa, sb) = (b[192 + 8 * h + 2 * g] as i8 as f32, b[192 + 8 * h + 2 * g + 1] as i8 as f32);
+                                // lanes 0-3 sum weights 0-15 (scale sa), lanes 4-7 weights 16-31 (sb)
+                                let sv = _mm256_set_m128(_mm_set1_ps(d * sb), _mm_set1_ps(d * sa));
+                                for r in 0..R {
+                                    let x = _mm256_loadu_si256(xq[r].as_ptr().add(o) as *const __m256i);
+                                    let p = _mm256_dpbusd_avx_epi32(zero, qg, x);
+                                    let s = _mm256_mul_ps(sv, _mm256_set1_ps(sx[r][o / 32]));
+                                    facc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), s, facc[r]);
+                                    off[r] += 32.0 * d * (sa * s16[r][o / 16] + sb * s16[r][o / 16 + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::array::from_fn(|r| hsum(facc[r]) - off[r])
+    }
+}
+
+/// Inputs per group sharing one unpacked weight row in the VNNI kernel.
+const IN_GROUP: usize = 4;
+
+/// out[m, n] = x[m, k] . W[n, k]^T with x rounded to int8 (one scale per 32 values)
+/// and integer dot products (AVX-VNNI; plain Rust otherwise).
+pub fn quant_linear_q8(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
+    assert!(k % fmt.block() == 0 && k % 32 == 0, "k must be a multiple of the block size");
+    assert_eq!(x.len(), m * k, "x must be [m, k]");
+    assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
+    assert_eq!(out.len(), m * n, "out must be [m, n]");
+    let a = quantize_acts32(x, m, k);
+    let vnni = crate::w8a8::has_avx_vnni();
+    let rb = fmt.row_bytes(k);
+    let mut out_t = if m == 1 { Vec::new() } else { vec![0f32; n * m] };
+    let target: &mut [f32] = if m == 1 { out } else { &mut out_t };
+    pool::get().install(|| {
+        target.par_chunks_mut(ROWS_PER_TASK * m).enumerate().for_each(|(t, o)| {
+            for (dr, acc) in o.chunks_mut(m).enumerate() {
+                let row = &w[(t * ROWS_PER_TASK + dr) * rb..][..rb];
+                let mut i0 = 0;
+                while i0 < m {
+                    let g = IN_GROUP.min(m - i0);
+                    #[cfg(target_arch = "x86_64")]
+                    if vnni {
+                        macro_rules! go {
+                            ($R:literal) => {{
+                                // SAFETY: VNNI detected; row is whole blocks; i0 + R <= m.
+                                let v = unsafe { vnni::dot_rows::<$R>(fmt, row, &a, i0) };
+                                acc[i0..i0 + $R].copy_from_slice(&v);
+                            }};
+                        }
+                        match g { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
+                        i0 += g;
+                        continue;
+                    }
+                    for i in i0..i0 + g {
+                        acc[i] = dot_q8_scalar(fmt, row, &a, i);
+                    }
+                    i0 += g;
+                }
+            }
+        });
+    });
+    if m > 1 {
+        for (r, row) in out_t.chunks(m).enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                out[i * n + r] = v;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_conversion_is_exact_for_every_bit_pattern() {
+        for h in 0..=u16::MAX {
+            let got = f16_to_f32(h);
+            let (sign, exp, man) = ((h >> 15) as i32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f64);
+            let want = if exp == 0 {
+                man * 2f64.powi(-24)
+            } else if exp == 31 {
+                if man == 0.0 { f64::INFINITY } else { f64::NAN }
+            } else {
+                (1.0 + man / 1024.0) * 2f64.powi(exp - 15)
+            } * if sign == 1 { -1.0 } else { 1.0 };
+            if want.is_nan() {
+                assert!(got.is_nan(), "{h:#06x}");
+            } else {
+                assert_eq!(got as f64, want, "{h:#06x}");
+                assert_eq!(got.is_sign_negative(), sign == 1, "{h:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn q8_kernel_matches_its_definition() {
+        // SIMD (if available) vs the scalar reference, and the reference vs float64 math on the
+        // rounded inputs: sum over blocks of the unpacked weights times sx * xq.
+        let mut seed = 5u64;
+        let mut byte = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+        for fmt in [Format::Q8_0, Format::Q4K, Format::Q6K] {
+            let (n, k) = (13, 512);
+            let mut w: Vec<u8> = (0..n * fmt.row_bytes(k)).map(|_| byte()).collect();
+            for blk in w.chunks_mut(fmt.nbytes()) {
+                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208] };
+                for &o in offs {
+                    blk[o + 1] = 0x20 | (blk[o + 1] & 0x03);
+                }
+            }
+            let mut wf = vec![0f32; n * k];
+            dequantize(&w, fmt, n, k, &mut wf);
+            for m in [1, 2, 5, 9] {
+                let x: Vec<f32> = (0..m * k).map(|_| byte() as f32 / 64.0 - 2.0).collect();
+                let a = quantize_acts32(&x, m, k);
+                let mut out = vec![0f32; m * n];
+                quant_linear_q8(&x, m, &w, fmt, n, k, &mut out);
+                for i in 0..m {
+                    for r in 0..n {
+                        let row = &w[r * fmt.row_bytes(k)..][..fmt.row_bytes(k)];
+                        let reference = dot_q8_scalar(fmt, row, &a, i) as f64;
+                        // definition: weights unpacked exactly, times the rounded input
+                        let exact: f64 = (0..k).map(|c| wf[r * k + c] as f64 * x[i * k + c] as f64).sum();
+                        let rounded: f64 = (0..k).map(|c| {
+                            wf[r * k + c] as f64 * a.scale[i * k / 32 + c / 32] as f64 * a.q[i * k + c] as f64
+                        }).sum();
+                        let scale: f64 = (0..k).map(|c| (wf[r * k + c] as f64 * x[i * k + c] as f64).abs()).sum();
+                        let got = out[i * n + r] as f64;
+                        assert!((got - reference).abs() <= 2e-5 * scale, "{fmt:?} m={m} r={r}: simd {got} vs scalar {reference}");
+                        // With the offsets computed from the rounded input too, every format equals
+                        // exactly "real weights x rounded input" (up to float summation order).
+                        assert!((reference - rounded).abs() <= 2e-5 * scale, "{fmt:?}: {reference} vs {rounded}");
+                        // and all formats stay close to the exact product (input rounding error only)
+                        assert!((reference - exact).abs() <= 0.02 * scale, "{fmt:?}: {reference} vs exact {exact}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_matches_dequantize_then_matmul() {
+        let mut seed = 11u64;
+        let mut byte = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+        for fmt in [Format::Q8_0, Format::Q4K, Format::Q6K] {
+            let (n, k) = (19, 512);
+            let mut w: Vec<u8> = (0..n * fmt.row_bytes(k)).map(|_| byte()).collect();
+            // sane f16 scales (random bits could be inf/NaN): 0x2000..0x23ff ~ 0.0078..0.0156
+            for blk in w.chunks_mut(fmt.nbytes()) {
+                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208] };
+                for &o in offs {
+                    blk[o + 1] = 0x20 | (blk[o + 1] & 0x03);
+                }
+            }
+            let mut wf = vec![0f32; n * k];
+            dequantize(&w, fmt, n, k, &mut wf);
+            for m in [1, 3] {
+                let x: Vec<f32> = (0..m * k).map(|_| byte() as f32 / 128.0 - 1.0).collect();
+                let mut out = vec![0f32; m * n];
+                quant_linear(&x, m, &w, fmt, n, k, &mut out);
+                for i in 0..m {
+                    for r in 0..n {
+                        let want: f64 = (0..k).map(|c| x[i * k + c] as f64 * wf[r * k + c] as f64).sum();
+                        let scale: f64 = (0..k).map(|c| (x[i * k + c] as f64 * wf[r * k + c] as f64).abs()).sum();
+                        let got = out[i * n + r] as f64;
+                        assert!((got - want).abs() <= 1e-5 * scale.max(1e-6), "{fmt:?} m={m} r={r}: {got} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -25,19 +25,24 @@ def _token_str(value) -> str | None:
 
 class Tokenizer:
     def __init__(self, model_dir: str | Path):
+        """model_dir: a Hugging Face model directory, or a .gguf file (Stage 8)."""
         model_dir = Path(model_dir)
-        self._tk = HFTokenizer.from_file(str(model_dir / "tokenizer.json"))
-        tc_path = model_dir / "tokenizer_config.json"
-        tc = json.loads(tc_path.read_text()) if tc_path.exists() else {}
-
-        self.bos_token = _token_str(tc.get("bos_token"))
-        self.eos_token = _token_str(tc.get("eos_token"))
-
-        # Newer models ship the template as a separate file.
-        template = tc.get("chat_template")
-        jinja_file = model_dir / "chat_template.jinja"
-        if jinja_file.exists():
-            template = jinja_file.read_text()
+        if model_dir.suffix == ".gguf":
+            from .gguf import GGUFFile
+            g = GGUFFile(model_dir)
+            self._tk, self.bos_token, self.eos_token, template = _from_gguf(g.metadata)
+            g.close()
+        else:
+            self._tk = HFTokenizer.from_file(str(model_dir / "tokenizer.json"))
+            tc_path = model_dir / "tokenizer_config.json"
+            tc = json.loads(tc_path.read_text()) if tc_path.exists() else {}
+            self.bos_token = _token_str(tc.get("bos_token"))
+            self.eos_token = _token_str(tc.get("eos_token"))
+            # Newer models ship the template as a separate file.
+            template = tc.get("chat_template")
+            jinja_file = model_dir / "chat_template.jinja"
+            if jinja_file.exists():
+                template = jinja_file.read_text()
         if isinstance(template, list):  # some models ship several named templates
             template = next((t["template"] for t in template if t.get("name") == "default"),
                             template[0]["template"])
@@ -83,6 +88,77 @@ class Tokenizer:
 
 def _raise(message: str):
     raise ValueError(message)
+
+
+# How text is split into "words" before BPE runs inside each word, by GGUF's
+# tokenizer.ggml.pre name (copied from the models' own tokenizer.json files).
+_QWEN2_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
+                r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+_LLAMA3_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*"
+                 r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+def _byte_level(use_regex: bool) -> dict:
+    return {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": use_regex}
+
+
+def _split(pattern: str) -> dict:
+    return {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False}
+
+
+_PRE_TOKENIZERS = {
+    "qwen2": (_split(_QWEN2_SPLIT), _byte_level(False)),
+    "llama-bpe": (_split(_LLAMA3_SPLIT), _byte_level(False)),
+    "smollm": ({"type": "Digits", "individual_digits": True}, _byte_level(True)),
+    "gpt-2": (_byte_level(True),),
+    "default": (_byte_level(True),),
+}
+
+
+def _from_gguf(meta: dict):
+    """Rebuild a byte-level BPE tokenizer from GGUF metadata.
+
+    Returns (tokenizer, bos text, eos text, chat template)."""
+    if meta.get("tokenizer.ggml.model") != "gpt2":
+        raise ValueError(f"tokenizer type {meta.get('tokenizer.ggml.model')!r} not supported yet "
+                         "(only byte-level BPE, 'gpt2')")
+    pre = meta.get("tokenizer.ggml.pre", "default")
+    if pre not in _PRE_TOKENIZERS:
+        raise ValueError(f"pre-tokenizer {pre!r} not supported yet (supported: {sorted(_PRE_TOKENIZERS)})")
+    tokens = meta["tokenizer.ggml.tokens"]
+    types = meta.get("tokenizer.ggml.token_type", [1] * len(tokens))
+    # Token types: 1 normal, 3 control (special, e.g. <|im_end|>), 4 user-defined (added, not special).
+    added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+              "normalized": False, "special": ty == 3}
+             for i, (t, ty) in enumerate(zip(tokens, types)) if ty in (3, 4)]
+    spec = {
+        "version": "1.0",
+        "added_tokens": added,
+        "normalizer": {"type": "NFC"} if pre == "qwen2" else None,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": list(_PRE_TOKENIZERS[pre])},
+        "decoder": _byte_level(True),
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "fuse_unk": False,
+                  "byte_fallback": False, "ignore_merges": False,
+                  "vocab": {t: i for i, t in enumerate(tokens)},
+                  "merges": meta.get("tokenizer.ggml.merges", [])},
+    }
+
+    def text(key):
+        i = meta.get(key)
+        return tokens[i] if i is not None and 0 <= i < len(tokens) else None
+
+    bos, eos = text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id")
+    if meta.get("tokenizer.ggml.add_bos_token") and bos:
+        bos_id = meta["tokenizer.ggml.bos_token_id"]
+        spec["post_processor"] = {"type": "TemplateProcessing",
+                                  "single": [{"SpecialToken": {"id": bos, "type_id": 0}},
+                                             {"Sequence": {"id": "A", "type_id": 0}}],
+                                  "pair": [{"SpecialToken": {"id": bos, "type_id": 0}},
+                                           {"Sequence": {"id": "A", "type_id": 0}},
+                                           {"Sequence": {"id": "B", "type_id": 1}}],
+                                  "special_tokens": {bos: {"id": bos, "ids": [bos_id], "tokens": [bos]}}}
+    return (HFTokenizer.from_str(json.dumps(spec)), bos, eos,
+            meta.get("tokenizer.chat_template"))
 
 
 class StreamDecoder:

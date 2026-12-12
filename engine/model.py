@@ -195,35 +195,74 @@ class Transformer:
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
-             max_seq: int = 4096, quant: str = "none", prefill: str = "auto") -> "Transformer":
+             max_seq: int = 4096, quant: str = "auto", prefill: str = "auto") -> "Transformer":
+        """quant: "none" (float), "int8" (ours), "gguf" (a .gguf file's packed formats), or "auto":
+        gguf for .gguf files, none otherwise."""
         model_dir = Path(model_dir)
-        cfg = ModelConfig.from_dir(model_dir)
-        max_seq = min(max_seq, cfg.max_position_embeddings)
-
-        # Big models split weights across several files ("shards") listed in an index.
-        index = model_dir / "model.safetensors.index.json"
-        if index.exists():
-            files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-        else:
-            files = ["model.safetensors"]
-
         weights: dict[str, torch.Tensor] = {}
-        for fname in files:
-            # safe_open memory-maps the file: tensors are read lazily, one at a time,
-            # so we never hold both the bf16 and float32 copy of the whole model.
-            with safe_open(model_dir / fname, framework="pt") as f:
-                for name in f.keys():
-                    t = f.get_tensor(name)
-                    if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight")):
-                        # Quantize right away: the float copy of this one tensor is
-                        # freed before the next is read, so peak RAM stays small.
-                        weights[name] = Int8Linear(t)
-                    elif quant == "int8" and name == "model.embed_tokens.weight":
-                        weights[name] = Int8Embedding(t)
-                        if cfg.tie_word_embeddings:   # output layer shares this matrix
-                            weights.setdefault("lm_head.weight", Int8Linear(t))
-                    else:
-                        weights[name] = t.to(dtype).contiguous()
+
+        def add(name: str, t: torch.Tensor) -> None:
+            if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight")):
+                # Quantize right away: the float copy of this one tensor is
+                # freed before the next is read, so peak RAM stays small.
+                weights[name] = Int8Linear(t)
+            elif quant == "int8" and name == "model.embed_tokens.weight":
+                weights[name] = Int8Embedding(t)
+                if cfg.tie_word_embeddings:   # output layer shares this matrix
+                    weights.setdefault("lm_head.weight", Int8Linear(t))
+            else:
+                weights[name] = t.to(dtype).contiguous()
+
+        if model_dir.suffix == ".gguf":
+            from .ggml_quants import dequantize
+            from .gguf import GGUFFile
+            from .gguf_model import config_from_gguf, hf_name, tensor_rows
+            from .quant import GGUFEmbedding, GGUFLinear, rust_supports
+            g = GGUFFile(model_dir)
+            cfg = config_from_gguf(g)
+            if quant == "auto":
+                quant = "gguf"
+            converted = set()
+            for name, info in g.tensors.items():
+                hf, raw = hf_name(name), tensor_rows(g, cfg, name)
+                if quant == "gguf" and len(info.shape) == 2:
+                    # Stage 8, Step 40: keep the file's packed format (zero-copy views of the file).
+                    if hf == "model.embed_tokens.weight":
+                        weights[hf] = GGUFEmbedding(raw, info.type_id)
+                        if cfg.tie_word_embeddings and rust_supports(info.type_id):
+                            weights.setdefault("lm_head.weight", GGUFLinear([(raw, info.type_id)]))
+                        continue
+                    if rust_supports(info.type_id):
+                        weights[hf] = GGUFLinear([(raw, info.type_id)])
+                        continue
+                    converted.add(info.type.name)       # no Rust kernel for it: our int8 instead
+                    weights[hf] = Int8Linear(torch.from_numpy(dequantize(raw, info.type_id)))
+                    continue
+                # Step 39: unpack to float32, then as for Hugging Face weights (float or our int8).
+                add(hf, torch.from_numpy(dequantize(raw, info.type_id)))
+            if quant == "gguf" and cfg.tie_word_embeddings and "lm_head.weight" not in weights:
+                weights["lm_head.weight"] = Int8Linear(weights["model.embed_tokens.weight"][
+                    torch.arange(cfg.vocab_size)])
+            if converted:
+                print(f"note: {', '.join(sorted(converted))} weights converted to int8 "
+                      "(no packed kernel for them yet)", file=sys.stderr)
+        else:
+            if quant == "auto":
+                quant = "none"
+            cfg = ModelConfig.from_dir(model_dir)
+            # Big models split weights across several files ("shards") listed in an index.
+            index = model_dir / "model.safetensors.index.json"
+            if index.exists():
+                files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+            else:
+                files = ["model.safetensors"]
+            for fname in files:
+                # safe_open memory-maps the file: tensors are read lazily, one at a time,
+                # so we never hold both the bf16 and float32 copy of the whole model.
+                with safe_open(model_dir / fname, framework="pt") as f:
+                    for name in f.keys():
+                        add(name, f.get_tensor(name))
+        max_seq = min(max_seq, cfg.max_position_embeddings)
         model = cls(cfg, weights, max_seq, dtype)
         model.quant = quant
         model.prefill = model.set_prefill(prefill)

@@ -33,10 +33,11 @@ def model_default_params(model_dir: str):
 
 
 def add_common(ap: argparse.ArgumentParser):
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
-    ap.add_argument("--quant", default="none", choices=["none", "int8"],
-                    help="int8 = 1-byte weights (4x less RAM, faster decode)")
+    ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf"],
+                    help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
+                         "own formats (e.g. 4-bit); auto = gguf for .gguf files, none otherwise")
     ap.add_argument("--prefill", default="auto", choices=["auto", "w8a16", "w8a8"],
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
                          "w8a16 = exact; auto = w8a8 when the Rust module is installed")
@@ -223,7 +224,7 @@ def main(argv=None):
     p.add_argument("--gen-tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-seq", type=int, default=4096)
-    p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--quant", default="auto", help="comma list, e.g. none,int8 (gguf files: gguf)")
     p.add_argument("--prefill", default="auto", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--batch", default=None,
                    help="comma list of user counts, e.g. 1,2,4,8: decode throughput when batched")
@@ -233,7 +234,7 @@ def main(argv=None):
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--text", default=str(ROOT / "data/eval.txt"))
     p.add_argument("--dtype", default="float32")
-    p.add_argument("--quant", default="none", help="comma list, e.g. none,int8")
+    p.add_argument("--quant", default="auto", help="comma list, e.g. none,int8 (gguf files: gguf)")
     p.add_argument("--prefill", default="auto", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--window", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=8192)

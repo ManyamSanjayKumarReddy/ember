@@ -11,10 +11,12 @@ weight can be a plain float tensor *or* one of these quantized objects.
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
-QUANT_MODES = ("none", "int8")  # int8 = W8A16 (weights int8, math in float32)
+QUANT_MODES = ("none", "int8", "gguf")
+# none = float weights; int8 = our W8A16 (Stage 3); gguf = a GGUF file's own formats kept packed (Stage 8)
 SMALL_M = 16   # up to this many rows use the small-batch kernel (measured: BUILD_LOG Step 21)
 # How int8 layers handle prompt chunks (more than SMALL_M rows):
 #   w8a16: C++, weights -> float32 tiles + MKL (exact same math as decode)
@@ -96,6 +98,59 @@ class Int8Embedding:
         return self.q[tokens].float() * self.scale[tokens, None]
 
 
+class GGUFLinear:
+    """Weights in a GGUF file's own format (Q4_K, Q6_K, Q8_0), kept packed (Stage 8).
+
+    Each part is (raw rows uint8 [n, bytes per row], ggml type id): a zero-copy view
+    into the memory-mapped file. Several parts (e.g. Q, K, V in different formats)
+    act as one matrix: their outputs are concatenated. The Rust kernel rounds the
+    input to int8 (one scale per 32 values) and uses integer dot products (Step 40b).
+    """
+
+    def __init__(self, parts: list[tuple]):
+        self.parts = parts
+        self.shape = (sum(r.shape[0] for r, _ in parts), _row_len(*parts[0]))
+        self.nbytes = sum(r.nbytes for r, _ in parts)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from .kernels import rust
+        shape, dtype = x.shape, x.dtype
+        xn = x.reshape(-1, shape[-1]).float().contiguous().numpy()
+        outs = [rust().quant_linear_q8(xn, r, tid) for r, tid in self.parts]
+        out = torch.from_numpy(outs[0] if len(outs) == 1 else np.concatenate(outs, axis=1))
+        return out.reshape(*shape[:-1], -1).to(dtype)
+
+
+class GGUFEmbedding:
+    """A packed GGUF embedding table: only the rows of the looked-up tokens are unpacked."""
+
+    def __init__(self, raw: np.ndarray, type_id: int):
+        self.raw, self.type_id = raw, type_id
+        self.shape = (raw.shape[0], _row_len(raw, type_id))
+        self.nbytes = raw.nbytes
+
+    def __getitem__(self, tokens: torch.Tensor) -> torch.Tensor:
+        from .ggml_quants import dequantize
+        from .kernels import rust
+        rows = self.raw[np.asarray(tokens).reshape(-1)]
+        out = rust().dequantize(rows, self.type_id) if rust_supports(self.type_id) else dequantize(rows, self.type_id)
+        return torch.from_numpy(out).reshape(*tokens.shape, -1)
+
+
+RUST_GGUF_TYPES = (8, 12, 14)   # Q8_0, Q4_K, Q6_K: the formats rust/src/kquants.rs implements
+
+
+def rust_supports(type_id: int) -> bool:
+    from .kernels import rust
+    return type_id in RUST_GGUF_TYPES and rust() is not None and hasattr(rust(), "quant_linear_q8")
+
+
+def _row_len(raw: np.ndarray, type_id: int) -> int:
+    from .gguf import GGML_TYPES
+    t = GGML_TYPES[type_id]
+    return raw.shape[1] // t.nbytes * t.block
+
+
 def fuse(weights: list):
     """Stack weight matrices that share the same input into one (row-wise), so
     several matmuls become a single call. Per-row scales make this exact for int8."""
@@ -104,7 +159,17 @@ def fuse(weights: list):
     if all(isinstance(w, Int8Linear) for w in weights):
         return Int8Linear(q=torch.cat([w.q for w in weights]),
                           scale=torch.cat([w.scale for w in weights]))
-    raise TypeError("cannot fuse a mix of float and int8 weights")
+    if all(isinstance(w, GGUFLinear) for w in weights):
+        return GGUFLinear([p for w in weights for p in w.parts])
+    if all(isinstance(w, (GGUFLinear, Int8Linear)) for w in weights):
+        # a GGUF file with some formats the Rust kernels lack: convert those parts' neighbours too
+        return fuse([w if isinstance(w, Int8Linear) else Int8Linear(_unpack(w)) for w in weights])
+    raise TypeError("cannot fuse a mix of float and quantized weights")
+
+
+def _unpack(w: "GGUFLinear") -> torch.Tensor:
+    from .ggml_quants import dequantize
+    return torch.cat([torch.from_numpy(dequantize(r, tid)) for r, tid in w.parts])
 
 
 def linear(x: torch.Tensor, w, b: torch.Tensor | None = None) -> torch.Tensor:

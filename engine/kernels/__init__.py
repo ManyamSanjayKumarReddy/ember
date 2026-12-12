@@ -34,7 +34,21 @@ def rust():
         import engine_rs
     except ImportError:
         return None
+    # One worker per physical core: the second hyperthread of a P-core adds nothing to these
+    # kernels and slowed 4-bit decode down (BUILD_LOG Step 40b: 12 threads 62 ms, 10 threads 54 ms).
+    engine_rs.set_threads(physical_cores())
     return engine_rs
+
+
+def physical_cores() -> int:
+    """Number of physical cores (hyperthread siblings counted once)."""
+    import glob
+    import os
+    sibling_sets = set()
+    for f in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list"):
+        with open(f) as fh:
+            sibling_sets.add(fh.read().strip())
+    return len(sibling_sets) or os.cpu_count() or 1
 
 
 def w8a8_available() -> str | None:

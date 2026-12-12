@@ -42,6 +42,17 @@ cd rust && cargo test --release           # the kernels' own unit tests
 With it installed, `--quant int8` processes prompts with int8 activations (W8A8) and whole layers in Rust
 automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) path.
 
+### GGUF models (llama.cpp / Ollama files)
+
+```bash
+python -c "from huggingface_hub import hf_hub_download as d; \
+  d('Qwen/Qwen2.5-1.5B-Instruct-GGUF', 'qwen2.5-1.5b-instruct-q4_k_m.gguf', local_dir='models/gguf')"
+python -m engine chat --model models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf --stats
+```
+The weights stay packed in their 4/6-bit formats (Q4_K, Q6_K, Q8_0 run on Rust kernels; other formats are
+converted to int8), memory-mapped from the file. Supported: Qwen2/2.5, Qwen3 and Llama-architecture files with
+a byte-level BPE tokenizer. Needs the Rust module (`pip install ./rust`).
+
 ### Using the API
 
 ```python
@@ -73,7 +84,11 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `rust/src/kernels.rs` | The same decode kernel in **Rust**: `std::arch` intrinsics, rayon work stealing |
 | `rust/src/w8a8.rs` | **W8A8 prefill kernel**: int8 × int8 with AVX-VNNI, 5×2 register tiles, group scales |
 | `rust/src/layer.rs` | **A whole transformer layer in Rust** for prompts: norms, RoPE, KV cache, attention, SwiGLU |
+| `rust/src/kquants.rs` | **4-bit kernels**: llama.cpp's Q4_K/Q6_K/Q8_0 unpacked on the fly, integer dot products (W4A8) |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
+| `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data |
+| `engine/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
+| `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |
@@ -84,6 +99,8 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `tests/test_speculative_math.py` | The accept/reject rule reproduces the target distribution; the adaptive-k policy |
 | `tests/test_speculative.py` | Speculative output is identical to plain decoding (draft model and n-gram) |
 | `tests/test_rust_kernels.py` | Rust kernels vs C++ and vs a float simulation; W8A8 through the model |
+| `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
+| `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
 | `experiments/` | One-off experiments referenced from the build log |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -146,3 +163,4 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
 - [x] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
   (Rust decode kernel ✓, W8A8 AVX-VNNI prefill ✓, whole layers in Rust ✓: 2–2.6× faster prompts)
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
+  (in progress: GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓; next: whole layers in Rust for decode)
