@@ -3,11 +3,12 @@
 //! too), releases Python's global lock, and calls the plain-Rust kernels.
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
+            PyReadwriteArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::{kernels, pool, w8a8};
+use crate::{kernels, layer, pool, w8a8};
 
 /// out[m, n] = scale[n] * (x[m, :] . q[n, :]); x float32 [m, k], q int8 [n, k], scale float32 [n].
 #[pyfunction]
@@ -75,6 +76,62 @@ fn w8a8_linear<'py>(
     Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
 }
 
+/// An int8 weight matrix for W8A8, as Python passes it: (q [n, k], scale [n], wsum [n, k/group], group).
+type LinArg<'py> = (PyReadonlyArray2<'py, i8>, PyReadonlyArray1<'py, f32>, PyReadonlyArray2<'py, f32>, usize);
+
+fn lin<'a>(a: &'a LinArg) -> PyResult<layer::Linear<'a>> {
+    Ok(layer::Linear {
+        q: a.0.as_slice()?, scale: a.1.as_slice()?, wsum: a.2.as_slice()?,
+        n: a.0.shape()[0], k: a.0.shape()[1], group: a.3,
+    })
+}
+
+/// One whole transformer layer for a prompt chunk (BUILD_LOG Step 35): updates
+/// x [t, d] in place and writes keys/values into k_cache/v_cache
+/// [max_seq, kv_heads, head_dim] (this layer's slice of the KV cache) at
+/// positions start..start+t. cos/sin: [t, head_dim/2].
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn prefill_layer<'py>(
+    py: Python<'py>,
+    mut x: PyReadwriteArray2<'py, f32>,
+    attn_norm: PyReadonlyArray1<'py, f32>,
+    wqkv: LinArg<'py>,
+    bqkv: Option<PyReadonlyArray1<'py, f32>>,
+    wo: LinArg<'py>,
+    mlp_norm: PyReadonlyArray1<'py, f32>,
+    w_gate_up: LinArg<'py>,
+    w_down: LinArg<'py>,
+    mut k_cache: PyReadwriteArray3<'py, f32>,
+    mut v_cache: PyReadwriteArray3<'py, f32>,
+    start: usize,
+    cos: PyReadonlyArray2<'py, f32>,
+    sin: PyReadonlyArray2<'py, f32>,
+    eps: f32,
+) -> PyResult<()> {
+    let (t, d) = (x.shape()[0], x.shape()[1]);
+    let (kv_heads, hd) = (k_cache.shape()[1], k_cache.shape()[2]);
+    if hd == 0 || wo.0.shape()[1] % hd != 0 {
+        return Err(PyValueError::new_err("wo's width must be a multiple of head_dim"));
+    }
+    let dims = layer::Dims { d, heads: wo.0.shape()[1] / hd, kv_heads, head_dim: hd,
+                             inter: w_down.0.shape()[1], eps };
+    let w = layer::LayerWeights {
+        attn_norm: attn_norm.as_slice()?, wqkv: lin(&wqkv)?, bqkv: bqkv.as_ref().map(|b| b.as_slice()).transpose()?,
+        wo: lin(&wo)?, mlp_norm: mlp_norm.as_slice()?, w_gate_up: lin(&w_gate_up)?, w_down: lin(&w_down)?,
+    };
+    let (xs, kc, vc) = (x.as_slice_mut()?, k_cache.as_slice_mut()?, v_cache.as_slice_mut()?);
+    let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
+    py.detach(|| layer::prefill_layer(xs, t, &w, dims, kc, vc, start, cs, ss))
+        .map_err(PyValueError::new_err)
+}
+
+/// Seconds spent in each phase of prefill_layer since the last call: [(phase, seconds)].
+#[pyfunction]
+fn layer_profile() -> Vec<(&'static str, f64)> {
+    layer::take_profile()
+}
+
 /// True if this CPU has AVX-VNNI (otherwise w8a8_linear uses slow plain Rust).
 #[pyfunction]
 fn has_avx_vnni() -> bool {
@@ -98,6 +155,8 @@ fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(int8_linear, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_weight_sums, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(prefill_layer, m)?)?;
+    m.add_function(wrap_pyfunction!(layer_profile, m)?)?;
     m.add_function(wrap_pyfunction!(has_avx_vnni, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;

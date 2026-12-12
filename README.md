@@ -32,12 +32,15 @@ Use `--model models/<dir>` to pick a model (or set `ENGINE_MODEL`), `--quant int
 `--temperature 0` for deterministic output, and `--help` on any command for all options.
 The int8 kernel is C++, compiled automatically on first use (~15 s; needs `g++` and `ninja`).
 
-**Optional Rust kernels** (Stage 7; needs [Rust](https://rustup.rs) and a CPU with AVX-VNNI for W8A8):
+**Rust kernels** (Stage 7; optional, but 2–2.6× faster prompt processing for int8 models; needs
+[Rust](https://rustup.rs), and a CPU with AVX-VNNI for the fast path):
 ```bash
 pip install ./rust                        # builds the engine_rs module (maturin, ~1 min)
 python tests/test_rust_kernels.py         # checks them against the reference math
-python -m engine chat --quant int8 --prefill w8a8 --stats   # faster prompt processing
+cd rust && cargo test --release           # the kernels' own unit tests
 ```
+With it installed, `--quant int8` processes prompts with int8 activations (W8A8) and whole layers in Rust
+automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) path.
 
 ### Using the API
 
@@ -69,6 +72,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
 | `rust/src/kernels.rs` | The same decode kernel in **Rust**: `std::arch` intrinsics, rayon work stealing |
 | `rust/src/w8a8.rs` | **W8A8 prefill kernel**: int8 × int8 with AVX-VNNI, 5×2 register tiles, group scales |
+| `rust/src/layer.rs` | **A whole transformer layer in Rust** for prompts: norms, RoPE, KV cache, attention, SwiGLU |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
@@ -89,7 +93,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-0.5B | float32 | 1.98 GB | ~200 tok/s | ~10 tok/s | 18.88 |
 | Qwen2.5-0.5B | **int8** | **0.63 GB** | ~200 tok/s | **~30 tok/s** | 18.89 |
 | SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
-| Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s | ~10.6 tok/s | 10.37 |
+| Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s (**~130** with Rust kernels) | ~10.6 tok/s | 10.37 |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16.
 
@@ -120,18 +124,16 @@ python -m engine chat --quant int8 --model models/Qwen2.5-1.5B-Instruct --draft 
 never slows chat down. A draft model must share the target's tokenizer. Speculation is used when one
 request is running; with several, the engine batches instead.
 
-**Faster prompts with `--prefill w8a8`** (Rust AVX-VNNI kernel, Qwen2.5-1.5B int8; BUILD_LOG Steps 31–34).
-Activations are rounded to int8 too (one scale per 128 values), so the multiply runs on int8 instructions
-across all 10 cores:
+**Faster prompts with the Rust kernels** (Qwen2.5-1.5B int8, on AC; BUILD_LOG Steps 31–36).
+Activations are rounded to int8 too (one scale per 128 values) so the matmuls run on int8 instructions, and
+each whole layer runs in one Rust thread pool across all 10 cores:
 
-| | 1024-token prompt (time to first token) | perplexity cost |
-|---|---|---|
-| `--prefill w8a16` (default, C++ + MKL) | 21–25 s | none |
-| `--prefill w8a8` | **13–14 s (1.5–2×)** | +0.5% |
+| | 256-token prompt | 1024-token prompt | perplexity |
+|---|---|---|---|
+| `--prefill w8a16` (exact; C++ + MKL) | 4.6 s | 18.7 s | 11.76 |
+| `--prefill auto` (default with `engine_rs`) | **1.75 s (2.6×)** | **8.0 s (2.3×)** | 11.82 (+0.5%) |
 
-The kernel alone is 2.7× faster; the engine gets less because the cores idle (and slow down) between
-kernel calls while PyTorch does the rest of the layer. Generation speed is unchanged: it's limited by RAM.
-(Measured on battery; numbers will be updated on AC power.)
+Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
 
 ## Roadmap
 
@@ -141,6 +143,6 @@ kernel calls while PyTorch does the rest of the layer. Generation speed is uncha
 - [x] **Stage 4:** Prefix caching: reuse the KV cache across chat turns instead of recomputing the whole conversation
 - [x] **Stage 5:** Continuous batching: serve several requests at once (paged KV deferred: not needed at this scale)
 - [x] **Stage 6:** Speculative decoding: a small model or n-gram lookup drafts, the big model verifies (lossless, adaptive)
-- [ ] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
-  (in progress: Rust decode kernel ✓, W8A8 prefill ✓ 1.5–2× faster prompts; next: the whole layer in Rust)
+- [x] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
+  (Rust decode kernel ✓, W8A8 AVX-VNNI prefill ✓, whole layers in Rust ✓: 2–2.6× faster prompts)
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights

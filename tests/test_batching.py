@@ -30,7 +30,10 @@ def run_together(eng: Engine, prompts, params, stagger=0):
 
 
 def check(quant: str, stagger: int):
-    eng = Engine(MODEL, quant=quant, prefix_cache_mb=0)
+    # Exact W8A16: with W8A8 prompts the text can differ by batch (alone, a prompt runs in the
+    # Rust layers; in a mixed batch through PyTorch; a last-bit difference can flip an int8
+    # rounding, BUILD_LOG Step 36). This test is about the scheduler, so keep the math exact.
+    eng = Engine(MODEL, quant=quant, prefix_cache_mb=0, prefill="w8a16")
     params = SamplingParams(temperature=0, max_tokens=48)
     prompts = [eng.tokenizer.encode_chat([{"role": "user", "content": q}]) for q in QUESTIONS]
     alone = [eng.complete([{"role": "user", "content": q}], params)[0] for q in QUESTIONS]

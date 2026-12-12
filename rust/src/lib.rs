@@ -4,6 +4,7 @@
 //! `python` is the thin PyO3 layer that lets the Python engine call them.
 
 pub mod kernels;
+pub mod layer;
 pub mod pool;
 pub mod w8a8;
 

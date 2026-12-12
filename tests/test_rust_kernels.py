@@ -71,7 +71,16 @@ def test_int8linear_w8a8_path():
     assert torch.allclose(lin(x1), ops().int8_linear(x1, lin.q, lin.scale, SMALL_M))
 
 
+def _kl_agree(a, b):
+    kl = F.kl_div(F.log_softmax(a, -1), F.log_softmax(b, -1), log_target=True,
+                  reduction="batchmean").item()
+    return kl, (a.argmax(-1) == b.argmax(-1)).float().mean().item()
+
+
 def test_model_w8a8_prefill():
+    """W8A8 through the whole model, both ways: PyTorch glue + Rust matmuls (Step 34) and
+    whole layers in Rust (Step 35). W8A8 rounding is discontinuous (BUILD_LOG Step 35), so
+    the paths can't match exactly: compare each against exact W8A16 instead."""
     from engine.model import Transformer
     from engine.tokenizer import Tokenizer
     text = ROOT / "data/eval.txt"
@@ -79,17 +88,42 @@ def test_model_w8a8_prefill():
         print("  (SmolLM or data/eval.txt missing: skipping the model check)")
         return
     m = Transformer.load(SMOL, quant="int8", max_seq=512, prefill="w8a8")
-    assert m.prefill == "w8a8"
+    assert m.prefill == "w8a8" and m.rust_layers
     # real text: on random tokens the predictions are flat and the top token flips easily
     ids = torch.tensor(Tokenizer(SMOL).encode(text.read_text()[:4000], add_special_tokens=False)[:300])
-    a = m.forward(ids, m.new_cache(), 0, all_logits=True)
+
+    def run():   # two chunks: the second one attends to keys already in the cache
+        c = m.new_cache()
+        a = m.forward(ids[:180], c, 0, all_logits=True)
+        b = m.forward(ids[180:], c, 180, all_logits=True)
+        assert c.length == len(ids)
+        return torch.cat([a, b])
+
+    layers = run()
+    m.rust_layers = False
+    ops_ = run()
     m.set_prefill("w8a16")
-    b = m.forward(ids, m.new_cache(), 0, all_logits=True)
-    kl = F.kl_div(F.log_softmax(a, -1), F.log_softmax(b, -1), log_target=True,
-                  reduction="batchmean").item()
-    agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item()
-    print(f"  SmolLM-135M W8A8 vs W8A16: KL {kl:.4f}, same top token {agree:.1%}")
-    assert kl < 0.05 and agree > 0.9, (kl, agree)
+    exact = run()
+    for name, out in (("Rust layers", layers), ("PyTorch glue", ops_)):
+        kl, agree = _kl_agree(out, exact)
+        print(f"  SmolLM-135M W8A8 ({name}) vs W8A16: KL {kl:.4f}, same top token {agree:.1%}")
+        assert kl < 0.05 and agree > 0.9, (name, kl, agree)
+
+
+def test_prefill_layer_rejects_bad_shapes():
+    from engine.model import Transformer
+    if not SMOL.exists():
+        return
+    m = Transformer.load(SMOL, quant="int8", max_seq=64, prefill="w8a8")
+    c = m.new_cache()
+    x = torch.zeros(20, m.cfg.hidden_size + 1).numpy()      # wrong width
+    try:
+        rust().prefill_layer(x, *m._rust_layer_args()[0], c.k[0].numpy(), c.v[0].numpy(), 0,
+                             m.rope_cos[:20].numpy(), m.rope_sin[:20].numpy(), 1e-6)
+    except ValueError as e:      # a Python error, not a crash
+        print(f"  bad shapes rejected: {e}")
+    else:
+        raise AssertionError("expected a ValueError")
 
 
 def test_fallback_without_int8():

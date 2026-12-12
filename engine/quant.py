@@ -19,7 +19,8 @@ SMALL_M = 16   # up to this many rows use the small-batch kernel (measured: BUIL
 # How int8 layers handle prompt chunks (more than SMALL_M rows):
 #   w8a16: C++, weights -> float32 tiles + MKL (exact same math as decode)
 #   w8a8:  Rust AVX-VNNI kernel, activations rounded to int8 too, one scale per
-#          group of values (2.7x faster, +0.5% perplexity; BUILD_LOG Steps 33-34)
+#          group of values; whole layers in Rust (2-2.6x faster prompts, +0.5%
+#          perplexity; BUILD_LOG Steps 33-36). The default when available ("auto").
 PREFILL_MODES = ("w8a16", "w8a8")
 
 
@@ -65,16 +66,21 @@ class Int8Linear:
             out = ops().int8_linear(x, self.q, self.scale, SMALL_M)
         return out.reshape(*shape[:-1], -1).to(dtype)
 
-    def _w8a8_linear(self, x: torch.Tensor) -> torch.Tensor:
+    def w8a8_args(self) -> tuple:
+        """(q, scale, wsum, group) as numpy arrays, the form the Rust kernels take."""
         from .kernels import rust
         if self._w8a8 is None:
             # Per-group weight sums, to undo the kernel's +128 activation offset.
             # torch tensors and numpy arrays share memory: no copies here.
             g = w8a8_group(self.shape[1])
-            self._w8a8 = (g, rust().w8a8_weight_sums(self.q.numpy(), g), self.q.numpy(),
-                          self.scale.numpy())
-            self.nbytes += self._w8a8[1].nbytes
-        g, wsum, qn, sn = self._w8a8
+            wsum = rust().w8a8_weight_sums(self.q.numpy(), g)
+            self._w8a8 = (self.q.numpy(), self.scale.numpy(), wsum, g)
+            self.nbytes += wsum.nbytes
+        return self._w8a8
+
+    def _w8a8_linear(self, x: torch.Tensor) -> torch.Tensor:
+        from .kernels import rust
+        qn, sn, wsum, g = self.w8a8_args()
         return torch.from_numpy(rust().w8a8_linear(x.contiguous().numpy(), qn, sn, wsum, g))
 
 

@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .config import ModelConfig
-from .quant import Int8Embedding, Int8Linear, fuse, linear
+from .quant import SMALL_M, Int8Embedding, Int8Linear, fuse, linear
 
 
 # ----------------------------------------------------------------------------
@@ -195,7 +195,7 @@ class Transformer:
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
-             max_seq: int = 4096, quant: str = "none", prefill: str = "w8a16") -> "Transformer":
+             max_seq: int = 4096, quant: str = "none", prefill: str = "auto") -> "Transformer":
         model_dir = Path(model_dir)
         cfg = ModelConfig.from_dir(model_dir)
         max_seq = min(max_seq, cfg.max_position_embeddings)
@@ -231,23 +231,41 @@ class Transformer:
 
     def set_prefill(self, mode: str) -> str:
         """Choose how int8 layers process prompt chunks (quant.PREFILL_MODES).
-        Returns the mode actually used: W8A8 falls back to W8A16 (with a warning)
-        when it can't run here. lm_head always stays W8A16."""
+        "auto" (default): W8A8 when it can run here (int8 weights, engine_rs built,
+        AVX-VNNI), else W8A16. An explicit "w8a8" that can't run falls back to W8A16
+        with a warning. Returns the mode actually used. lm_head always stays W8A16."""
         from .kernels import w8a8_available
         from .quant import PREFILL_MODES, Int8Linear, w8a8_group
-        if mode not in PREFILL_MODES:
-            raise ValueError(f"prefill must be one of {PREFILL_MODES}")
-        if mode == "w8a8":
+        if mode not in PREFILL_MODES + ("auto",):
+            raise ValueError(f"prefill must be one of {PREFILL_MODES + ('auto',)}")
+        if mode in ("w8a8", "auto"):
             reason = (w8a8_available() if self.quant == "int8"
                       else "it needs int8 weights (--quant int8)")
-            if reason:
+            if reason and mode == "w8a8":
                 print(f"warning: --prefill w8a8 unavailable: {reason}; using w8a16", file=sys.stderr)
-                mode = "w8a16"
+            mode = "w8a16" if reason else "w8a8"
         for L in self.layers:
             for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down):
                 if isinstance(w, Int8Linear):
                     w.prefill = mode if w8a8_group(w.shape[1]) else "w8a16"
+        # Whole layers in Rust (Step 35) for Llama/Qwen2-style float32 layers
+        # whose four matmuls can all run W8A8.
+        self.rust_layers = mode == "w8a8" and self.dtype == torch.float32 and all(
+            L.q_norm is None and all(isinstance(w, Int8Linear) and w.prefill == "w8a8"
+                                     for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down))
+            for L in self.layers)
+        self.prefill = mode
         return mode
+
+    def _rust_layer_args(self) -> list[tuple]:
+        """Per layer, the weights as numpy arrays (shared memory), built once."""
+        if getattr(self, "_rust_args", None) is None:
+            self._rust_args = [
+                (L.attn_norm.numpy(), L.wqkv.w8a8_args(),
+                 None if L.bqkv is None else L.bqkv.numpy(), L.wo.w8a8_args(),
+                 L.mlp_norm.numpy(), L.w_gate_up.w8a8_args(), L.w_down.w8a8_args())
+                for L in self.layers]
+        return self._rust_args
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)
@@ -377,9 +395,19 @@ class Transformer:
 
         x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
         eps = self.cfg.rms_norm_eps
-        for i, L in enumerate(self.layers):
-            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
-            x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        if len(seqs) == 1 and lens[0] > SMALL_M and getattr(self, "rust_layers", False):
+            # A prompt chunk with --prefill w8a8: each whole layer in Rust (Step 35).
+            from .kernels import rust
+            x = x.contiguous()
+            xn, cn, sn = x.numpy(), cos.contiguous().numpy(), sin.contiguous().numpy()
+            cache, start = seqs[0][1], seqs[0][2]
+            for i, args in enumerate(self._rust_layer_args()):
+                rust().prefill_layer(xn, *args, cache.k[i].numpy(), cache.v[i].numpy(),
+                                     start, cn, sn, eps)
+        else:
+            for i, L in enumerate(self.layers):
+                x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
+                x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
         for (_, cache, start), T in zip(seqs, lens):
             cache.length = start + T
 

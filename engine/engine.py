@@ -71,7 +71,7 @@ class Engine:
                  prefill_chunk: int = 256, quant: str = "none",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
-                 prefill: str = "w8a16"):
+                 prefill: str = "auto"):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name

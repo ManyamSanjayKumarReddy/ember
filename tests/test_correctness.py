@@ -65,7 +65,9 @@ def test_int8_close_to_float32():
     f32 = Transformer.load(MODEL, max_seq=600)
     a = f32.forward(tokens, f32.new_cache(), start=0, all_logits=True)
     del f32
-    i8 = Transformer.load(MODEL, max_seq=600, quant="int8")
+    # W8A16 throughout: this checks the exact int8 math (decode == prefill). W8A8 prompt
+    # processing (the default when engine_rs is built) is checked in test_rust_kernels.py.
+    i8 = Transformer.load(MODEL, max_seq=600, quant="int8", prefill="w8a16")
     b = i8.forward(tokens, i8.new_cache(), start=0, all_logits=True)
     agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item()
     # KL divergence: how different the two probability distributions are (0 = same).

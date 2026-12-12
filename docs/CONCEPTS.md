@@ -539,8 +539,9 @@ arithmetic, which is where more cores and better instructions help.
 ### AVX-VNNI, W8A8
 **AVX-VNNI** (`vpdpbusd`) multiplies 32 pairs of 8-bit integers and adds them into 32-bit sums in one
 instruction: 4× the multiplies per instruction of float32 FMA, and no 16-bit overflow (which broke FBGEMM in
-Step 13). Using it needs the *activations* in int8 too (**W8A8**): each input row gets its own scale, chosen
-on the fly ("dynamic quantization").
+Step 13). Using it needs the *activations* in int8 too (**W8A8**): activations get scales chosen on the fly
+("dynamic quantization"), one per group of 128 values of a row; one per whole row costs 7× more accuracy,
+because a few "outlier" channels are much larger than the rest (Step 33a).
 
 ### Tiling / cache blocking
 Splitting a big matmul into small tiles that fit in the CPU cache, so data is reused while it's still
@@ -549,6 +550,27 @@ close to the CPU instead of being fetched from RAM again. This is how BLAS libra
 ### Testing against the reference
 The Python engine becomes the known-correct reference. Every Rust kernel must match it within a set
 tolerance, just as Python was checked against Hugging Face in Step 5.
+
+### Kernel fusion, handoffs between thread pools
+Running several steps (norm, matmul, attention, ...) inside one kernel or one thread pool instead of one
+library call each. Saves memory traffic, and avoids cores going idle between calls: idle cores drop their
+clock speed and take time to ramp up again (Step 34b: 112 handoffs per forward cost ~0.6–1 s on battery).
+
+### Discontinuous rounding (why W8A8 can't be compared bit for bit)
+Rounding to int8 is a staircase: a value right at a step boundary jumps a whole step for a change in its last
+bit. So two correct W8A8 implementations that add numbers in a different order give slightly different outputs,
+and the right test is accuracy (perplexity, KL vs an exact version), not equality (Step 35).
+
+### Batch invariance
+Getting bit-identical output for a request whatever else is in the batch. Easy when every row is computed the
+same way in the same order; lost as soon as different batch shapes take different code paths (here: Rust
+layers alone, PyTorch in mixed batches, with W8A8 rounding magnifying the difference). Most serving engines
+aren't batch invariant (Step 36).
+
+### Grouped-query attention, data reuse in attention
+With grouped-query attention, several query heads share one key/value head. Computing all of them together
+reads each key and value once instead of once per query head (Step 35b): the same "reuse data while it's in
+cache" idea as tiling.
 
 ---
 
