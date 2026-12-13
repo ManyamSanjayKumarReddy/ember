@@ -668,3 +668,22 @@ On a laptop the clock speed follows the temperature, so two runs minutes apart c
 code. Fair comparison: one process switches between the two versions on alternate passes (A B B A ...) and
 compares medians. Step 42b: separate runs gave contradictory answers; the interleaved run gave a clear one.
 
+### CPU frequency scaling (HWP) and why "faster code" can run slower
+The CPU picks its own clock speed many times a second (Intel HWP), guided by the OS's energy preference
+(`balance_power` on battery, `balance_performance` on AC). It lowers the clock when cores are idle, and also when the
+code mostly waits for memory (a higher clock wouldn't help it). Step 44: a leaner decode kernel looked *more*
+memory-bound, so the CPU dropped to ~920 MHz and the whole step (attention, norms, Python) got slower, although the
+kernel alone was faster. Measure the clock (`/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq`) alongside the
+speed; "tokens per second per GHz" separates code efficiency from clock effects.
+
+### Spin-waiting worker pool
+Workers that wait for the next job by busy-looping on a shared counter (with the CPU's `pause` hint) instead of
+sleeping. A new job starts in well under a microsecond and the cores look busy, so the clock stays up. The cost is
+power while waiting, so they sleep after a few ms without work. llama.cpp's threads work this way; ours do for decode
+since Step 44 (`rust/src/spin.rs`).
+
+### Per-call overhead (crossing from Python to Rust)
+Each call from Python into Rust converts its arguments (checking numpy arrays' types, shapes and borrows), releases and
+re-takes Python's lock, and wakes the thread pool: microseconds each, but a decode step made 36 such calls with ~10
+arguments each, ~5 ms per token. Handing the weights over once and making one call per token removed it (Step 44c).
+

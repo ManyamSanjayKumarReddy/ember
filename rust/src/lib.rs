@@ -7,6 +7,7 @@ pub mod kernels;
 pub mod kquants;
 pub mod layer;
 pub mod pool;
+pub mod spin;
 pub mod w8a8;
 
 #[cfg(feature = "python")]

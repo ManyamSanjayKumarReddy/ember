@@ -323,6 +323,13 @@ class Transformer:
                 for L in self.layers]
         return self._rust_args
 
+    def _rust_stack(self):
+        """The layers' weights handed to Rust once (engine_rs.Layers), built on first use."""
+        if getattr(self, "_rust_layers_obj", None) is None:
+            from .kernels import rust
+            self._rust_layers_obj = rust().Layers(self._rust_layer_args())
+        return self._rust_layers_obj
+
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)
 
@@ -459,9 +466,8 @@ class Transformer:
             x = x.contiguous()
             xn, cn, sn = x.numpy(), cos.contiguous().numpy(), sin.contiguous().numpy()
             cache, start = seqs[0][1], seqs[0][2]
-            for i, args in enumerate(self._rust_layer_args()):
-                rust().forward_layer(xn, *args, cache.k[i].numpy(), cache.v[i].numpy(),
-                                     start, cn, sn, eps)
+            # all layers in one call (Step 44c)
+            self._rust_stack().forward(xn, cache.k.numpy(), cache.v.numpy(), start, cn, sn, eps)
         else:
             for i, L in enumerate(self.layers):
                 x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)

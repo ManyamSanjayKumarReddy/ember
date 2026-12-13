@@ -27,6 +27,22 @@ use crate::w8a8::{quantize_acts, w8a8_linear};
 /// verify): the same math as the PyTorch path's. Same value as SMALL_M in engine/quant.py.
 pub const SMALL_ROWS: usize = 16;
 
+/// A raw pointer tasks may share, each writing its own disjoint part of the buffer.
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f32);
+// SAFETY: used only where every task writes a disjoint range (see each use).
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+thread_local! {
+    /// Attention scores scratch for spinning-pool tasks (one per thread, reused).
+    static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Below this many multiply-adds (rows x heads x keys x head_dim), decode attention runs on
+/// one core (Step 44).
+const SMALL_ATTENTION: usize = 1 << 20;
+
 /// Time spent in each phase of `forward_layer`, summed over calls (nanoseconds).
 /// Cheap (a clock read per phase per layer); read and reset with `take_profile`.
 pub const PHASES: [&str; 8] =
@@ -136,14 +152,42 @@ pub struct Dims {
 pub fn forward_layer(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims,
                      k_cache: &mut [f32], v_cache: &mut [f32], start: usize,
                      cos: &[f32], sin: &[f32]) -> Result<(), String> {
-    let Dims { d, heads, kv_heads, head_dim: hd, inter, eps } = dims;
+    check(x.len(), t, w, dims, k_cache.len(), v_cache.len(), start, cos.len(), sin.len())?;
+    pool::get().install(|| layer_body(x, t, w, dims, k_cache, v_cache, start, cos, sin));
+    Ok(())
+}
+
+/// Every layer for t rows in one call (Step 44c: one call per decode step instead of one per
+/// layer). `layers[i]` uses k_all/v_all[i * layer_len..(i + 1) * layer_len] as its KV cache.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_layers(x: &mut [f32], t: usize, layers: &[(LayerWeights, Dims)],
+                      k_all: &mut [f32], v_all: &mut [f32], layer_len: usize, start: usize,
+                      cos: &[f32], sin: &[f32]) -> Result<(), String> {
+    if k_all.len() != layers.len() * layer_len || v_all.len() != k_all.len() {
+        return Err("KV caches must be [layers, max_seq, kv_heads, head_dim]".into());
+    }
+    for (w, dims) in layers {
+        check(x.len(), t, w, *dims, layer_len, layer_len, start, cos.len(), sin.len())?;
+    }
+    pool::get().install(|| {
+        for (((w, dims), kc), vc) in layers.iter().zip(k_all.chunks_mut(layer_len)).zip(v_all.chunks_mut(layer_len)) {
+            layer_body(x, t, w, *dims, kc, vc, start, cos, sin);
+        }
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check(x_len: usize, t: usize, w: &LayerWeights, dims: Dims, k_len: usize, v_len: usize,
+         start: usize, cos_len: usize, sin_len: usize) -> Result<(), String> {
+    let Dims { d, heads, kv_heads, head_dim: hd, inter, .. } = dims;
     let (qd, kvd) = (heads * hd, kv_heads * hd);
     let nqkv = qd + 2 * kvd;
     let lin_ok = |l: &Weight, n: usize, k: usize| l.n() == n && l.k() == k && l.consistent();
     let checks = [
-        (x.len() == t * d, "x must be [t, d]"),
-        (k_cache.len() >= (start + t) * kvd && v_cache.len() == k_cache.len(), "KV cache too small"),
-        (cos.len() == t * hd / 2 && sin.len() == t * hd / 2, "cos/sin must be [t, head_dim/2]"),
+        (x_len == t * d, "x must be [t, d]"),
+        (k_len >= (start + t) * kvd && v_len == k_len, "KV cache too small"),
+        (cos_len == t * hd / 2 && sin_len == t * hd / 2, "cos/sin must be [t, head_dim/2]"),
         (kv_heads > 0 && heads % kv_heads == 0 && hd % 2 == 0, "bad head counts"),
         (w.attn_norm.len() == d && w.mlp_norm.len() == d, "norm weights must be [d]"),
         (lin_ok(&w.wqkv, nqkv, d), "wqkv must be [(heads + 2 kv_heads) head_dim, d]"),
@@ -152,79 +196,106 @@ pub fn forward_layer(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims,
         (lin_ok(&w.w_down, d, inter), "w_down must be [d, inter]"),
         (w.bqkv.is_none_or(|b| b.len() == nqkv), "bqkv must match wqkv's rows"),
     ];
-    if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
-        return Err(msg.to_string());
+    match checks.iter().find(|(ok, _)| !ok) {
+        Some((_, msg)) => Err(msg.to_string()),
+        None => Ok(()),
     }
+}
 
-    pool::get().install(|| {
-        // ---- attention block -------------------------------------------------
-        let mut clock = Clock(Instant::now());
-        let mut xn = vec![0f32; t * d];
-        rms_norm(x, w.attn_norm, eps, d, &mut xn);
-        clock.lap(0);
-        let mut qkv = vec![0f32; t * nqkv];
-        w.wqkv.apply(&xn, t, &mut qkv);
-        clock.lap(1);
+/// One layer, shapes already checked; runs inside the rayon pool.
+#[allow(clippy::too_many_arguments)]
+fn layer_body(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims, k_cache: &mut [f32],
+              v_cache: &mut [f32], start: usize, cos: &[f32], sin: &[f32]) {
+    let Dims { d, heads, kv_heads, head_dim: hd, inter, eps } = dims;
+    let (qd, kvd) = (heads * hd, kv_heads * hd);
+    let nqkv = qd + 2 * kvd;
+    // ---- attention block -------------------------------------------------
+    let mut clock = Clock(Instant::now());
+    let mut xn = vec![0f32; t * d];
+    rms_norm(x, w.attn_norm, eps, d, &mut xn);
+    clock.lap(0);
+    let mut qkv = vec![0f32; t * nqkv];
+    w.wqkv.apply(&xn, t, &mut qkv);
+    clock.lap(1);
 
-        // Bias, then RoPE on every q and k head of every row.
-        let half = hd / 2;
-        qkv.par_chunks_mut(nqkv).enumerate().for_each(|(i, row)| {
-            if let Some(b) = w.bqkv {
-                row.iter_mut().zip(b).for_each(|(v, b)| *v += b);
+    // Bias, then RoPE on every q and k head of every row.
+    let half = hd / 2;
+    qkv.par_chunks_mut(nqkv).enumerate().for_each(|(i, row)| {
+        if let Some(b) = w.bqkv {
+            row.iter_mut().zip(b).for_each(|(v, b)| *v += b);
+        }
+        let (c, s) = (&cos[i * half..(i + 1) * half], &sin[i * half..(i + 1) * half]);
+        for head in row[..qd + kvd].chunks_exact_mut(hd) {
+            let (x1, x2) = head.split_at_mut(half);
+            for j in 0..half {
+                let (a, b) = (x1[j], x2[j]);
+                x1[j] = a * c[j] - b * s[j];
+                x2[j] = b * c[j] + a * s[j];
             }
-            let (c, s) = (&cos[i * half..(i + 1) * half], &sin[i * half..(i + 1) * half]);
-            for head in row[..qd + kvd].chunks_exact_mut(hd) {
-                let (x1, x2) = head.split_at_mut(half);
-                for j in 0..half {
-                    let (a, b) = (x1[j], x2[j]);
-                    x1[j] = a * c[j] - b * s[j];
-                    x2[j] = b * c[j] + a * s[j];
-                }
-            }
+        }
+    });
+
+    // Save this chunk's keys and values in the cache.
+    let span = start * kvd..(start + t) * kvd;
+    k_cache[span.clone()].par_chunks_mut(kvd).zip(v_cache[span].par_chunks_mut(kvd))
+        .zip(qkv.par_chunks(nqkv))
+        .for_each(|((kc, vc), row)| {
+            kc.copy_from_slice(&row[qd..qd + kvd]);
+            vc.copy_from_slice(&row[qd + kvd..]);
         });
+    clock.lap(2);
 
-        // Save this chunk's keys and values in the cache.
-        let span = start * kvd..(start + t) * kvd;
-        k_cache[span.clone()].par_chunks_mut(kvd).zip(v_cache[span].par_chunks_mut(kvd))
-            .zip(qkv.par_chunks(nqkv))
-            .for_each(|((kc, vc), row)| {
-                kc.copy_from_slice(&row[qd..qd + kvd]);
-                vc.copy_from_slice(&row[qd + kvd..]);
-            });
-        clock.lap(2);
+    let mut att = vec![0f32; t * qd];
+    attention(&qkv, nqkv, &k_cache[..(start + t) * kvd], &v_cache[..(start + t) * kvd],
+              start, dims, &mut att);
+    drop(qkv);
+    clock.lap(3);
 
-        let mut att = vec![0f32; t * qd];
-        attention(&qkv, nqkv, &k_cache[..(start + t) * kvd], &v_cache[..(start + t) * kvd],
-                  start, dims, &mut att);
-        drop(qkv);
-        clock.lap(3);
+    let mut o = vec![0f32; t * d];
+    w.wo.apply(&att, t, &mut o);
+    drop(att);
+    add_into(x, &o);
+    clock.lap(4);
 
-        let mut o = vec![0f32; t * d];
-        w.wo.apply(&att, t, &mut o);
-        drop(att);
-        add_into(x, &o);
-        clock.lap(4);
-
-        // ---- MLP block (SwiGLU) ----------------------------------------------
-        rms_norm(x, w.mlp_norm, eps, d, &mut xn);
-        clock.lap(0);
-        let mut gu = vec![0f32; t * 2 * inter];
-        w.w_gate_up.apply(&xn, t, &mut gu);
-        clock.lap(5);
-        let mut hidden = vec![0f32; t * inter];
+    // ---- MLP block (SwiGLU) ----------------------------------------------
+    rms_norm(x, w.mlp_norm, eps, d, &mut xn);
+    clock.lap(0);
+    let mut gu = vec![0f32; t * 2 * inter];
+    w.w_gate_up.apply(&xn, t, &mut gu);
+    clock.lap(5);
+    let mut hidden = vec![0f32; t * inter];
+    // Split each row into pieces, so a single decode row is spread over the cores too.
+    let silu = |h: &mut [f32], gate: &[f32], up: &[f32]| {
+        for ((h, &g), &u) in h.iter_mut().zip(gate).zip(up) {
+            *h = g / (1.0 + (-g).exp()) * u;      // silu(g) * u
+        }
+    };
+    if t <= SMALL_ROWS {
+        // decode: each row split into pieces on the spinning pool (Step 44b)
+        let piece = inter.div_ceil(8);
+        let pieces = inter.div_ceil(piece);
+        let h_ptr = SendPtr(hidden.as_mut_ptr());
+        let gu = &gu;
+        crate::spin::par_for(t * pieces, &|task| {
+            let h_ptr = h_ptr;
+            let (i, p) = (task / pieces, task % pieces);
+            let (c0, c1) = (p * piece, ((p + 1) * piece).min(inter));
+            // SAFETY: task (i, p) owns hidden[i * inter + c0..i * inter + c1].
+            let h = unsafe { std::slice::from_raw_parts_mut(h_ptr.0.add(i * inter + c0), c1 - c0) };
+            let row = &gu[i * 2 * inter..(i + 1) * 2 * inter];
+            silu(h, &row[c0..c1], &row[inter + c0..inter + c1]);
+        });
+    } else {
         hidden.par_chunks_mut(inter).zip(gu.par_chunks(2 * inter)).for_each(|(h, row)| {
             let (gate, up) = row.split_at(inter);
-            for ((h, &g), &u) in h.iter_mut().zip(gate).zip(up) {
-                *h = g / (1.0 + (-g).exp()) * u;      // silu(g) * u
-            }
+            silu(h, gate, up);
         });
-        drop(gu);
-        clock.lap(6);
-        w.w_down.apply(&hidden, t, &mut o);
-        add_into(x, &o);
-        clock.lap(7);
-    });
-    Ok(())
+    }
+    drop(gu);
+    clock.lap(6);
+    w.w_down.apply(&hidden, t, &mut o);
+    add_into(x, &o);
+    clock.lap(7);
 }
 
 /// out = x / rms(x) * weight, row by row (float32, like engine/model.py rms_norm).
@@ -276,9 +347,12 @@ fn attention(qkv: &[f32], nqkv: usize, keys: &[f32], values: &[f32], start: usiz
     let simd = false;
     if out.len() / qd <= ROWS {
         // Few rows (decode): a block of rows would be a single task, one core doing all of
-        // attention. Instead one task per (row, head), so every core helps (Step 41).
+        // attention. Instead one task per (row, head), so every core helps (Step 41), unless
+        // the whole job is so small that handing out tasks costs more than it saves (Step 44:
+        // short contexts, e.g. 16 heads x 136 keys x 128 = 280K multiply-adds per pass).
         let heads = dims.heads;
-        out.par_chunks_mut(dims.head_dim).enumerate().for_each_init(Vec::new, |scores, (idx, o)| {
+        let work = (out.len() / qd) * heads * (start + out.len() / qd) * dims.head_dim;
+        let one = |scores: &mut Vec<f32>, (idx, o): (usize, &mut [f32])| {
             let ctx = Block { qkv, nqkv, keys, values, start, dims, i0: idx / heads };
             #[cfg(target_arch = "x86_64")]
             if simd {
@@ -287,7 +361,20 @@ fn attention(qkv: &[f32], nqkv: usize, keys: &[f32], values: &[f32], start: usiz
                 return;
             }
             attend_head::<false>(&ctx, idx % heads, scores, o);
-        });
+        };
+        if work < SMALL_ATTENTION {
+            let mut scores = Vec::new();
+            out.chunks_mut(dims.head_dim).enumerate().for_each(|item| one(&mut scores, item));
+        } else {
+            // on the spinning pool (Step 44b); each task writes its own head's slice of `out`
+            let (hd, out_ptr) = (dims.head_dim, SendPtr(out.as_mut_ptr()));
+            crate::spin::par_for(out.len() / hd, &|idx| {
+                let out_ptr = out_ptr;
+                // SAFETY: task idx owns out[idx * hd..(idx + 1) * hd], inside `out`.
+                let o = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(idx * hd), hd) };
+                SCORES.with(|sc| one(&mut sc.borrow_mut(), (idx, o)));
+            });
+        }
         return;
     }
     // One task per block of ROWS rows (all heads): the work stealing pool evens out
@@ -480,7 +567,8 @@ mod tests {
         // start > 0 means earlier keys are already in the cache. t ≤ ROWS takes the
         // per-(row, head) decode path.
         for (heads, kv_heads, hd, start, t) in
-            [(6, 2, 16, 5, 7), (4, 4, 12, 0, 9), (3, 1, 8, 0, 1), (8, 2, 12, 20, 1), (8, 2, 16, 20, 3)] {
+            [(6, 2, 16, 5, 7), (4, 4, 12, 0, 9), (3, 1, 8, 0, 1), (8, 2, 12, 20, 1), (8, 2, 16, 20, 3),
+             (16, 2, 64, 2000, 1)] {   // the last one: above SMALL_ATTENTION, parallel decode path
             let d = Dims { d: 0, heads, kv_heads, head_dim: hd, inter: 0, eps: 0.0 };
             let nqkv = (heads + 2 * kv_heads) * hd;
             let qkv = rand_vec(t * nqkv, &mut seed);

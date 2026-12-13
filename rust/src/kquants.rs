@@ -233,6 +233,7 @@ pub struct Acts8 {
     pub q: Vec<i8>,       // [m, k]
     pub scale: Vec<f32>,  // [m, k / 32]
     pub sum16: Vec<f32>,  // [m, k / 16]
+    pub sum32: Vec<f32>,  // [m, k / 32]: Q4_K's offset term in the lean decode kernel (Step 44)
     pub m: usize,
     pub k: usize,
 }
@@ -241,8 +242,9 @@ pub struct Acts8 {
 /// for prompts: +0.4% perplexity for only 1.1-1.17x faster prompts; BUILD_LOG Step 42b.)
 pub fn quantize_acts32(x: &[f32], m: usize, k: usize) -> Acts8 {
     assert!(k % 32 == 0 && x.len() == m * k);
-    let mut a = Acts8 { q: vec![0; m * k], scale: vec![0.0; m * k / 32], sum16: vec![0.0; m * k / 16], m, k };
-    let row = |(i, ((q, scale), sum16)): (usize, ((&mut [i8], &mut [f32]), &mut [f32]))| {
+    let mut a = Acts8 { q: vec![0; m * k], scale: vec![0.0; m * k / 32], sum16: vec![0.0; m * k / 16],
+                        sum32: vec![0.0; m * k / 32], m, k };
+    let row = |(i, (((q, scale), sum16), sum32)): (usize, (((&mut [i8], &mut [f32]), &mut [f32]), &mut [f32]))| {
         let xr = &x[i * k..][..k];
         for g in 0..k / 32 {
             let xg = &xr[32 * g..][..32];
@@ -258,16 +260,20 @@ pub fn quantize_acts32(x: &[f32], m: usize, k: usize) -> Acts8 {
             let qsum: i32 = q[16 * h..][..16].iter().map(|&q| q as i32).sum();
             *sum = scale[h / 2] * qsum as f32;
         }
+        for (g, sum) in sum32.iter_mut().enumerate() {
+            let qsum: i32 = q[32 * g..][..32].iter().map(|&q| q as i32).sum();
+            *sum = scale[g] * qsum as f32;
+        }
     };
     if m * k >= 1 << 16 {
         // prompt chunks: rows in parallel (a single row is too little work to split)
         pool::get().install(|| {
             a.q.par_chunks_mut(k).zip(a.scale.par_chunks_mut(k / 32)).zip(a.sum16.par_chunks_mut(k / 16))
-                .enumerate().for_each(row)
+                .zip(a.sum32.par_chunks_mut(k / 32)).enumerate().for_each(row)
         });
     } else {
         a.q.chunks_mut(k).zip(a.scale.chunks_mut(k / 32)).zip(a.sum16.chunks_mut(k / 16))
-            .enumerate().for_each(row);
+            .zip(a.sum32.chunks_mut(k / 32)).enumerate().for_each(row);
     }
     a
 }
@@ -439,6 +445,112 @@ mod vnni {
         std::array::from_fn(|r| hsum(facc[r]) - off[r])
     }
 
+    /// Q4_K's 8 six-bit scales and 8 minimums from its 12 packed bytes, as two 8-byte groups,
+    /// with llama.cpp's mask trick (same values as `k4_scale_min` for j = 0..8).
+    #[inline(always)]
+    fn k4_scales_mins(s: &[u8]) -> (u64, u64) {
+        let u = |i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+        let (u0, u1, u2) = (u(0), u(1), u(2));
+        let (m1, m2, m3) = (0x3f3f3f3f_u32, 0x0f0f0f0f_u32, 0x03030303_u32);
+        let sc_lo = u0 & m1;                                      // sc 0-3: low 6 bits
+        let sc_hi = (u2 & m2) | (((u0 >> 6) & m3) << 4);          // sc 4-7: 4 bits + 2 top bits
+        let mn_lo = u1 & m1;                                      // mn 0-3
+        let mn_hi = ((u2 >> 4) & m2) | (((u1 >> 6) & m3) << 4);   // mn 4-7
+        ((sc_lo as u64) | ((sc_hi as u64) << 32), (mn_lo as u64) | ((mn_hi as u64) << 32))
+    }
+
+    /// Decode kernel for Q4_K / Q6_K (Step 44): same math as `dot_rows`, with the per-32 float
+    /// work moved out of the loop. Per super-block of 256 weights and input row: 8 `vpdpbusd`,
+    /// a horizontal-add tree down to one integer sum per 16 values (2 vectors), then 2 converts
+    /// and 2 FMAs with scales computed 8 at a time; the offset terms are vector FMAs too, and a
+    /// row needs one horizontal sum at the very end.
+    /// Safety: AVX2 + FMA + AVX-VNNI available; fmt is Q4K or Q6K; row holds whole blocks;
+    /// i0 + R <= a.m.
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub unsafe fn dot_rows_lean<const R: usize>(fmt: Format, row: &[u8], a: &Acts8, i0: usize) -> [f32; R] {
+        let k = a.k;
+        let mut acc = [_mm256_setzero_ps(); R];
+        let (m4, m2, zero) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(0x03), _mm256_setzero_si256());
+        // after the add tree, lanes 0-3 hold values 0-15 of sub-blocks 0-3 (or 4-7), lanes 4-7
+        // values 16-31: per-sub-block numbers are spread with these lane patterns
+        let (lo4, hi4) = (_mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3), _mm256_setr_epi32(4, 5, 6, 7, 4, 5, 6, 7));
+        let evens_odds = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        // SAFETY (all loads): every block is fmt.nbytes() bytes inside `row`; input offsets
+        // base + 32 * j + 32 <= k, scale/sum offsets stay below k / 32 and k / 16.
+        unsafe {
+            for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
+                let (base, bp) = (blk * 256, b.as_ptr());
+                let mut w = [zero; 8];   // unsigned weights of sub-blocks 0..8
+                // weight scales in the lane layout of the add tree (half A: sub-blocks 0-3, B: 4-7),
+                // and the offset coefficients in plain order
+                let (wa, wb, off_a, off_b);
+                match fmt {
+                    Format::Q4K => {
+                        for c in 0..4 {
+                            let v = _mm256_loadu_si256(bp.add(16 + 32 * c) as *const __m256i);
+                            w[2 * c] = _mm256_and_si256(v, m4);
+                            w[2 * c + 1] = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                        }
+                        let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
+                        let (sc, mn) = k4_scales_mins(&b[4..16]);
+                        let scv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(sc as i64)));
+                        let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mn as i64)));
+                        let dsc = _mm256_mul_ps(scv, _mm256_set1_ps(d));
+                        wa = _mm256_permutevar8x32_ps(dsc, lo4);
+                        wb = _mm256_permutevar8x32_ps(dsc, hi4);
+                        off_a = _mm256_mul_ps(mnv, _mm256_set1_ps(dmin));   // x sums of 32
+                        off_b = _mm256_setzero_ps();
+                    }
+                    _ => {
+                        for h in 0..2 {
+                            let ql0 = _mm256_loadu_si256(bp.add(64 * h) as *const __m256i);
+                            let ql1 = _mm256_loadu_si256(bp.add(64 * h + 32) as *const __m256i);
+                            let qh = _mm256_loadu_si256(bp.add(128 + 32 * h) as *const __m256i);
+                            let top = |t: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(t, m2));
+                            w[4 * h] = _mm256_or_si256(_mm256_and_si256(ql0, m4), top(qh));
+                            w[4 * h + 1] = _mm256_or_si256(_mm256_and_si256(ql1, m4), top(_mm256_srli_epi16::<2>(qh)));
+                            w[4 * h + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
+                                                           top(_mm256_srli_epi16::<4>(qh)));
+                            w[4 * h + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
+                                                           top(_mm256_srli_epi16::<6>(qh)));
+                        }
+                        let d = _mm256_set1_ps(f16_at(b, 208));
+                        // 16 signed scales, one per 16 values = one per add-tree lane
+                        let s0 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(bp.add(192) as *const __m128i))));
+                        let s1 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(bp.add(200) as *const __m128i))));
+                        wa = _mm256_permutevar8x32_ps(s0, evens_odds);
+                        wb = _mm256_permutevar8x32_ps(s1, evens_odds);
+                        let c32 = _mm256_set1_ps(32.0);
+                        off_a = _mm256_mul_ps(s0, c32);   // x sums of 16
+                        off_b = _mm256_mul_ps(s1, c32);
+                    }
+                }
+                for r in 0..R {
+                    let xp = a.q.as_ptr().add((i0 + r) * k + base);
+                    let p: [__m256i; 8] = std::array::from_fn(|j| {
+                        _mm256_dpbusd_avx_epi32(zero, w[j], _mm256_loadu_si256(xp.add(32 * j) as *const __m256i))
+                    });
+                    let ta = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+                    let tb = _mm256_hadd_epi32(_mm256_hadd_epi32(p[4], p[5]), _mm256_hadd_epi32(p[6], p[7]));
+                    let sx = _mm256_loadu_ps(a.scale.as_ptr().add((i0 + r) * k / 32 + base / 32));
+                    let sa = _mm256_mul_ps(wa, _mm256_permutevar8x32_ps(sx, lo4));
+                    let sb = _mm256_mul_ps(wb, _mm256_permutevar8x32_ps(sx, hi4));
+                    acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ta), sa, acc[r]);
+                    acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tb), sb, acc[r]);
+                    if fmt == Format::Q4K {
+                        let s32 = _mm256_loadu_ps(a.sum32.as_ptr().add((i0 + r) * k / 32 + base / 32));
+                        acc[r] = _mm256_fnmadd_ps(off_a, s32, acc[r]);
+                    } else {
+                        let s16 = a.sum16.as_ptr().add((i0 + r) * k / 16 + base / 16);
+                        acc[r] = _mm256_fnmadd_ps(off_a, _mm256_loadu_ps(s16), acc[r]);
+                        acc[r] = _mm256_fnmadd_ps(off_b, _mm256_loadu_ps(s16.add(8)), acc[r]);
+                    }
+                }
+            }
+        }
+        std::array::from_fn(|r| hsum(acc[r]))
+    }
+
     /// out[r][c] = unpacked weight row c0 + c of `up` . input row i0 + r of `a` (Step 42).
     /// SPLIT: the weight scale changes every 16 values (Q6_K), else every 32.
     /// Safety: AVX2 + FMA + AVX-VNNI available; c0 + C rows in `up`, i0 + R <= a.m, k % 32 == 0.
@@ -510,43 +622,48 @@ pub fn linear_q8(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
         return;
     }
     let rb = fmt.row_bytes(k);
-    let mut out_t = if m == 1 { Vec::new() } else { vec![0f32; n * m] };
-    let target: &mut [f32] = if m == 1 { out } else { &mut out_t };
-    pool::get().install(|| {
-        target.par_chunks_mut(ROWS_PER_TASK * m).enumerate().for_each(|(t, o)| {
-            for (dr, acc) in o.chunks_mut(m).enumerate() {
-                let row = &w[(t * ROWS_PER_TASK + dr) * rb..][..rb];
-                let mut i0 = 0;
-                while i0 < m {
-                    let g = IN_GROUP.min(m - i0);
-                    #[cfg(target_arch = "x86_64")]
-                    if vnni {
-                        macro_rules! go {
-                            ($R:literal) => {{
-                                // SAFETY: VNNI detected; row is whole blocks; i0 + R <= m.
-                                let v = unsafe { vnni::dot_rows::<$R>(fmt, row, a, i0) };
-                                acc[i0..i0 + $R].copy_from_slice(&v);
-                            }};
-                        }
-                        match g { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
-                        i0 += g;
-                        continue;
+    // The lean kernel for the k-quants (Step 44); `dot_rows` for Q8_0.
+    let lean = fmt != Format::Q8_0;
+    let out_ptr = SharedOut(out.as_mut_ptr());
+    // Decode-sized work: on the spinning pool, which keeps the clock up (Step 44b).
+    crate::spin::par_for(n.div_ceil(ROWS_PER_TASK), &|t| {
+        let out_ptr = out_ptr;
+        for r in t * ROWS_PER_TASK..((t + 1) * ROWS_PER_TASK).min(n) {
+            let row = &w[r * rb..][..rb];
+            let mut acc = [0f32; IN_GROUP];
+            let mut i0 = 0;
+            while i0 < m {
+                let g = IN_GROUP.min(m - i0);
+                #[cfg(target_arch = "x86_64")]
+                if vnni {
+                    macro_rules! go {
+                        ($R:literal) => {{
+                            // SAFETY: VNNI detected; row is whole blocks; i0 + R <= m.
+                            let v = unsafe {
+                                if lean { vnni::dot_rows_lean::<$R>(fmt, row, a, i0) }
+                                else { vnni::dot_rows::<$R>(fmt, row, a, i0) }
+                            };
+                            acc[..$R].copy_from_slice(&v);
+                        }};
                     }
-                    for i in i0..i0 + g {
-                        acc[i] = dot_q8_scalar(fmt, row, a, i);
+                    match g { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
+                } else {
+                    for i in 0..g {
+                        acc[i] = dot_q8_scalar(fmt, row, a, i0 + i);
                     }
-                    i0 += g;
                 }
-            }
-        });
-    });
-    if m > 1 {
-        for (r, row) in out_t.chunks(m).enumerate() {
-            for (i, &v) in row.iter().enumerate() {
-                out[i * n + r] = v;
+                #[cfg(not(target_arch = "x86_64"))]
+                for i in 0..g {
+                    acc[i] = dot_q8_scalar(fmt, row, a, i0 + i);
+                }
+                for (i, &v) in acc[..g].iter().enumerate() {
+                    // SAFETY: i0 + i < m and r < n; each task writes only its own rows' columns.
+                    unsafe { *out_ptr.0.add((i0 + i) * n + r) = v };
+                }
+                i0 += g;
             }
         }
-    }
+    });
 }
 
 // ===================================================================================

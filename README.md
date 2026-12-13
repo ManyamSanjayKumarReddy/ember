@@ -83,6 +83,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
 | `rust/src/kernels.rs` | The same decode kernel in **Rust**: `std::arch` intrinsics, rayon work stealing |
 | `rust/src/w8a8.rs` | **W8A8 prefill kernel**: int8 × int8 with AVX-VNNI, 5×2 register tiles, group scales |
+| `rust/src/spin.rs` | **Spinning worker pool** for decode: idle workers busy-wait so the CPU keeps its clock up |
 | `rust/src/layer.rs` | **A whole transformer layer in Rust** (prompts and decode, int8 or 4-bit): norms, RoPE, KV cache, attention, SwiGLU |
 | `rust/src/kquants.rs` | **4-bit kernels**: llama.cpp's Q4_K/Q6_K/Q8_0 unpacked on the fly, integer dot products (W4A8) |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
@@ -112,7 +113,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
 | Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s (**~130** with Rust kernels) | ~10.6 tok/s | 10.37 |
 | Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | ~60–80 tok/s (llama.cpp: 85–109) | **~14–17 tok/s** | 12.42* |
-| Qwen2.5-3B | Q4_K_M GGUF (packed 4-bit) | 2.10 GB | ~30 tok/s (llama.cpp: ~40) | ~7.5–9 tok/s (llama.cpp: ~9) | 10.45† |
+| Qwen2.5-3B | Q4_K_M GGUF (packed 4-bit) | 2.10 GB | ~30 tok/s (llama.cpp: ~40) | **~7.5–8.5 tok/s (= llama.cpp)** | 10.45† |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16; 4-bit: Steps 40–41.
 *Perplexity on the full eval text, not comparable with the column above (int8 on the same text: 11.76; BUILD_LOG Step 40).
@@ -169,4 +170,5 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   (Rust decode kernel ✓, W8A8 AVX-VNNI prefill ✓, whole layers in Rust ✓: 2–2.6× faster prompts)
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
   (in progress: GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓, whole layers in Rust for decode ✓:
-  16.7 tok/s on Qwen-1.5B, blocked 4-bit prompt kernel ✓: 1.8× faster prompts; next: bigger models)
+  16.7 tok/s on Qwen-1.5B, blocked 4-bit prompt kernel ✓: 1.8× faster prompts, Qwen2.5-3B ✓,
+  decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token); next: split GGUF files / 7B)

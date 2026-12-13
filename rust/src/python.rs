@@ -4,7 +4,7 @@
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
-            PyReadwriteArray3, PyUntypedArrayMethods};
+            PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -151,6 +151,140 @@ fn forward_layer<'py>(
         .map_err(PyValueError::new_err)
 }
 
+/// A slice whose memory belongs to a numpy array that `Layers` keeps alive.
+#[derive(Clone, Copy)]
+struct Raw<T> {
+    ptr: *const T,
+    len: usize,
+}
+
+impl<T> Raw<T> {
+    fn of(s: &[T]) -> Raw<T> {
+        Raw { ptr: s.as_ptr(), len: s.len() }
+    }
+    /// SAFETY: the owning array must still be alive (held in `Layers::_keep`) and unchanged.
+    unsafe fn get<'a>(self) -> &'a [T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+enum RawWeight {
+    Int8 { q: Raw<i8>, scale: Raw<f32>, wsum: Raw<f32>, group: usize, n: usize, k: usize },
+    Packed { parts: Vec<(Raw<u8>, kquants::Format, usize)>, n: usize, k: usize },
+}
+
+impl RawWeight {
+    fn of(w: &layer::Weight) -> RawWeight {
+        match w {
+            layer::Weight::Int8 { q, scale, wsum, group, n, k } => RawWeight::Int8 {
+                q: Raw::of(q), scale: Raw::of(scale), wsum: Raw::of(wsum), group: *group, n: *n, k: *k },
+            layer::Weight::Packed { parts, n, k } => RawWeight::Packed {
+                parts: parts.iter().map(|(w, f, r)| (Raw::of(w), *f, *r)).collect(), n: *n, k: *k },
+        }
+    }
+    /// SAFETY: as `Raw::get`.
+    unsafe fn get<'a>(&self) -> layer::Weight<'a> {
+        unsafe {
+            match self {
+                RawWeight::Int8 { q, scale, wsum, group, n, k } => layer::Weight::Int8 {
+                    q: q.get(), scale: scale.get(), wsum: wsum.get(), group: *group, n: *n, k: *k },
+                RawWeight::Packed { parts, n, k } => layer::Weight::Packed {
+                    parts: parts.iter().map(|(w, f, r)| (w.get(), *f, *r)).collect(), n: *n, k: *k },
+            }
+        }
+    }
+}
+
+struct RawLayer {
+    attn_norm: Raw<f32>,
+    wqkv: RawWeight,
+    bqkv: Option<Raw<f32>>,
+    wo: RawWeight,
+    mlp_norm: Raw<f32>,
+    w_gate_up: RawWeight,
+    w_down: RawWeight,
+}
+
+/// One layer's arguments, as `forward_layer` takes them (minus x, caches, positions).
+type LayerArg<'py> = (PyReadonlyArray1<'py, f32>, WArg<'py>, Option<PyReadonlyArray1<'py, f32>>, WArg<'py>,
+                      PyReadonlyArray1<'py, f32>, WArg<'py>, WArg<'py>);
+
+/// All of a model's layers, handed to Rust once (BUILD_LOG Step 44c): `forward` then runs every
+/// layer in one call, instead of one call (and ~10 argument conversions) per layer.
+#[pyclass]
+struct Layers {
+    _keep: Vec<Py<PyAny>>,  // never read: owns the numpy arrays whose memory `layers` points into
+    layers: Vec<RawLayer>,
+}
+
+// SAFETY: the raw pointers point into numpy arrays owned by `keep`, which the engine never
+// writes after loading; reading them from any thread is fine.
+unsafe impl Send for Layers {}
+unsafe impl Sync for Layers {}
+
+#[pymethods]
+impl Layers {
+    #[new]
+    fn new(layers: Vec<LayerArg<'_>>) -> PyResult<Layers> {
+        let mut keep: Vec<Py<PyAny>> = Vec::new();
+        let mut out = Vec::with_capacity(layers.len());
+        let mut hold = |a: &Bound<'_, PyAny>| keep.push(a.clone().unbind());
+        for (attn_norm, wqkv, bqkv, wo, mlp_norm, w_gate_up, w_down) in &layers {
+            for w in [wqkv, wo, w_gate_up, w_down] {
+                match w {
+                    WArg::Int8((q, s, ws, _)) => { hold(q.as_any()); hold(s.as_any()); hold(ws.as_any()); }
+                    WArg::Packed(parts) => parts.iter().for_each(|(r, _)| hold(r.as_any())),
+                }
+            }
+            hold(attn_norm.as_any());
+            hold(mlp_norm.as_any());
+            if let Some(b) = bqkv {
+                hold(b.as_any());
+            }
+            out.push(RawLayer {
+                attn_norm: Raw::of(attn_norm.as_slice()?), wqkv: RawWeight::of(&wqkv.weight()?),
+                bqkv: bqkv.as_ref().map(|b| b.as_slice().map(Raw::of)).transpose()?,
+                wo: RawWeight::of(&wo.weight()?), mlp_norm: Raw::of(mlp_norm.as_slice()?),
+                w_gate_up: RawWeight::of(&w_gate_up.weight()?), w_down: RawWeight::of(&w_down.weight()?),
+            });
+        }
+        Ok(Layers { _keep: keep, layers: out })
+    }
+
+    fn __len__(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Every layer on x [t, d] (updated in place); k_cache/v_cache [layers, max_seq, kv_heads,
+    /// head_dim]: keys/values written at positions start..start+t. cos/sin: [t, head_dim/2].
+    #[allow(clippy::too_many_arguments)]
+    fn forward(&self, py: Python<'_>, mut x: PyReadwriteArray2<'_, f32>, mut k_cache: PyReadwriteArray4<'_, f32>,
+               mut v_cache: PyReadwriteArray4<'_, f32>, start: usize, cos: PyReadonlyArray2<'_, f32>,
+               sin: PyReadonlyArray2<'_, f32>, eps: f32) -> PyResult<()> {
+        let (t, d) = (x.shape()[0], x.shape()[1]);
+        let ks = k_cache.shape().to_vec();
+        if ks[0] != self.layers.len() || v_cache.shape() != ks.as_slice() {
+            return Err(PyValueError::new_err("caches must be [layers, max_seq, kv_heads, head_dim], one per layer"));
+        }
+        let (kv_heads, hd) = (ks[2], ks[3]);
+        // SAFETY: `_keep` holds every array these pointers point into.
+        let layers: Vec<(layer::LayerWeights, layer::Dims)> = self.layers.iter().map(|l| unsafe {
+            let w = layer::LayerWeights {
+                attn_norm: l.attn_norm.get(), wqkv: l.wqkv.get(), bqkv: l.bqkv.map(|b| b.get()),
+                wo: l.wo.get(), mlp_norm: l.mlp_norm.get(), w_gate_up: l.w_gate_up.get(), w_down: l.w_down.get(),
+            };
+            let heads = if hd == 0 { 0 } else { w.wo.k() / hd };
+            let dims = layer::Dims { d, heads, kv_heads, head_dim: hd, inter: w.w_down.k(), eps };
+            (w, dims)
+        }).collect();
+        let layer_len = ks[1] * kv_heads * hd;
+        let (xs, kc, vc) = (x.as_slice_mut()?, k_cache.as_slice_mut()?, v_cache.as_slice_mut()?);
+        let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
+        py.detach(|| layer::forward_layers(xs, t, &layers, kc, vc, layer_len, start, cs, ss))
+            .map_err(PyValueError::new_err)
+    }
+}
+
 fn gguf_format(type_id: u32, row_bytes: usize) -> PyResult<(kquants::Format, usize)> {
     let fmt = kquants::Format::from_ggml(type_id)
         .ok_or_else(|| PyValueError::new_err(format!("ggml type {type_id} not supported by the Rust kernels")))?;
@@ -234,6 +368,7 @@ fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(w8a8_weight_sums, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_linear, m)?)?;
     m.add_function(wrap_pyfunction!(forward_layer, m)?)?;
+    m.add_class::<Layers>()?;
     m.add_function(wrap_pyfunction!(layer_profile, m)?)?;
     m.add_function(wrap_pyfunction!(quant_linear, m)?)?;
     m.add_function(wrap_pyfunction!(quant_linear_q8, m)?)?;
