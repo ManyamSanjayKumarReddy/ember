@@ -101,7 +101,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `tests/test_rust_kernels.py` | Rust kernels vs C++ and vs a float simulation; W8A8 through the model |
 | `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
 | `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
-| `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path) |
+| `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path; `w4a8_prefill_speed.py`: 4-bit vs int8 prompt matmuls) |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
 
@@ -111,7 +111,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-0.5B | **int8** | **0.63 GB** | ~200 tok/s | **~30 tok/s** | 18.89 |
 | SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
 | Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s (**~130** with Rust kernels) | ~10.6 tok/s | 10.37 |
-| Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | ~35–45 tok/s (4-bit prompt kernel not tuned yet) | **~14–17 tok/s** | 12.42* |
+| Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | ~60–80 tok/s (llama.cpp: 85–109) | **~14–17 tok/s** | 12.42* |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16; 4-bit: Steps 40–41.
 *Perplexity on the full eval text, not comparable with the column above (int8 on the same text: 11.76; BUILD_LOG Step 40).
@@ -166,4 +166,4 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   (Rust decode kernel ✓, W8A8 AVX-VNNI prefill ✓, whole layers in Rust ✓: 2–2.6× faster prompts)
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
   (in progress: GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓, whole layers in Rust for decode ✓:
-  16.7 tok/s on Qwen-1.5B; next: a faster 4-bit prompt kernel, bigger models)
+  16.7 tok/s on Qwen-1.5B, blocked 4-bit prompt kernel ✓: 1.8× faster prompts; next: bigger models)

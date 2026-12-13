@@ -237,25 +237,37 @@ pub struct Acts8 {
     pub k: usize,
 }
 
+/// Round input rows to int8 with one scale per 32 values. (One scale per 128 values was tried
+/// for prompts: +0.4% perplexity for only 1.1-1.17x faster prompts; BUILD_LOG Step 42b.)
 pub fn quantize_acts32(x: &[f32], m: usize, k: usize) -> Acts8 {
     assert!(k % 32 == 0 && x.len() == m * k);
     let mut a = Acts8 { q: vec![0; m * k], scale: vec![0.0; m * k / 32], sum16: vec![0.0; m * k / 16], m, k };
-    for i in 0..m {
+    let row = |(i, ((q, scale), sum16)): (usize, ((&mut [i8], &mut [f32]), &mut [f32]))| {
+        let xr = &x[i * k..][..k];
         for g in 0..k / 32 {
-            let xs = &x[i * k + 32 * g..][..32];
-            let amax = xs.iter().fold(0f32, |a, &v| a.max(v.abs()));
-            let s = amax / 127.0;
-            a.scale[i * k / 32 + g] = s;
+            let xg = &xr[32 * g..][..32];
+            let s = xg.iter().fold(0f32, |a, &v| a.max(v.abs())) / 127.0;
             if s > 0.0 {
-                for (q, &v) in a.q[i * k + 32 * g..][..32].iter_mut().zip(xs) {
+                for (q, &v) in q[32 * g..][..32].iter_mut().zip(xg) {
                     *q = (v / s).round_ties_even().clamp(-127.0, 127.0) as i8;
                 }
             }
-            for h in 0..2 {
-                let qsum: i32 = a.q[i * k + 32 * g + 16 * h..][..16].iter().map(|&q| q as i32).sum();
-                a.sum16[i * k / 16 + 2 * g + h] = s * qsum as f32;
-            }
+            scale[g] = s;
         }
+        for (h, sum) in sum16.iter_mut().enumerate() {
+            let qsum: i32 = q[16 * h..][..16].iter().map(|&q| q as i32).sum();
+            *sum = scale[h / 2] * qsum as f32;
+        }
+    };
+    if m * k >= 1 << 16 {
+        // prompt chunks: rows in parallel (a single row is too little work to split)
+        pool::get().install(|| {
+            a.q.par_chunks_mut(k).zip(a.scale.par_chunks_mut(k / 32)).zip(a.sum16.par_chunks_mut(k / 16))
+                .enumerate().for_each(row)
+        });
+    } else {
+        a.q.chunks_mut(k).zip(a.scale.chunks_mut(k / 32)).zip(a.sum16.chunks_mut(k / 16))
+            .enumerate().for_each(row);
     }
     a
 }
@@ -321,7 +333,7 @@ pub fn dot_q8_scalar(fmt: Format, row: &[u8], a: &Acts8, i: usize) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod vnni {
-    use super::{f16_at, k4_scale_min, Acts8, Format};
+    use super::{dot8, f16_at, k4_scale_min, Acts8, Format, Unpacked};
     use std::arch::x86_64::*;
 
     #[inline]
@@ -426,6 +438,50 @@ mod vnni {
         }
         std::array::from_fn(|r| hsum(facc[r]) - off[r])
     }
+
+    /// out[r][c] = unpacked weight row c0 + c of `up` . input row i0 + r of `a` (Step 42).
+    /// SPLIT: the weight scale changes every 16 values (Q6_K), else every 32.
+    /// Safety: AVX2 + FMA + AVX-VNNI available; c0 + C rows in `up`, i0 + R <= a.m, k % 32 == 0.
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub(super) unsafe fn tile<const R: usize, const C: usize, const SPLIT: bool>(
+        up: &Unpacked, c0: usize, a: &Acts8, i0: usize) -> [[f32; C]; R] {
+        let k = a.k;
+        let u: [&[u8]; C] = std::array::from_fn(|c| &up.u[(c0 + c) * k..][..k]);
+        let ws: [&[f32]; C] = std::array::from_fn(|c| &up.ws[(c0 + c) * k / 16..][..k / 16]);
+        let wo: [&[f32]; C] = std::array::from_fn(|c| &up.wo[(c0 + c) * k / 16..][..k / 16]);
+        let xq: [&[i8]; R] = std::array::from_fn(|r| &a.q[(i0 + r) * k..][..k]);
+        let sx: [&[f32]; R] = std::array::from_fn(|r| &a.scale[(i0 + r) * k / 32..][..k / 32]);
+        let zero = _mm256_setzero_si256();
+        let mut acc = [[_mm256_setzero_ps(); C]; R];
+        // SAFETY (loads): sb < k / 32, so 32 bytes at 32 * sb and indices 2 * sb + 1 < k / 16
+        // are inside the slices above.
+        unsafe {
+            for sb in 0..k / 32 {
+                let wv: [__m256i; C] = std::array::from_fn(|c| _mm256_loadu_si256(u[c].as_ptr().add(32 * sb) as *const __m256i));
+                let wsv: [__m256; C] = std::array::from_fn(|c| {
+                    if SPLIT {
+                        // lanes 0-3 hold values 0-15 of the sub-block, lanes 4-7 values 16-31
+                        _mm256_set_m128(_mm_set1_ps(*ws[c].get_unchecked(2 * sb + 1)), _mm_set1_ps(*ws[c].get_unchecked(2 * sb)))
+                    } else {
+                        _mm256_set1_ps(*ws[c].get_unchecked(2 * sb))
+                    }
+                });
+                for r in 0..R {
+                    let x = _mm256_loadu_si256(xq[r].as_ptr().add(32 * sb) as *const __m256i);
+                    let sxv = _mm256_set1_ps(*sx[r].get_unchecked(sb));
+                    for c in 0..C {
+                        let p = _mm256_dpbusd_avx_epi32(zero, wv[c], x);
+                        acc[r][c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(wsv[c], sxv), acc[r][c]);
+                    }
+                }
+            }
+        }
+        // offset terms: sum over 16-value groups of wo x (sum of the rounded inputs)
+        std::array::from_fn(|r| {
+            let s16 = &a.sum16[(i0 + r) * k / 16..][..k / 16];
+            std::array::from_fn(|c| hsum(acc[r][c]) - dot8::<true>(wo[c], s16))
+        })
+    }
 }
 
 /// Inputs per group sharing one unpacked weight row in the VNNI kernel.
@@ -448,6 +504,11 @@ pub fn linear_q8(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
     assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
     assert_eq!(out.len(), m * n, "out must be [m, n]");
     let vnni = crate::w8a8::has_avx_vnni();
+    if vnni && m > IN_GROUP {
+        // Prompt chunks: the blocked kernel (Step 42). Decode keeps the one below.
+        linear_q8_tiled(a, w, fmt, n, out);
+        return;
+    }
     let rb = fmt.row_bytes(k);
     let mut out_t = if m == 1 { Vec::new() } else { vec![0f32; n * m] };
     let target: &mut [f32] = if m == 1 { out } else { &mut out_t };
@@ -488,6 +549,139 @@ pub fn linear_q8(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
     }
 }
 
+// ===================================================================================
+// W4A8 for prompt chunks (Step 42): unpack each weight row once per task, then a
+// register tile of 2 weight rows x 4 input rows, with input blocks kept in L2.
+// ===================================================================================
+
+/// Weight rows a task owns, unpacked into one form that serves every format:
+/// w[l] = ws[l / 16] * u[l] - wo[l / 16], u unsigned bytes. The `wo` part multiplies the
+/// sum of the inputs, so it is applied once per 16 values, after the integer loop.
+#[derive(Default)]
+struct Unpacked {
+    u: Vec<u8>,    // [rows, k]
+    ws: Vec<f32>,  // [rows, k / 16] scales
+    wo: Vec<f32>,  // [rows, k / 16] offset coefficients
+}
+
+/// Unpack `rows` raw rows (each `fmt.row_bytes(k)` bytes) into `dst`.
+fn unpack_rows(fmt: Format, w: &[u8], k: usize, rows: usize, dst: &mut Unpacked) {
+    dst.u.resize(rows * k, 0);
+    dst.ws.resize(rows * k / 16, 0.0);
+    dst.wo.resize(rows * k / 16, 0.0);
+    for (r, row) in w.chunks_exact(fmt.row_bytes(k)).take(rows).enumerate() {
+        let u = &mut dst.u[r * k..][..k];
+        let ws = &mut dst.ws[r * k / 16..][..k / 16];
+        let wo = &mut dst.wo[r * k / 16..][..k / 16];
+        for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
+            let base = blk * fmt.block();
+            match fmt {
+                Format::Q8_0 => {
+                    // signed q -> u = q + 128; w = d * q = d * u - 128 * d
+                    let d = f16_at(b, 0);
+                    for l in 0..32 {
+                        u[base + l] = (b[2 + l] as i8 as i16 + 128) as u8;
+                    }
+                    ws[base / 16..][..2].fill(d);
+                    wo[base / 16..][..2].fill(128.0 * d);
+                }
+                Format::Q4K => {
+                    // w = d * sc * q - dmin * mn, per sub-block of 32
+                    let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
+                    for j in 0..8 {
+                        let (sc, mn) = k4_scale_min(&b[4..16], j);
+                        let qs = &b[16 + 32 * (j / 2)..][..32];
+                        for l in 0..32 {
+                            u[base + 32 * j + l] = if j % 2 == 0 { qs[l] & 15 } else { qs[l] >> 4 };
+                        }
+                        ws[(base + 32 * j) / 16..][..2].fill(d * sc as f32);
+                        wo[(base + 32 * j) / 16..][..2].fill(dmin * mn as f32);
+                    }
+                }
+                Format::Q6K => {
+                    // w = d * sc * (q - 32), q 6-bit, one sc per 16 values
+                    let d = f16_at(b, 208);
+                    for h in 0..2 {
+                        for g in 0..4 {
+                            let o = base + 128 * h + 32 * g;
+                            for l in 0..32 {
+                                let lowb = b[64 * h + l + 32 * (g & 1)];
+                                let low = if g < 2 { lowb & 15 } else { lowb >> 4 };
+                                u[o + l] = low | (((b[128 + 32 * h + l] >> (2 * g)) & 3) << 4);
+                            }
+                            for half in 0..2 {
+                                let sc = b[192 + 8 * h + 2 * g + half] as i8 as f32;
+                                ws[o / 16 + half] = d * sc;
+                                wo[o / 16 + half] = 32.0 * d * sc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Weight rows per task (unpacked once, then reused by every input row).
+const TILE_TASK_ROWS: usize = 16;
+/// Input rows per cache block: 32 x k bytes stay in L2 while the task's weights pass over them.
+const TILE_IN_BLOCK: usize = 32;
+/// Register tile: TILE_R input rows x TILE_C weight rows.
+const TILE_R: usize = 4;
+const TILE_C: usize = 2;
+
+#[derive(Clone, Copy)]
+struct SharedOut(*mut f32);
+// SAFETY: tasks write disjoint output elements (their own weight rows' columns).
+unsafe impl Send for SharedOut {}
+unsafe impl Sync for SharedOut {}
+
+/// Same result as `linear_q8` (same rounded inputs, same math), organized for many input rows.
+fn linear_q8_tiled(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
+    let (m, k) = (a.m, a.k);
+    let rb = fmt.row_bytes(k);
+    let split = fmt == Format::Q6K;   // a different scale per 16 values, not per 32
+    let out_ptr = SharedOut(out.as_mut_ptr());
+    pool::get().install(|| {
+        (0..n.div_ceil(TILE_TASK_ROWS)).into_par_iter().for_each_init(Unpacked::default, |up, t| {
+            let out_ptr = out_ptr;
+            let (r0, r1) = (t * TILE_TASK_ROWS, ((t + 1) * TILE_TASK_ROWS).min(n));
+            unpack_rows(fmt, &w[r0 * rb..r1 * rb], k, r1 - r0, up);
+            for ib in (0..m).step_by(TILE_IN_BLOCK) {
+                let ie = (ib + TILE_IN_BLOCK).min(m);
+                for c0 in (0..r1 - r0).step_by(TILE_C) {
+                    let nc = TILE_C.min(r1 - r0 - c0);
+                    for i in (ib..ie).step_by(TILE_R) {
+                        let nr = TILE_R.min(ie - i);
+                        macro_rules! go {
+                            ($R:literal, $C:literal) => {{
+                                let o = if split {
+                                    // SAFETY: VNNI checked by the caller; rows hold k values, k % 32 == 0.
+                                    unsafe { vnni::tile::<$R, $C, true>(up, c0, a, i) }
+                                } else {
+                                    unsafe { vnni::tile::<$R, $C, false>(up, c0, a, i) }
+                                };
+                                for di in 0..$R {
+                                    for dc in 0..$C {
+                                        // SAFETY: i + di < m, r0 + c0 + dc < n; only this task
+                                        // writes columns r0..r1.
+                                        unsafe { *out_ptr.0.add((i + di) * n + r0 + c0 + dc) = o[di][dc] };
+                                    }
+                                }
+                            }};
+                        }
+                        match (nr, nc) {
+                            (4, 2) => go!(4, 2), (3, 2) => go!(3, 2), (2, 2) => go!(2, 2), (1, 2) => go!(1, 2),
+                            (4, 1) => go!(4, 1), (3, 1) => go!(3, 1), (2, 1) => go!(2, 1), (1, 1) => go!(1, 1),
+                            _ => unreachable!("tiles are at most TILE_R x TILE_C"),
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,7 +717,9 @@ mod tests {
             (seed >> 56) as u8
         };
         for fmt in [Format::Q8_0, Format::Q4K, Format::Q6K] {
-            let (n, k) = (13, 512);
+            // n = 37: several 16-row tasks and a partial 2-row tile; m = 37: two input blocks
+            // of the prompt kernel (Step 42) with a partial 4-row tile; m <= 4: the decode kernel.
+            let (n, k) = (37, 512);
             let mut w: Vec<u8> = (0..n * fmt.row_bytes(k)).map(|_| byte()).collect();
             for blk in w.chunks_mut(fmt.nbytes()) {
                 let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208] };
@@ -533,7 +729,7 @@ mod tests {
             }
             let mut wf = vec![0f32; n * k];
             dequantize(&w, fmt, n, k, &mut wf);
-            for m in [1, 2, 5, 9] {
+            for m in [1, 2, 4, 5, 9, 37] {
                 let x: Vec<f32> = (0..m * k).map(|_| byte() as f32 / 64.0 - 2.0).collect();
                 let a = quantize_acts32(&x, m, k);
                 let mut out = vec![0f32; m * n];

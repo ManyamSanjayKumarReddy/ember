@@ -649,3 +649,22 @@ each pool's spinning threads occupy the cores the other one needs. Step 41: the 
 PyTorch path took 269 ms per token for this reason, versus 60 ms with whole layers in Rust (one handoff per
 layer). `OMP_WAIT_POLICY=PASSIVE` makes OpenMP threads sleep at once: it helps the mixed case but slows
 pure-OpenMP code, so the real fix is not mixing the pools in hot loops.
+
+### Register tile / micro-kernel
+The innermost piece of a matmul: a few input rows × a few weight rows (here 4 × 2) whose running sums all live in
+CPU registers. Each loaded value is reused by every row of the other side: one weight load serves 4 inputs, one
+input load serves 2 weights. Around it, cache blocking keeps the next-bigger pieces in L1/L2 (Step 42: 16 weight
+rows unpacked once per task, inputs in blocks of 32 rows). Decode (1 input row) can't reuse anything, which is why
+it has its own kernel.
+
+### Scale granularity (how many values share one scale)
+Smaller groups follow the data more closely (more accurate) but cost a float multiply-add each time the scale
+changes. Step 42b measured it for 4-bit weights × int8 inputs: one input scale per 32 values → perplexity 13.698,
+per 128 → 13.750 (+0.4%), per 256 (llama.cpp's Q8_K) → 13.844 (+1.1%). The coarser kernel was only 1.1–1.17×
+faster on whole prompts, so we kept 32.
+
+### Interleaved A/B benchmarking
+On a laptop the clock speed follows the temperature, so two runs minutes apart can differ by 30% with identical
+code. Fair comparison: one process switches between the two versions on alternate passes (A B B A ...) and
+compares medians. Step 42b: separate runs gave contradictory answers; the interleaved run gave a clear one.
+
