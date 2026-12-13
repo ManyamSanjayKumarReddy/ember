@@ -77,6 +77,7 @@ class GGUFTensor:
     offset: int              # absolute position of the first byte in the file
     nbytes: int
     _buf: memoryview
+    _mm: mmap.mmap | None = None
 
     @property
     def type(self) -> GGMLType:
@@ -90,6 +91,15 @@ class GGUFTensor:
         """The tensor's bytes, uint8, no copy. For a matrix: [rows, bytes per row]."""
         a = np.frombuffer(self._buf, dtype=np.uint8, count=self.nbytes, offset=self.offset)
         return a.reshape(*self.shape[:-1], -1)
+
+    def release(self) -> None:
+        """Tell the OS we won't read this tensor's file pages again (after copying it, e.g. repacking):
+        they leave this process's memory now instead of whenever the OS needs RAM. Safe even if they
+        are read later: they are then loaded from the file again."""
+        if self._mm is not None:
+            page = mmap.PAGESIZE
+            start = self.offset // page * page
+            self._mm.madvise(mmap.MADV_DONTNEED, start, self.offset + self.nbytes - start)
 
 
 _SPLIT_NAME = re.compile(r"^(?P<stem>.*)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$")
@@ -135,7 +145,8 @@ class GGUFFile:
             if dims[0] % t.block:
                 raise ValueError(f"{name}: row length {dims[0]} isn't a multiple of {t.name}'s block {t.block}")
             self.tensors[name] = GGUFTensor(name, tuple(reversed(dims)), type_id,
-                                            self.data_start + offset, n // t.block * t.nbytes, self._buf)
+                                            self.data_start + offset, n // t.block * t.nbytes, self._buf,
+                                            self._mmap)
 
         if not _part_of_split:
             self._open_split_parts()

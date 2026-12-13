@@ -21,7 +21,14 @@ pub enum Format {
     Q8_0,
     Q4K,
     Q6K,
+    /// Q4_K repacked at load time, 8 rows interleaved (x8.rs, Step 49). Not a ggml format: our own
+    /// id `Q4K_X8_ID`. Same bytes per row as Q4_K, but rows are stored in groups of 8, so the
+    /// per-row code here never sees it: `linear_q8` and `dequantize` hand it to x8.rs.
+    Q4Kx8,
 }
+
+/// Type id for `Format::Q4Kx8` (outside ggml's range, so it can't clash with a real file's).
+pub const Q4K_X8_ID: u32 = 1012;
 
 impl Format {
     pub fn from_ggml(type_id: u32) -> Option<Format> {
@@ -29,6 +36,7 @@ impl Format {
             8 => Some(Format::Q8_0),
             12 => Some(Format::Q4K),
             14 => Some(Format::Q6K),
+            Q4K_X8_ID => Some(Format::Q4Kx8),
             _ => None,
         }
     }
@@ -36,14 +44,14 @@ impl Format {
     pub fn block(self) -> usize {
         match self {
             Format::Q8_0 => 32,
-            Format::Q4K | Format::Q6K => 256,
+            Format::Q4K | Format::Q6K | Format::Q4Kx8 => 256,
         }
     }
     /// Bytes per block.
     pub fn nbytes(self) -> usize {
         match self {
             Format::Q8_0 => 34,
-            Format::Q4K => 144,
+            Format::Q4K | Format::Q4Kx8 => 144,
             Format::Q6K => 210,
         }
     }
@@ -87,6 +95,7 @@ fn f16_at(b: &[u8], i: usize) -> f32 {
 #[inline(always)]
 pub fn dequant_block(fmt: Format, b: &[u8], out: &mut [f32]) {
     match fmt {
+        Format::Q4Kx8 => unreachable!("interleaved Q4_K is handled in x8.rs"),
         Format::Q8_0 => {
             // d (f16) | 32 x int8:  w = d * q
             let d = f16_at(b, 0);
@@ -146,6 +155,10 @@ pub fn dequant_block(fmt: Format, b: &[u8], out: &mut [f32]) {
 pub fn dequantize(w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
     assert_eq!(w.len(), n * fmt.row_bytes(k));
     assert_eq!(out.len(), n * k);
+    if fmt == Format::Q4Kx8 {
+        crate::x8::dequantize(w, n, k, out);
+        return;
+    }
     let (bl, nb) = (fmt.block(), fmt.nbytes());
     pool::get().install(|| {
         out.par_chunks_mut(k).zip(w.par_chunks(fmt.row_bytes(k))).for_each(|(o, row)| {
@@ -161,6 +174,7 @@ const ROWS_PER_TASK: usize = 8;
 
 /// out[m, n] = x[m, k] . W[n, k]^T, with W stored in `fmt` (rows of packed blocks).
 pub fn quant_linear(x: &[f32], m: usize, w: &[u8], fmt: Format, n: usize, k: usize, out: &mut [f32]) {
+    assert!(fmt != Format::Q4Kx8, "the float kernel reads rows one by one: not for interleaved weights");
     assert!(k % fmt.block() == 0, "k must be a multiple of the block size");
     assert_eq!(x.len(), m * k, "x must be [m, k]");
     assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
@@ -299,6 +313,7 @@ pub fn dot_q8_scalar(fmt: Format, row: &[u8], a: &Acts8, i: usize) -> f32 {
     for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
         let base = blk * fmt.block();
         match fmt {
+        Format::Q4Kx8 => unreachable!("interleaved Q4_K is handled in x8.rs"),
             Format::Q8_0 => {
                 let p = isum(&|l| b[2 + l] as i8 as i32, base, 32);
                 total += f16_at(b, 0) * sx[base / 32] * p as f32;
@@ -371,6 +386,7 @@ mod vnni {
                 let base = blk * fmt.block();
                 let bp = b.as_ptr();
                 match fmt {
+        Format::Q4Kx8 => unreachable!("interleaved Q4_K is handled in x8.rs"),
                     Format::Q8_0 => {
                         let d = f16_at(b, 0);
                         let w = _mm256_loadu_si256(bp.add(2) as *const __m256i);
@@ -615,6 +631,10 @@ pub fn linear_q8(a: &Acts8, w: &[u8], fmt: Format, n: usize, out: &mut [f32]) {
     assert!(k % fmt.block() == 0, "k must be a multiple of the block size");
     assert_eq!(w.len(), n * fmt.row_bytes(k), "w must be [n, row_bytes]");
     assert_eq!(out.len(), m * n, "out must be [m, n]");
+    if fmt == Format::Q4Kx8 {
+        crate::x8::linear_q4k_x8(a, w, n, out);
+        return;
+    }
     let vnni = crate::w8a8::has_avx_vnni();
     if vnni && m > IN_GROUP {
         // Prompt chunks: the blocked kernel (Step 42). Decode keeps the one below.
@@ -693,6 +713,7 @@ fn unpack_rows(fmt: Format, w: &[u8], k: usize, rows: usize, dst: &mut Unpacked)
         for (blk, b) in row.chunks_exact(fmt.nbytes()).enumerate() {
             let base = blk * fmt.block();
             match fmt {
+        Format::Q4Kx8 => unreachable!("interleaved Q4_K is handled in x8.rs"),
                 Format::Q8_0 => {
                     // signed q -> u = q + 128; w = d * q = d * u - 128 * d
                     let d = f16_at(b, 0);
@@ -839,7 +860,7 @@ mod tests {
             let (n, k) = (37, 512);
             let mut w: Vec<u8> = (0..n * fmt.row_bytes(k)).map(|_| byte()).collect();
             for blk in w.chunks_mut(fmt.nbytes()) {
-                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208] };
+                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208], Format::Q4Kx8 => unreachable!() };
                 for &o in offs {
                     blk[o + 1] = 0x20 | (blk[o + 1] & 0x03);
                 }
@@ -886,7 +907,7 @@ mod tests {
             let mut w: Vec<u8> = (0..n * fmt.row_bytes(k)).map(|_| byte()).collect();
             // sane f16 scales (random bits could be inf/NaN): 0x2000..0x23ff ~ 0.0078..0.0156
             for blk in w.chunks_mut(fmt.nbytes()) {
-                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208] };
+                let offs: &[usize] = match fmt { Format::Q8_0 => &[0], Format::Q4K => &[0, 2], Format::Q6K => &[208], Format::Q4Kx8 => unreachable!() };
                 for &o in offs {
                     blk[o + 1] = 0x20 | (blk[o + 1] & 0x03);
                 }

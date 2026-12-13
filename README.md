@@ -108,6 +108,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `rust/src/spin.rs` | **Spinning worker pool** for decode: idle workers busy-wait so the CPU keeps its clock up |
 | `rust/src/layer.rs` | **A whole transformer layer in Rust** (prompts and decode, int8 or 4-bit): norms, RoPE, KV cache, attention, SwiGLU |
 | `rust/src/kquants.rs` | **4-bit kernels**: llama.cpp's Q4_K/Q6_K/Q8_0 unpacked on the fly, integer dot products (W4A8) |
+| `rust/src/x8.rs` | **Q4_K repacked at load, 8 rows interleaved**: one lane per output row, 2.3× faster prompt matmuls |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
 | `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data, models split across files |
 | `engine/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
@@ -135,11 +136,12 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-0.5B | **int8** | **0.63 GB** | ~200 tok/s | **~30 tok/s** | 18.89 |
 | SmolLM2-135M | int8 | 0.16 GB | ~400 tok/s | ~50 tok/s | 19.23 |
 | Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s (**~130** with Rust kernels) | ~10.6 tok/s | 10.37 |
-| Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | ~60–80 tok/s (llama.cpp: 85–109) | **~14–17 tok/s** | 12.42* |
-| Qwen2.5-3B | Q4_K_M GGUF (packed 4-bit) | 2.10 GB | ~30 tok/s (llama.cpp: ~40) | **~7.5–8.5 tok/s (= llama.cpp)** | 10.45† |
-| Qwen2.5-7B | Q4_K_M GGUF, split in 2 files | 4.68 GB | ~14 tok/s (llama.cpp: ~22) | **~3.8–4.1 tok/s** (llama.cpp: 4.2) | 7.01† |
+| Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | **~90–110 tok/s** (llama.cpp: 74–83) | **~16 tok/s** (llama.cpp: 17) | 12.42* |
+| Qwen2.5-3B | Q4_K_M GGUF (packed 4-bit) | 2.10 GB | **~46–53 tok/s** (llama.cpp: 37) | **~9 tok/s (= llama.cpp)** | 10.45† |
+| Qwen2.5-7B | Q4_K_M GGUF, split in 2 files | 4.68 GB | **~18–21 tok/s** (llama.cpp: 15–16) | **~3.9–4.1 tok/s** (llama.cpp: 4.2) | 7.01† |
 
-Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16; 4-bit: Steps 40–41.
+Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16; 4-bit: Steps 40–41;
+Q4_K_M prompt speeds after the interleaved 8-row layout (Step 49), measured interleaved with llama.cpp on the same file.
 *Perplexity on the full eval text, not comparable with the column above (int8 on the same text: 11.76; BUILD_LOG Step 40).
 †Another test setup (512-token windows over the whole eval text): 1.5B Q4_K_M scores 13.70 on it, so 3B is 24% lower
 and 7B 49% lower (BUILD_LOG Steps 43, 45).
@@ -198,6 +200,7 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token), split GGUF files and Qwen2.5-7B ✓,
   CPU Docker image ✓)
 - [ ] **Stage 9:** GPU foundations: own 4-bit matmul and attention kernels, paged KV cache, CUDA graphs, CUDA Docker image
+  (CPU part in progress: prompts 1.6–1.8× faster with an interleaved 8-row Q4_K layout ✓, now ahead of llama.cpp)
 - [ ] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU
 - [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images

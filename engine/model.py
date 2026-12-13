@@ -195,9 +195,11 @@ class Transformer:
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
-             max_seq: int = 4096, quant: str = "auto", prefill: str = "auto") -> "Transformer":
+             max_seq: int = 4096, quant: str = "auto", prefill: str = "auto",
+             repack: bool = True) -> "Transformer":
         """quant: "none" (float), "int8" (ours), "gguf" (a .gguf file's packed formats), or "auto":
-        gguf for .gguf files, none otherwise."""
+        gguf for .gguf files, none otherwise. repack: GGUF Q4_K matrices are rearranged at load time
+        for the faster kernel (Step 49); False keeps the file's layout (for comparisons)."""
         model_dir = Path(model_dir)
         weights: dict[str, torch.Tensor] = {}
 
@@ -217,7 +219,7 @@ class Transformer:
             from .ggml_quants import dequantize
             from .gguf import GGUFFile
             from .gguf_model import config_from_gguf, hf_name, tensor_rows
-            from .quant import GGUFEmbedding, GGUFLinear, rust_supports
+            from .quant import GGUFEmbedding, GGUFLinear, repack as repack_rows, rust_supports
             g = GGUFFile(model_dir)
             cfg = config_from_gguf(g)
             if quant == "auto":
@@ -233,7 +235,12 @@ class Transformer:
                             weights.setdefault("lm_head.weight", GGUFLinear([(raw, info.type_id)]))
                         continue
                     if rust_supports(info.type_id):
-                        weights[hf] = GGUFLinear([(raw, info.type_id)])
+                        tid = info.type_id
+                        if repack:
+                            raw, tid = repack_rows(raw, tid)
+                            if tid != info.type_id:
+                                info.release()   # one copy in RAM: the file's pages go back to the OS
+                        weights[hf] = GGUFLinear([(raw, tid)])
                         continue
                     converted.add(info.type.name)       # no Rust kernel for it: our int8 instead
                     weights[hf] = Int8Linear(torch.from_numpy(dequantize(raw, info.type_id)))

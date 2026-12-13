@@ -706,6 +706,47 @@ A big model can be published as several GGUF files (`name-00001-of-00002.gguf`, 
 part says which part it is (`split.no`, `split.count`). You open part 1; the reader finds and merges the rest
 (Step 45).
 
+## Stage 9: GPU foundations, and CPU prompt speed
+
+### Cache hierarchy (L1 / L2 / L3) and working set
+Between the cores and RAM sit small, fast memories: L1 (tens of KB per core, ~1 ns), L2 (here 1.25 MB per P-core, and
+2 MB *shared* by each group of 4 E-cores), L3 (12 MB for the whole chip), then RAM (~100 ns away, ~20 GB/s). The data
+a loop keeps reusing is its *working set*; if it fits in a cache level, reuse is fast. If not, every reuse goes to a
+slower level ("thrashing").
+
+### Cache blocking
+Splitting a computation into pieces whose working set fits a cache level, finishing each piece before moving on. Step 47
+suspected the prompt kernel needed it at 7B; measuring showed it didn't (no slowdown from 128 to 1024 input rows).
+
+### Profiling / time breakdown
+Measuring where time actually goes (which phase, which matrix) before changing code. Step 47: matmuls were 94% of a 7B
+prompt, attention 4%, everything else 2%. Two guesses about caches turned out wrong; the measurements pointed at the
+instruction mix instead.
+
+### Instruction mix
+What a kernel's inner loop spends its instructions on. Step 42's tile did 1 integer multiply-add instruction and 3 float
+instructions per 32 weights × 1 input, so only a quarter of the work was the multiply itself. Counting instructions
+per useful operation predicts speed well when a loop is compute-bound.
+
+### Weight repacking / interleaving 8 rows (`Q4Kx8`)
+Rearranging the weights once at load time into the order the kernel reads them. Here 8 weight rows are interleaved, so
+one 256-bit register holds 4 values from each of 8 rows (one row per 32-bit lane). An input's 4 matching values are
+*broadcast* (copied into every lane), so each lane computes a different output and the float work is shared by 8 rows.
+llama.cpp does the same (`block_q4_Kx8`). Kept exactly as compact as the file (1152 bytes per 8 rows per 256 values), so
+decode, which reads every byte once, is not slowed.
+
+### Broadcast
+Copying one value (here 4 bytes of input) into every lane of a vector register (`_mm256_set1_epi32`), so it can meet a
+different weight row in each lane.
+
+### F16C
+x86 instructions that convert 8 half-precision floats to 8 single-precision floats at once (`vcvtph2ps`). They let the
+repacked layout keep the file's 16-bit scales instead of storing them as 32-bit (smaller = faster decode).
+
+### madvise(MADV_DONTNEED)
+Telling the OS "I won't need these memory-mapped pages again". After repacking a tensor, its original file pages
+leave the process's memory immediately, so RAM holds one copy. They would simply be re-read from the file if touched.
+
 ## Ember vision (docs/VISION.md)
 
 ### Ember

@@ -3,12 +3,12 @@
 //! too), releases Python's global lock, and calls the plain-Rust kernels.
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
             PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::{kernels, kquants, layer, pool, w8a8};
+use crate::{kernels, kquants, layer, pool, w8a8, x8};
 
 /// out[m, n] = scale[n] * (x[m, :] . q[n, :]); x float32 [m, k], q int8 [n, k], scale float32 [n].
 #[pyfunction]
@@ -326,6 +326,38 @@ fn quant_linear_q8<'py>(py: Python<'py>, x: PyReadonlyArray2<'py, f32>, w: PyRea
     Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
 }
 
+/// Repack Q4_K rows w uint8 [n, bytes per row] (n a multiple of 8) into the 8-row interleaved
+/// form (Step 48). Returns the packed bytes, 1-D.
+#[pyfunction]
+fn repack_q4k_x8<'py>(py: Python<'py>, w: PyReadonlyArray2<'py, u8>) -> PyResult<Bound<'py, PyArray1<u8>>> {
+    let (fmt, k) = gguf_format(12, w.shape()[1])?;
+    let _ = fmt;
+    let n = w.shape()[0];
+    if n % 8 != 0 {
+        return Err(PyValueError::new_err(format!("{n} rows: must be a multiple of 8")));
+    }
+    let ws = w.as_slice()?;
+    let p = py.detach(|| x8::repack_q4k_x8(ws, n, k));
+    Ok(p.into_pyarray(py))
+}
+
+/// x float32 [m, k] . W^T with W repacked by repack_q4k_x8 ([n, k]); inputs rounded like quant_linear_q8.
+#[pyfunction]
+fn linear_q4k_x8<'py>(py: Python<'py>, x: PyReadonlyArray2<'py, f32>, p: PyReadonlyArray1<'py, u8>,
+                      n: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let (m, k) = (x.shape()[0], x.shape()[1]);
+    if n % 8 != 0 || k % 256 != 0 || p.len() != x8::repacked_len(n, k) {
+        return Err(PyValueError::new_err("packed weights don't match n and x's columns"));
+    }
+    let (xs, ps) = (x.as_slice()?, p.as_slice()?);
+    let mut out = vec![0.0f32; m * n];
+    py.detach(|| {
+        let a = kquants::quantize_acts32(xs, m, k);
+        x8::linear_q4k_x8(&a, ps, n, &mut out)
+    });
+    Ok(Array2::from_shape_vec((m, n), out).expect("shape").into_pyarray(py))
+}
+
 /// Unpack raw GGUF rows w uint8 [n, bytes per row] (ggml format `type_id`) to float32 [n, k].
 #[pyfunction]
 fn dequantize<'py>(py: Python<'py>, w: PyReadonlyArray2<'py, u8>, type_id: u32)
@@ -373,6 +405,8 @@ fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quant_linear, m)?)?;
     m.add_function(wrap_pyfunction!(quant_linear_q8, m)?)?;
     m.add_function(wrap_pyfunction!(dequantize, m)?)?;
+    m.add_function(wrap_pyfunction!(repack_q4k_x8, m)?)?;
+    m.add_function(wrap_pyfunction!(linear_q4k_x8, m)?)?;
     m.add_function(wrap_pyfunction!(has_avx_vnni, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;

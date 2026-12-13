@@ -75,6 +75,8 @@ def test_rust_unpacking_bit_exact():
     # and every tensor of the real files we have
     from engine.gguf import GGUFFile
     for path in sorted((Path(__file__).resolve().parents[1] / "models/gguf").glob("*.gguf")):
+        if "-of-" in path.name and "-00001-of-" not in path.name:
+            continue   # parts 2..n of a split model are read through part 1
         g, n = GGUFFile(path), 0
         for t in g.tensors.values():
             if t.type.name in RUST_FORMATS:

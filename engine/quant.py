@@ -102,7 +102,7 @@ class GGUFLinear:
     """Weights in a GGUF file's own format (Q4_K, Q6_K, Q8_0), kept packed (Stage 8).
 
     Each part is (raw rows uint8 [n, bytes per row], ggml type id): a zero-copy view
-    into the memory-mapped file. Several parts (e.g. Q, K, V in different formats)
+    into the memory-mapped file, or Q4_K repacked at load time (type Q4K_X8, Step 49). Several parts (e.g. Q, K, V in different formats)
     act as one matrix: their outputs are concatenated. The Rust kernel rounds the
     input to int8 (one scale per 32 values) and uses integer dot products (Step 40b).
     """
@@ -137,7 +137,17 @@ class GGUFEmbedding:
         return torch.from_numpy(out).reshape(*tokens.shape, -1)
 
 
-RUST_GGUF_TYPES = (8, 12, 14)   # Q8_0, Q4_K, Q6_K: the formats rust/src/kquants.rs implements
+Q4K_X8 = 1012   # our own id: Q4_K repacked with 8 rows interleaved (rust/src/x8.rs, Step 49)
+RUST_GGUF_TYPES = (8, 12, 14, Q4K_X8)   # Q8_0, Q4_K, Q6_K: the formats rust/src/kquants.rs implements
+
+
+def repack(raw: np.ndarray, type_id: int) -> tuple[np.ndarray, int]:
+    """Load-time repacking for the prompt kernel (Step 49): Q4_K matrices with a multiple of 8 rows
+    become Q4K_X8, the same number of bytes in the same [n, bytes per row] shape. Others are kept."""
+    from .kernels import rust
+    if type_id != 12 or raw.shape[0] % 8 or rust() is None or not hasattr(rust(), "repack_q4k_x8"):
+        return raw, type_id
+    return rust().repack_q4k_x8(np.ascontiguousarray(raw)).reshape(raw.shape), Q4K_X8
 
 
 def rust_supports(type_id: int) -> bool:
@@ -147,7 +157,7 @@ def rust_supports(type_id: int) -> bool:
 
 def _row_len(raw: np.ndarray, type_id: int) -> int:
     from .gguf import GGML_TYPES
-    t = GGML_TYPES[type_id]
+    t = GGML_TYPES[12 if type_id == Q4K_X8 else type_id]
     return raw.shape[1] // t.nbytes * t.block
 
 
