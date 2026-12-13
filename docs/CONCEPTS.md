@@ -688,6 +688,18 @@ re-takes Python's lock, and wakes the thread pool: microseconds each, but a deco
 arguments each, ~5 ms per token. Handing the weights over once and making one call per token removed it (Step 44c).
 
 
+### Multi-stage Docker build
+A Dockerfile with two `FROM` steps. The first ("builder") image has the compilers and builds our Rust kernels into a
+wheel; the second, final image starts clean and only copies that wheel in. Users download the small runtime, not the
+~1 GB of compilers (Step 46).
+
+### Target CPU: `native` vs a baseline like `x86-64-v3`
+Compilers may only use instructions they're told exist. `target-cpu=native` means "everything this exact CPU has":
+fastest here, but the program can crash with "illegal instruction" on an older or different CPU. A baseline such as
+`x86-64-v3` (AVX2, FMA, BMI2: Intel Haswell 2013+, AMD 2015+) runs everywhere from that generation on. Code that needs
+newer instructions (our AVX-VNNI kernels) is compiled separately with `#[target_feature]` and chosen at runtime after
+asking the CPU what it supports (Step 46).
+
 ### Split GGUF files
 A big model can be published as several GGUF files (`name-00001-of-00002.gguf`, `-00002-of-…`), made with llama.cpp's
 `gguf-split`. Each part is a complete GGUF file with some of the tensors. Part 1 also has all the metadata, and every

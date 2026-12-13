@@ -62,6 +62,19 @@ The weights stay packed in their 4/6-bit formats (Q4_K, Q6_K, Q8_0 run on Rust k
 converted to int8), memory-mapped from the file. Supported: Qwen2/2.5, Qwen3 and Llama-architecture files with
 a byte-level BPE tokenizer. Needs the Rust module (`pip install ./rust`).
 
+### Docker (CPU)
+
+```bash
+docker build -t ember:cpu .                       # ~3 min; image 1.4 GB (CPU-only PyTorch)
+docker run --rm -p 8000:8000 -v $PWD/models/gguf:/models:ro ember:cpu \
+    serve --host 0.0.0.0 --model /models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+docker run --rm -v $PWD/models/gguf:/models:ro ember:cpu \
+    run --model /models/qwen2.5-1.5b-instruct-q4_k_m.gguf "Why is the sky blue?"
+```
+The image runs on any x86-64 CPU with AVX2 (Intel 2013+, AMD 2015+) and switches on the AVX-VNNI kernels where the
+CPU has them. It is as fast as a native build (BUILD_LOG Step 46). Models are mounted, not built in. A GPU image
+comes with Stage 9.
+
 ### Using the API
 
 ```python
@@ -96,7 +109,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `rust/src/layer.rs` | **A whole transformer layer in Rust** (prompts and decode, int8 or 4-bit): norms, RoPE, KV cache, attention, SwiGLU |
 | `rust/src/kquants.rs` | **4-bit kernels**: llama.cpp's Q4_K/Q6_K/Q8_0 unpacked on the fly, integer dot products (W4A8) |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
-| `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data |
+| `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data, models split across files |
 | `engine/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
 | `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
@@ -111,6 +124,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `tests/test_rust_kernels.py` | Rust kernels vs C++ and vs a float simulation; W8A8 through the model |
 | `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
 | `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
+| `Dockerfile` | **The `ember:cpu` image**: multi-stage build, portable CPU baseline with runtime-selected AVX-VNNI kernels |
 | `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path; `w4a8_prefill_speed.py`: 4-bit vs int8 prompt matmuls) |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
@@ -178,11 +192,11 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
 - [x] **Stage 6:** Speculative decoding: a small model or n-gram lookup drafts, the big model verifies (lossless, adaptive)
 - [x] **Stage 7:** Rust core with hand-written AVX2/AVX-VNNI kernels, tested against the Python reference
   (Rust decode kernel ✓, W8A8 AVX-VNNI prefill ✓, whole layers in Rust ✓: 2–2.6× faster prompts)
-- [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
-  (in progress: GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓, whole layers in Rust for decode ✓:
+- [x] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
+  (GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓, whole layers in Rust for decode ✓:
   16.7 tok/s on Qwen-1.5B, blocked 4-bit prompt kernel ✓: 1.8× faster prompts, Qwen2.5-3B ✓,
-  decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token), split GGUF files and Qwen2.5-7B ✓;
-  next: wrap-up and CPU Docker image)
+  decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token), split GGUF files and Qwen2.5-7B ✓,
+  CPU Docker image ✓)
 - [ ] **Stage 9:** GPU foundations: own 4-bit matmul and attention kernels, paged KV cache, CUDA graphs, CUDA Docker image
 - [ ] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU
 - [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b

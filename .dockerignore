@@ -1,0 +1,10 @@
+# Keep the build context small: models are mounted at run time, not baked in.
+models/
+data/
+.git/
+.venv/
+rust/target/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+experiments/
