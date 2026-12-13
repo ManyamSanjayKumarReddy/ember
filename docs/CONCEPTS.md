@@ -687,3 +687,61 @@ Each call from Python into Rust converts its arguments (checking numpy arrays' t
 re-takes Python's lock, and wakes the thread pool: microseconds each, but a decode step made 36 such calls with ~10
 arguments each, ~5 ms per token. Handing the weights over once and making one call per token removed it (Step 44c).
 
+
+### Split GGUF files
+A big model can be published as several GGUF files (`name-00001-of-00002.gguf`, `-00002-of-…`), made with llama.cpp's
+`gguf-split`. Each part is a complete GGUF file with some of the tensors. Part 1 also has all the metadata, and every
+part says which part it is (`split.no`, `split.count`). You open part 1; the reader finds and merges the rest
+(Step 45).
+
+## Ember vision (docs/VISION.md)
+
+### Ember
+The engine's name from 2026-12-13: models that aren't in use sleep, keeping weights and conversations warm in
+RAM, and wake fast, like embers relighting.
+
+### TTFT (time to first token)
+Time from sending a request until the first token of the reply arrives. It includes queueing, reading the prompt and,
+for a sleeping model, waking it.
+
+### VRAM (GPU memory)
+The GPU's own memory: very fast (1–3 TB/s, ~50–150× this laptop's RAM) but small (16–80 GB). Weights and the KV cache
+must be in it for the GPU to compute on them, so it is the scarce resource when serving several models or users.
+
+### PCIe and pinned memory
+PCIe is the link between the CPU's RAM and the GPU: ~25 GB/s in practice for PCIe 4.0 ×16, ~50 GB/s for 5.0.
+Copying a 4.7 GB model therefore takes ~0.2 s. *Pinned* (page-locked) RAM is memory the OS promises never to move or
+swap out, so the GPU can read it directly at full speed. Ordinary RAM must first be copied into a pinned staging
+buffer, which makes the copy 2–3× slower.
+
+### Sleep mode / wake
+Moving an idle model's weights off the GPU into RAM (sleep) and back when it is needed (wake), while the server process
+keeps running. vLLM's sleep mode is opt-in and drops the KV cache. In Ember it is on by default (the user can switch
+it off) and keeps the used KV pages in CPU RAM while the model sleeps; each conversation's pages go back to the GPU only
+when that conversation continues (KV-preserving sleep).
+
+### Hot swap / model pool
+One server holds several models; the GPU keeps the ones in use, and the rest wait in RAM, each moved in when a
+request for it arrives and the least recently used moved out when memory is short.
+
+### Pipelined wake
+Copying a model to the GPU layer by layer and starting to compute on the first layers while later ones are still
+copying, so copying and computing overlap instead of running one after the other.
+
+### Paged KV cache (PagedAttention)
+Storing the KV cache in small fixed-size pages (e.g. 16 tokens each) handed out as a conversation grows, instead of
+reserving one block for the longest possible conversation per user. No memory is wasted on space that's never used,
+and pages can be shared (prefix caching), moved, or copied individually (only used pages need to go to RAM on sleep).
+
+### CUDA graphs
+A GPU feature that records a sequence of kernel launches once and replays it with one call. A decode step launches
+hundreds of small kernels; launching each separately costs a few microseconds of CPU time, which adds up to a large
+share of a fast decode step.
+
+### Docker image
+A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
+same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.
+
+### Wheel (pip package)
+A pre-built Python package file. A wheel with the Rust parts already compiled means `pip install ember-llm` works
+without installing Rust.

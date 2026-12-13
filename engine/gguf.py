@@ -13,11 +13,18 @@ first (ggml's "ne" order), so a weight matrix [rows, cols] appears as (cols, row
 
 The file is memory-mapped: opening a 4 GB model reads only the header; a
 tensor's bytes are loaded by the OS when something first touches them.
+
+Split models (llama.cpp's `gguf-split`): a big model can come as several files named
+`<name>-00001-of-00003.gguf`, `-00002-of-00003.gguf`, ... Each part is a complete GGUF
+file holding some of the tensors (offsets relative to its own data section); part 1
+also holds all the metadata, and every part has `split.no` (0-based), `split.count`
+and `split.tensors.count`. Opening part 1 opens the rest and merges their tensors.
 """
 
 from __future__ import annotations
 
 import mmap
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,9 +92,13 @@ class GGUFTensor:
         return a.reshape(*self.shape[:-1], -1)
 
 
+_SPLIT_NAME = re.compile(r"^(?P<stem>.*)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$")
+
+
 class GGUFFile:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, _part_of_split: bool = False):
         self.path = Path(path)
+        self.parts: list[GGUFFile] = []   # the other files of a split model, if any
         with open(self.path, "rb") as f:
             self._mmap = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         self._buf = memoryview(self._mmap)
@@ -125,6 +136,41 @@ class GGUFFile:
                 raise ValueError(f"{name}: row length {dims[0]} isn't a multiple of {t.name}'s block {t.block}")
             self.tensors[name] = GGUFTensor(name, tuple(reversed(dims)), type_id,
                                             self.data_start + offset, n // t.block * t.nbytes, self._buf)
+
+        if not _part_of_split:
+            self._open_split_parts()
+
+    def _open_split_parts(self) -> None:
+        count = int(self.metadata.get("split.count", 1))
+        if count <= 1:
+            return
+        no = int(self.metadata.get("split.no", 0))
+        m = _SPLIT_NAME.match(self.path.name)
+        if no != 0:
+            first = f"{m['stem']}-00001-of-{m['count']}.gguf" if m else "the -00001-of- file"
+            raise ValueError(f"{self.path.name} is part {no + 1} of {count} of a split model: open {first}")
+        if not m or int(m["count"]) != count:
+            raise ValueError(f"{self.path.name}: split into {count} parts, but the name isn't <name>-00001-of-{count:05d}.gguf")
+        try:
+            for i in range(1, count):
+                part_path = self.path.with_name(f"{m['stem']}-{i + 1:05d}-of-{count:05d}.gguf")
+                if not part_path.exists():
+                    raise FileNotFoundError(f"missing part {i + 1} of {count}: {part_path}")
+                part = GGUFFile(part_path, _part_of_split=True)
+                self.parts.append(part)
+                if int(part.metadata.get("split.no", -1)) != i or int(part.metadata.get("split.count", 0)) != count:
+                    raise ValueError(f"{part_path.name}: says it is part {part.metadata.get('split.no')} "
+                                     f"of {part.metadata.get('split.count')}, expected {i} of {count}")
+                for name, t in part.tensors.items():
+                    if name in self.tensors:
+                        raise ValueError(f"tensor {name} is in more than one part")
+                    self.tensors[name] = t
+            expected = int(self.metadata.get("split.tensors.count", len(self.tensors)))
+            if len(self.tensors) != expected:
+                raise ValueError(f"split model has {len(self.tensors)} tensors across its parts, header says {expected}")
+        except Exception:
+            self.close()
+            raise
 
     # ------------------------------------------------------------- parsing
     def _read(self, n: int) -> bytes:
@@ -171,10 +217,14 @@ class GGUFFile:
             counts[t.type.name] = counts.get(t.type.name, 0) + 1
             nbytes += t.nbytes
         n = sum(t.n_elements for t in self.tensors.values())
-        return (f"{self.path.name}: GGUF v{self.version}, {self.arch()}, {len(self.tensors)} tensors "
+        files = f" (+{len(self.parts)} more parts)" if self.parts else ""
+        return (f"{self.path.name}{files}: GGUF v{self.version}, {self.arch()}, {len(self.tensors)} tensors "
                 f"({', '.join(f'{v} {k}' for k, v in sorted(counts.items()))}), "
                 f"{n / 1e9:.2f}B weights in {nbytes / 1e9:.2f} GB = {8 * nbytes / n:.2f} bits/weight")
 
     def close(self) -> None:
+        for part in self.parts:
+            part.close()
+        self.parts = []
         self._buf.release()
         self._mmap.close()

@@ -1,7 +1,13 @@
-# inference-engine
+# Ember
 
-A small, readable LLM inference engine built from scratch for learning, and for
-running local models with an OpenAI-compatible API.
+An LLM inference engine built from scratch, for full control and for performance measured against vLLM, SGLang
+and llama.cpp. It also serves as a step-by-step record of how such an engine works. Its focus: fast decoding **on both CPU and GPU**, models
+that **sleep and wake in a fraction of a second** (on by default, can be switched off; conversations are kept in
+CPU RAM while asleep), and **several models sharing one GPU**. Today it runs on the CPU with an OpenAI-compatible
+API; GPU support is next.
+
+🎯 **[docs/VISION.md](docs/VISION.md)**: why Ember exists, how "faster" is measured, and the locked feature list
+and stage plan.
 
 - Runs Llama-family models (Llama 2/3, Mistral, Qwen2/2.5, Qwen3, SmolLM) from
   Hugging Face `safetensors` files, on the CPU.
@@ -43,6 +49,9 @@ With it installed, `--quant int8` processes prompts with int8 activations (W8A8)
 automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) path.
 
 ### GGUF models (llama.cpp / Ollama files)
+
+Models split into several files (`…-00001-of-00002.gguf`, …) work too: pass the first file, keeping the others
+next to it.
 
 ```bash
 python -c "from huggingface_hub import hf_hub_download as d; \
@@ -114,11 +123,12 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | Qwen2.5-1.5B | int8 | 1.78 GB | ~50 tok/s (**~130** with Rust kernels) | ~10.6 tok/s | 10.37 |
 | Qwen2.5-1.5B | **Q4_K_M GGUF** (packed 4-bit) | **1.11 GB** | ~60–80 tok/s (llama.cpp: 85–109) | **~14–17 tok/s** | 12.42* |
 | Qwen2.5-3B | Q4_K_M GGUF (packed 4-bit) | 2.10 GB | ~30 tok/s (llama.cpp: ~40) | **~7.5–8.5 tok/s (= llama.cpp)** | 10.45† |
+| Qwen2.5-7B | Q4_K_M GGUF, split in 2 files | 4.68 GB | ~14 tok/s (llama.cpp: ~22) | **~3.8–4.1 tok/s** (llama.cpp: 4.2) | 7.01† |
 
 Decode is limited by RAM bandwidth (~21 GB/s on this laptop). See BUILD_LOG Steps 10–16; 4-bit: Steps 40–41.
 *Perplexity on the full eval text, not comparable with the column above (int8 on the same text: 11.76; BUILD_LOG Step 40).
 †Another test setup (512-token windows over the whole eval text): 1.5B Q4_K_M scores 13.70 on it, so 3B is 24% lower
-(BUILD_LOG Step 43).
+and 7B 49% lower (BUILD_LOG Steps 43, 45).
 
 **Multi-turn chat** (prefix caching, Qwen2.5-1.5B int8): the wait before each reply stays at ~1 s
 however long the conversation gets. Without the cache it grew to 16.6 s by turn 6
@@ -171,4 +181,11 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
 - [ ] **Stage 8:** Load GGUF files (the llama.cpp/Ollama format) and 4-bit weights
   (in progress: GGUF reader ✓, formats ✓, identical to llama.cpp ✓, packed 4-bit kernels ✓, whole layers in Rust for decode ✓:
   16.7 tok/s on Qwen-1.5B, blocked 4-bit prompt kernel ✓: 1.8× faster prompts, Qwen2.5-3B ✓,
-  decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token); next: split GGUF files / 7B)
+  decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token), split GGUF files and Qwen2.5-7B ✓;
+  next: wrap-up and CPU Docker image)
+- [ ] **Stage 9:** GPU foundations: own 4-bit matmul and attention kernels, paged KV cache, CUDA graphs, CUDA Docker image
+- [ ] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU
+- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b
+- [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
+
+Details and the reasons for this order are in [docs/VISION.md](docs/VISION.md).
