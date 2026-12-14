@@ -896,3 +896,22 @@ Modal runs a Python function in a container on a rented GPU only while the funct
 *image* is the container's software (Python packages, our code), built once and cached. A *volume* is storage that
 survives between runs (here: model files), billed per GB per month. A *cold start* is the delay to start a
 container, load the image and the model before the first useful work.
+
+### Triton: program, grid, block
+Triton is a language (embedded in Python) for writing GPU kernels. Instead of writing what each of thousands of
+threads does (CUDA), you write what one *program* does with whole blocks of data (`tl.load` a [16, 128] tile, multiply,
+`tl.sum`), and Triton maps it onto threads. The *grid* is how many programs run, e.g. one per (user, KV head).
+`tl.constexpr` sizes are fixed when the kernel is compiled and must be powers of two. `TRITON_INTERPRET=1` runs a
+kernel on the CPU with numpy, slowly but exactly, which is how Step 56 was debugged without a GPU.
+
+### Online softmax
+Softmax needs the maximum score (for stability) and the sum of exponentials before any output can be computed,
+which seems to need two passes over all scores. The online form keeps a running maximum m, running sum l and running
+output o; when a new block of scores raises the maximum to m', the old l and o are rescaled by e^(m − m'). One pass,
+and the scores are never stored. This is the core of FlashAttention and of decode-attention kernels.
+
+### Split-K / FlashDecoding
+In decode, each user has one query, so a kernel with one program per (user, head) has few programs: with one user and
+2 KV heads, 2 of the L4's 58 SMs do the attention. FlashDecoding splits each user's positions into slices handled by
+separate programs, each producing a partial (m, l, o), and a second small kernel combines them with the online-softmax
+rescaling. Worth it for long contexts.

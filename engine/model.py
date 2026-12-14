@@ -319,6 +319,15 @@ class KVCache:
         return out
 
 
+@dataclass
+class DecodeMeta:
+    """Per decode step, on the device (Step 56): see Transformer._decode_meta."""
+    tables: torch.Tensor        # int32 [B, max blocks], rows padded with 0
+    lens: torch.Tensor          # int32 [B]: positions each user sees, incl. the new token
+    write_block: torch.Tensor   # int64 [B]: block of each user's new key/value
+    write_slot: torch.Tensor    # int64 [B]: its slot in that block
+
+
 # ----------------------------------------------------------------------------
 # Weights
 # ----------------------------------------------------------------------------
@@ -565,9 +574,38 @@ class Transformer:
         return total
 
     # ------------------------------------------------------------- attention
+    # Step 56: decode-only batches on a GPU use one Triton kernel for all users' attention
+    # (engine/gpu_attention.py). "auto": on CUDA; "on": also on the CPU (with TRITON_INTERPRET=1,
+    # for tests); "off": always the per-sequence PyTorch path below (the Step 55 reference).
+    attention_kernel = "auto"
+
+    def _use_attention_kernel(self, lens: list[int]) -> bool:
+        if any(T != 1 for T in lens) or self.attention_kernel == "off":
+            return False
+        return self.attention_kernel == "on" or self.device.type == "cuda"
+
+    def _decode_meta(self, seqs: list) -> "DecodeMeta":
+        """What the kernel needs for one decode step, built once per step on the host and copied
+        to the device in one go; all layers reuse it: padded block tables, each user's length
+        (including the new token), and the block and slot its new key/value goes to."""
+        B, bs = len(seqs), BLOCK_SIZE
+        used = [BlockPool.blocks_for(start + 1) for _, _, start in seqs]
+        W = max(used)
+        buf = np.zeros(B * W + 3 * B, dtype=np.int32)
+        tables = buf[:B * W].reshape(B, W)
+        for i, ((_, cache, start), n) in enumerate(zip(seqs, used)):
+            tables[i, :n] = cache.blocks[:n]
+            buf[B * W + i] = start + 1
+            buf[B * W + B + i] = cache.blocks[start // bs]
+            buf[B * W + 2 * B + i] = start % bs
+        t = torch.from_numpy(buf).to(self.device)
+        return DecodeMeta(tables=t[:B * W].view(B, W), lens=t[B * W:B * W + B],
+                          write_block=t[B * W + B:B * W + 2 * B].long(),
+                          write_slot=t[B * W + 2 * B:].long())
+
     def _attention(self, x: torch.Tensor, L: LayerWeights, layer_idx: int,
                    seqs: list, lens: list[int], cos: torch.Tensor,
-                   sin: torch.Tensor) -> torch.Tensor:
+                   sin: torch.Tensor, meta: "DecodeMeta | None" = None) -> torch.Tensor:
         """x holds the new tokens of *all* sequences, stacked: [sum(lens), d]."""
         cfg = self.cfg
         N = x.shape[0]
@@ -586,6 +624,16 @@ class Transformer:
 
         # Encode each token's own position into its q and k.
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+
+        if meta is not None:
+            # Step 56: one indexed write stores every user's new key/value in its block, then one
+            # kernel does every user's attention, reading the pool through the block tables.
+            from .gpu_attention import paged_decode_attention
+            pool = seqs[0][1].pool
+            pool.k[meta.write_block, layer_idx, meta.write_slot] = k
+            pool.v[meta.write_block, layer_idx, meta.write_slot] = v
+            out = paged_decode_attention(q, pool.k, pool.v, layer_idx, meta.tables, meta.lens, D ** -0.5)
+            return linear(out.reshape(N, H * D), L.wo)
 
         # Attention itself is per sequence: each has its own cache and length.
         outs, off = [], 0
@@ -708,8 +756,9 @@ class Transformer:
             self._rust_stack().forward_paged(xn, pool.k.numpy(), pool.v.numpy(), [c.table() for _, c, _ in seqs],
                                              [s for _, _, s in seqs], lens, cn, sn, eps)
         else:
+            meta = self._decode_meta(seqs) if self._use_attention_kernel(lens) else None
             for i, L in enumerate(self.layers):
-                x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
+                x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin, meta)
                 x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
         for (_, cache, start), T in zip(seqs, lens):
             cache.length = start + T
