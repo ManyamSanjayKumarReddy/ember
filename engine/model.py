@@ -11,9 +11,11 @@ Shape names used in comments:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,6 +96,13 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 BLOCK_SIZE = 16   # positions per KV block (Step 53; vLLM's default too)
 
 
+def block_digest(parent: bytes, tokens) -> bytes:
+    """Fingerprint of a full block (Step 54): its tokens and, through `parent` (the previous
+    block's fingerprint, b"" for the first), every token before it. Equal fingerprints mean
+    equal keys/values. 128-bit blake2b: collisions are no practical concern."""
+    return hashlib.blake2b(parent + np.asarray(tokens, dtype=np.int64).tobytes(), digest_size=16).digest()
+
+
 class PoolFull(RuntimeError):
     """The KV block pool has no free block left."""
 
@@ -116,6 +125,14 @@ class BlockPool:
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
+        # Prefix cache by fingerprints (Step 54). A registered block's contents are fixed:
+        # meta[b] = (parent fingerprint, its tokens (16, or fewer for a partly filled last block),
+        # its own fingerprint if full). Registered blocks nobody uses wait in `idle`, oldest
+        # first, until the pool needs them back.
+        self.meta: dict[int, tuple[bytes, tuple[int, ...], bytes | None]] = {}
+        self.full: dict[bytes, int] = {}                # fingerprint -> full block
+        self.children: dict[bytes, set[int]] = {}       # parent fingerprint -> registered blocks
+        self.idle: OrderedDict[int, None] = OrderedDict()
 
     @staticmethod
     def blocks_for(n_positions: int) -> int:
@@ -126,9 +143,12 @@ class BlockPool:
 
     @property
     def n_free(self) -> int:
-        return len(self.free)
+        """Blocks available: free ones plus cached ones nobody uses (taken back on demand)."""
+        return len(self.free) + len(self.idle)
 
     def alloc(self) -> int:
+        if not self.free and self.idle:
+            self.unregister(next(iter(self.idle)))      # the oldest unused cached block
         if not self.free:
             raise PoolFull(f"KV cache pool full ({self.n_blocks} blocks of {BLOCK_SIZE} positions, "
                            f"{self.n_blocks * self.block_bytes() / 2**20:.0f} MB); raise --kv-cache-mb")
@@ -137,7 +157,9 @@ class BlockPool:
         return b
 
     def share(self, b: int) -> int:
-        assert self.refs[b] > 0, "sharing a free block"
+        if self.refs[b] == 0:
+            assert b in self.idle, "sharing a free block"
+            del self.idle[b]
         self.refs[b] += 1
         return b
 
@@ -145,7 +167,68 @@ class BlockPool:
         assert self.refs[b] > 0, "releasing a free block"
         self.refs[b] -= 1
         if self.refs[b] == 0:
+            if b in self.meta:
+                self.idle[b] = None                     # cached: newest at the end
+            else:
+                self.free.append(b)
+
+    # ------------------------------------------------- prefix cache (Step 54)
+    def register(self, b: int, parent: bytes, tokens: tuple[int, ...]) -> bytes | None:
+        """Record that block b holds `tokens` after the prefix fingerprinted `parent`. Returns the
+        block's fingerprint if it is full (to chain the next block), else None. A full block whose
+        fingerprint is already known (computed twice at once) is left unregistered."""
+        digest = block_digest(parent, tokens) if len(tokens) == BLOCK_SIZE else None
+        if b in self.meta or (digest is not None and digest in self.full):
+            return digest
+        if digest is None and any(self.meta[c][1][:len(tokens)] == tokens for c in self.children.get(parent, ())):
+            return None                                 # a block already covers this partial one
+        self.meta[b] = (parent, tokens, digest)
+        if digest is not None:
+            self.full[digest] = b
+        self.children.setdefault(parent, set()).add(b)
+        return digest
+
+    def unregister(self, b: int) -> None:
+        parent, _, digest = self.meta.pop(b)
+        self.children[parent].discard(b)
+        if not self.children[parent]:
+            del self.children[parent]
+        if digest is not None:
+            del self.full[digest]
+        if b in self.idle:
+            del self.idle[b]
             self.free.append(b)
+
+    def match(self, tokens: list[int]) -> tuple[list[int], int, list[bytes]]:
+        """The longest cached start of `tokens`: (blocks holding it, its length in tokens, the
+        fingerprints of its full blocks). Whole blocks are found by fingerprint; where that stops,
+        the block hanging off the last match with the longest common start is used too (it may
+        be partly filled, or a full block that differs further on)."""
+        blocks, digests, parent, i = [], [], b"", 0
+        while i + BLOCK_SIZE <= len(tokens):
+            d = block_digest(parent, tokens[i:i + BLOCK_SIZE])
+            b = self.full.get(d)
+            if b is None:
+                break
+            blocks.append(b)
+            digests.append(d)
+            parent, i = d, i + BLOCK_SIZE
+        rest, best, best_n = tuple(tokens[i:i + BLOCK_SIZE]), None, 0
+        for c in self.children.get(parent, ()):
+            have = self.meta[c][1]
+            n = 0
+            while n < min(len(have), len(rest)) and have[n] == rest[n]:
+                n += 1
+            if n > best_n:
+                best, best_n = c, n
+        if best is not None:
+            blocks.append(best)
+        return blocks, i + best_n, digests
+
+    def trim_idle(self, max_blocks: int) -> None:
+        """Forget the oldest unused cached blocks beyond max_blocks."""
+        while len(self.idle) > max_blocks:
+            self.unregister(next(iter(self.idle)))
 
 
 class KVCache:
@@ -163,11 +246,24 @@ class KVCache:
         self.length = 0              # how many positions are filled
         self.blocks: list[int] = []
         self._table = None           # int32 numpy copy of `blocks` for Rust, rebuilt on change
+        self.n_registered = 0        # leading full blocks already offered to the prefix cache
+        self.parent = b""            # fingerprint of the last of those
 
     def __del__(self):
+        self.free()
+
+    def free(self) -> None:
+        """Give every block back to the pool (cached ones stay findable until reused)."""
         for b in getattr(self, "blocks", ()):
             self.pool.release(b)
         self.blocks = []
+        self._table = None
+
+    def _must_copy(self, b: int) -> bool:
+        """Writing into block b needs a private copy first: someone else uses it, or it is a full
+        block in the prefix cache, whose contents must stay as registered (Step 54)."""
+        meta = self.pool.meta.get(b)
+        return self.pool.refs[b] > 1 or (meta is not None and meta[2] is not None)
 
     def nbytes(self) -> int:
         return len(self.blocks) * self.pool.block_bytes()
@@ -189,19 +285,22 @@ class KVCache:
         copy of a shared block it writes into)."""
         have = len(self.blocks)
         first = self.length // BLOCK_SIZE
-        shared = sum(1 for b in self.blocks[first:BlockPool.blocks_for(end)] if self.pool.refs[b] > 1)
+        shared = sum(1 for b in self.blocks[first:BlockPool.blocks_for(end)] if self._must_copy(b))
         return max(0, BlockPool.blocks_for(end) - have) + shared
 
     def prepare_write(self, start: int, end: int) -> None:
         """Make positions start..end-1 writable: add blocks up to `end`, and give this cache its
-        own copy of any shared block in that range (copy-on-write)."""
+        own copy of any shared or cached block in that range (copy-on-write). A cached partly
+        filled block that only this cache uses is simply taken over (unregistered)."""
         pool = self.pool
         while len(self.blocks) * BLOCK_SIZE < end:
             self.blocks.append(pool.alloc())
             self._table = None
         for i in range(start // BLOCK_SIZE, BlockPool.blocks_for(end)):
             b = self.blocks[i]
-            if pool.refs[b] > 1:
+            if not self._must_copy(b) and b in pool.meta:
+                pool.unregister(b)                      # partial, ours alone: take it over
+            if self._must_copy(b):
                 own = pool.alloc()
                 pool.k[own] = pool.k[b]
                 pool.v[own] = pool.v[b]

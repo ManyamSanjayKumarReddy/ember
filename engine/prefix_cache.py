@@ -1,100 +1,105 @@
-"""Prefix caching: reuse KV caches from earlier requests (BUILD_LOG Stage 4).
+"""Prefix caching: reuse keys/values already computed for the same start of a prompt.
 
-The K/V stored for position p depend only on tokens 0..p, so if a new prompt
-starts with tokens we've already processed, that part of the cache is valid
-as-is. We keep a few finished caches around and, for each new prompt, start
-from the one sharing the longest prefix.
+The K/V stored for position p depend only on tokens 0..p, so if a new prompt starts with
+tokens we've already processed, that part of the cache is valid as-is.
 
-This is the simplest form of the idea: a short LRU list of entries.
-vLLM (hashed blocks) and SGLang (radix tree) do the same thing at a larger scale.
+Stage 4 kept a short list of finished requests' caches. Since Step 54 the cache is made of
+the KV pool's blocks themselves (vLLM's automatic prefix caching):
+- every full block of 16 positions gets a fingerprint (its tokens + the previous block's
+  fingerprint) as soon as it is computed, so requests running at the same time share them too;
+- a finished request also leaves its partly filled last block, so a chat's next turn reuses
+  every token of the previous one, not just whole blocks;
+- a new prompt walks its blocks by fingerprint and shares every match (no compute, no copy),
+  then the block with the longest common start after the last match;
+- cached blocks nobody uses stay in the pool (oldest first) until it needs them, or until they
+  exceed the budget.
+The pool and the fingerprints live in model.BlockPool; this class decides what to register.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from .model import KVCache, Transformer
-
-
-def common_prefix_len(a: list[int], b: list[int]) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
-@dataclass
-class Entry:
-    tokens: list[int]   # tokens whose K/V are in cache[:, :len(tokens)]
-    cache: KVCache
+from .model import BLOCK_SIZE, KVCache, Transformer
 
 
 class PrefixCache:
     def __init__(self, model: Transformer, max_bytes: int):
         self.model = model
-        self.max_bytes = max_bytes
-        self.entries: list[Entry] = []      # least recently used first
+        self.max_bytes = max_bytes            # cap on cached blocks that nobody is using
         self.hits = self.lookups = 0
+        self.last_tokens: list[int] = []      # tokens of the most recent release (for tests/debugging)
 
     @property
     def enabled(self) -> bool:
         return self.max_bytes > 0
 
+    @property
+    def pool(self):
+        return self.model.kv_pool()
+
     def nbytes(self) -> int:
-        return sum(e.cache.nbytes() for e in self.entries)
+        """Memory of cached blocks nobody is using (those in use count as the requests')."""
+        return len(self.pool.idle) * self.pool.block_bytes()
+
+    def n_cached(self) -> int:
+        """Registered blocks, in use or not."""
+        return len(self.pool.meta)
 
     def acquire(self, prompt: list[int], capacity: int) -> tuple[KVCache, int]:
-        """Return (cache, n_reused): a cache whose first n_reused positions already
-        hold correct K/V for prompt[:n_reused], with room for `capacity` positions."""
+        """Return (cache, n_reused): a cache whose first n_reused positions already hold correct
+        K/V for prompt[:n_reused], allowed to grow to `capacity` positions."""
+        cache = self.model.new_cache(capacity)
+        if not self.enabled:
+            return cache, 0
         self.lookups += 1
-        best, best_len = None, 0
-        for e in self.entries:
-            n = common_prefix_len(e.tokens, prompt)
-            if n > best_len:
-                best, best_len = e, n
-        # Sampling needs logits for the last prompt token, and logits aren't
-        # cached, so that token is always recomputed.
-        reuse = min(best_len, len(prompt) - 1)
-        if best is None or reuse == 0:
-            return self.model.new_cache(capacity), 0
-
+        blocks, n, digests = self.pool.match(prompt)
+        # Sampling needs logits for the last prompt token, and logits aren't cached, so that
+        # token is always recomputed (into a copy of its block, if that block is cached).
+        reuse = min(n, len(prompt) - 1)
+        if reuse == 0:
+            return cache, 0
         self.hits += 1
-        if 2 * best_len >= len(best.tokens):
-            # The prompt continues most of this entry (typical chat turn):
-            # take its cache over; the part after `reuse` will be overwritten.
-            self.entries.remove(best)
-            cache = best.cache
-            cache.length = reuse
-            cache.ensure_capacity(capacity, self.model.max_seq)
-        else:
-            # Only a short shared start (e.g. the same system prompt in another
-            # conversation): share that part's blocks (Step 53: no copy; copy-on-write
-            # keeps the other entry intact) so it stays usable.
-            cache = best.cache.copy_prefix(reuse, max(capacity, reuse + 1))
-            self.entries.remove(best)
-            self.entries.append(best)            # mark as recently used
+        cache.blocks = [self.pool.share(b) for b in blocks[:-(-reuse // BLOCK_SIZE)]]
+        cache.length = reuse
+        cache.n_registered = min(len(digests), reuse // BLOCK_SIZE)
+        cache.parent = digests[cache.n_registered - 1] if cache.n_registered else b""
         return cache, reuse
 
-    def release(self, cache: KVCache, tokens: list[int]) -> None:
-        """Store a finished cache. `tokens` must be exactly the tokens in cache[:, :len]."""
-        if not self.enabled or not tokens:
+    def note(self, cache: KVCache, history: list[int], computed: int) -> None:
+        """Register the full blocks among cache positions 0..computed-1 (history[:computed]) that
+        aren't yet: called after every step, so concurrent requests can share them."""
+        if not self.enabled:
             return
-        assert len(tokens) <= cache.max_seq
-        # An entry that is a prefix of the new one is now redundant.
-        self.entries = [e for e in self.entries
-                        if common_prefix_len(e.tokens, tokens) < len(e.tokens)]
-        self.entries.append(Entry(list(tokens), cache))
-        while self.entries and self.nbytes() > self.max_bytes:
-            self.entries.pop(0)                  # evict least recently used
+        pool = self.pool
+        while (cache.n_registered + 1) * BLOCK_SIZE <= computed:
+            i = cache.n_registered
+            tokens = tuple(history[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE])
+            cache.parent = pool.register(cache.blocks[i], cache.parent, tokens)
+            cache.n_registered += 1
+
+    def release(self, cache: KVCache, tokens: list[int]) -> None:
+        """A request is done: register what its cache holds (`tokens` = exactly the tokens in
+        cache[:len], including a partly filled last block), then give its blocks back. Cached
+        ones stay findable until the pool needs them."""
+        if self.enabled and tokens:
+            assert len(tokens) <= cache.length, (len(tokens), cache.length)
+            self.note(cache, tokens, len(tokens))
+            tail = len(tokens) % BLOCK_SIZE
+            if tail:
+                i = len(tokens) // BLOCK_SIZE
+                self.pool.register(cache.blocks[i], cache.parent, tuple(tokens[i * BLOCK_SIZE:]))
+            self.last_tokens = list(tokens)
+        cache.free()
+        self.pool.trim_idle(self.max_bytes // self.pool.block_bytes())
 
     def evict_oldest(self) -> bool:
-        """Drop the least recently used entry (its blocks go back to the pool unless a running
-        request shares them). False if there was none."""
-        if not self.entries:
+        """Forget the oldest unused cached block. False if there was none."""
+        if not self.pool.idle:
             return False
-        self.entries.pop(0)
+        self.pool.unregister(next(iter(self.pool.idle)))
         return True
 
     def clear(self) -> None:
-        self.entries.clear()
+        """Forget every cached block (blocks in use stay with their requests)."""
+        pool = self.pool
+        for b in list(pool.meta):
+            pool.unregister(b)

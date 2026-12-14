@@ -142,15 +142,15 @@ class Engine:
         return sum(s.cache.blocks_needed(len(s.prompt) + s.max_new) for s in self.running)
 
     @staticmethod
-    def _make_room(prefix_cache: PrefixCache, pool, blocks: int) -> bool:
-        """Evict prefix-cache entries, oldest first, until `blocks` blocks are free."""
-        while pool.n_free < blocks and prefix_cache.evict_oldest():
-            pass
+    def _has_room(pool, blocks: int) -> bool:
+        """Are `blocks` blocks available? Cached blocks nobody uses count: the pool takes them
+        back, oldest first, when it hands out a block (Step 54)."""
         return pool.n_free >= blocks
 
     def _admit(self) -> None:
         # Admission control (Step 53): start a request only if the pool can hold every running
         # request at its maximum length plus this one, so no step can run out of blocks.
+        # (Conservative: blocks this request will share from the prefix cache are counted too.)
         pool = self.model.kv_pool()
         while self.waiting and len(self.running) < self.max_batch:
             seq = self.waiting[0]
@@ -158,7 +158,7 @@ class Engine:
                 self.waiting.pop(0)
                 continue
             need = pool.blocks_for(len(seq.prompt) + seq.max_new)
-            if not self._make_room(self.prefix_cache, pool, self._reserved_blocks() + need):
+            if not self._has_room(pool, self._reserved_blocks() + need):
                 if not self.running:   # nothing will ever free blocks: a bug, not a wait
                     raise RuntimeError(f"KV pool: {pool.n_free} of {pool.n_blocks} blocks free with no "
                                        f"request running; a cache is held outside the engine")
@@ -231,6 +231,8 @@ class Engine:
             [(torch.tensor(tokens), seq.cache, seq.computed) for seq, tokens in batch])
         for (seq, tokens), row in zip(batch, logits):
             seq.advance(len(tokens), row)
+            # newly completed blocks become findable for other requests right away (Step 54)
+            self.prefix_cache.note(seq.cache, seq.history, seq.computed)
         self._cleanup()
         return True
 
@@ -284,6 +286,7 @@ class Engine:
         # guesses that made it into history are valid. Later writes overwrite the rest.
         valid = old + 1 + min(n_accepted, appended)
         seq.computed = seq.cache.length = valid
+        self.prefix_cache.note(seq.cache, seq.history, seq.computed)
         if seq.draft_cache is not None:
             # The draft cache holds history up to `pending` plus d1..d(k-1).
             seq.draft_computed = min(seq.draft_computed, old + 1 + min(n_accepted, appended))
@@ -325,8 +328,7 @@ class Engine:
         if seq.draft_cache is None:
             # Speculation runs for a lone request only, so the draft pool just needs room for it.
             dpool = dm.kv_pool()
-            if not self._make_room(self.draft_prefix_cache, dpool,
-                                   dpool.blocks_for(len(seq.prompt) + seq.max_new)):
+            if not self._has_room(dpool, dpool.blocks_for(len(seq.prompt) + seq.max_new)):
                 raise RuntimeError("the draft model's KV pool is too small for this request")
             seq.draft_cache, seq.draft_computed = self.draft_prefix_cache.acquire(
                 seq.history, len(seq.prompt) + seq.max_new)

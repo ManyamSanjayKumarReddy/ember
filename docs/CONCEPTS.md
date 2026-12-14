@@ -782,6 +782,17 @@ A *reference count* says how many caches use a block; the block is free again wh
 requests with the same prompt start use the same blocks without copying. *Copy-on-write*: a shared block is copied
 only at the moment someone needs to write into it, so the other users keep seeing the original.
 
+### Block fingerprint (hash) and automatic prefix caching
+A *fingerprint* is a short code computed from data (here blake2b, 128 bits) such that different data practically
+never give the same code. Step 54 fingerprints each full KV block from its 16 tokens *and* the previous block's
+fingerprint, so one code stands for every token from the start of the prompt to the end of that block. A new prompt
+computes its blocks' fingerprints and looks them up: every hit is a block whose keys/values can be shared as they
+are. vLLM calls this *automatic prefix caching*; SGLang gets the same effect with a *radix tree* of tokens.
+
+### LRU (least recently used) eviction
+When space runs out, throw away what was used longest ago first. Here: cached blocks that no running request uses
+wait in an oldest-first list, and the pool takes the oldest back when it needs a block.
+
 ### Admission control and preemption
 *Admission control* decides when a waiting request may start. Step 53 admits a request only if the pool can hold
 every running request at its maximum length. *Preemption* (vLLM, not done here yet) admits more optimistically and,
