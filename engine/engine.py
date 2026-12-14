@@ -71,14 +71,15 @@ class Engine:
                  prefill_chunk: int = 256, quant: str = "auto",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
-                 prefill: str = "auto", kv_cache_mb: int = 2048):
+                 prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu"):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
         self.tokenizer = Tokenizer(model_dir)
         # kv_cache_mb: the KV block pool (Step 53), shared by running requests and the prefix cache.
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
-                                       quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb)
+                                       quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
+                                       device=device)
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         self.prefill_chunk = prefill_chunk
@@ -108,7 +109,8 @@ class Engine:
         self.draft_model: Transformer | None = None
         if draft and draft != "ngram":
             self.draft_model = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq,
-                                                quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb)
+                                                quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
+                                                device=device)
             if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size or \
                     self.draft_model.cfg.vocab_size != self.cfg.vocab_size:
                 raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")

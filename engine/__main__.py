@@ -42,6 +42,8 @@ def add_common(ap: argparse.ArgumentParser):
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
                          "w8a16 = exact; auto = w8a8 when the Rust module is installed")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
+    ap.add_argument("--device", default="cpu",
+                    help="cpu, or cuda: the PyTorch-on-GPU reference path (Step 55; float weights)")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
@@ -72,7 +74,8 @@ def build(args):
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
                  max_batch=args.max_batch, draft=args.draft, spec_k=args.spec_k,
-                 adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb)
+                 adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb,
+                 device=args.device)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)

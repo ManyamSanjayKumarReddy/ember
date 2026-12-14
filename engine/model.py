@@ -116,12 +116,14 @@ class BlockPool:
     written, and free blocks are reused most-recent-first, so the touched part stays small.
     """
 
-    def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype):
+    def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype,
+                 device: torch.device | str = "cpu"):
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
         shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
-        self.k = torch.empty(shape, dtype=dtype)
-        self.v = torch.empty(shape, dtype=dtype)
+        # On a GPU (Step 55) the whole pool is reserved in GPU memory at once.
+        self.k = torch.empty(shape, dtype=dtype, device=device)
+        self.v = torch.empty(shape, dtype=dtype, device=device)
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
@@ -375,17 +377,27 @@ class Transformer:
         if leftover:
             raise ValueError(f"Unused weights (unsupported variant?): {leftover[:5]}")
 
-        self.rope_cos, self.rope_sin = build_rope_tables(cfg, max_seq)
+        self.device = self.final_norm.device   # where the weights live (Step 55: cpu or cuda)
+        self.rope_cos, self.rope_sin = (t.to(self.device) for t in build_rope_tables(cfg, max_seq))
 
     # ------------------------------------------------------------------ load
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
              max_seq: int = 4096, quant: str = "auto", prefill: str = "auto",
-             repack: bool = True, kv_cache_mb: int = 2048) -> "Transformer":
+             repack: bool = True, kv_cache_mb: int = 2048,
+             device: str = "cpu") -> "Transformer":
         """quant: "none" (float), "int8" (ours), "gguf" (a .gguf file's packed formats), or "auto":
         gguf for .gguf files, none otherwise. repack: GGUF Q4_K matrices are rearranged at load time
-        for the faster kernel (Step 49); False keeps the file's layout (for comparisons)."""
+        for the faster kernel (Step 49); False keeps the file's layout (for comparisons).
+        device: "cpu", or "cuda" for the PyTorch-on-GPU reference path (Step 55; float weights only,
+        so a .gguf file is unpacked: use quant="none")."""
         model_dir = Path(model_dir)
+        device = torch.device(device)
+        if device.type != "cpu":
+            if quant == "auto":
+                quant = "none"
+            if quant != "none":
+                raise ValueError(f"quant={quant!r} runs on the CPU only; on {device} use quant='none'")
         weights: dict[str, torch.Tensor] = {}
 
         def add(name: str, t: torch.Tensor) -> None:
@@ -398,7 +410,8 @@ class Transformer:
                 if cfg.tie_word_embeddings:   # output layer shares this matrix
                     weights.setdefault("lm_head.weight", Int8Linear(t))
             else:
-                weights[name] = t.to(dtype).contiguous()
+                # Each tensor goes to the device as it is read, so the host never holds them all.
+                weights[name] = t.to(device=device, dtype=dtype).contiguous()
 
         if model_dir.suffix == ".gguf":
             from .ggml_quants import dequantize
@@ -493,6 +506,7 @@ class Transformer:
 
         mats = [w for L in self.layers for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down)]
         self.rust_layers = (rust() is not None and self.dtype == torch.float32
+                            and self.device.type == "cpu"
                             and all(L.q_norm is None for L in self.layers)
                             and all(rust_can(w) for w in mats))
         self.rust_chunks = self.rust_layers and (
@@ -530,7 +544,8 @@ class Transformer:
         if getattr(self, "_kv_pool", None) is None:
             per_block = 2 * self.cfg.n_layers * BLOCK_SIZE * self.cfg.n_kv_heads * self.cfg.head_dim \
                 * torch.tensor([], dtype=self.dtype).element_size()
-            self._kv_pool = BlockPool(self.cfg, max(1, self.kv_cache_mb * 2**20 // per_block), self.dtype)
+            self._kv_pool = BlockPool(self.cfg, max(1, self.kv_cache_mb * 2**20 // per_block), self.dtype,
+                                      self.device)
         return self._kv_pool
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
@@ -593,8 +608,9 @@ class Transformer:
         # seen so far through its block table (paged KV cache, Step 53).
         S = start + T
         pool, bs = cache.pool, BLOCK_SIZE
-        table = torch.tensor(cache.blocks[:-(-S // bs)])
-        pos = torch.arange(start, S)
+        dev = q.device
+        table = torch.tensor(cache.blocks[:-(-S // bs)], device=dev)
+        pos = torch.arange(start, S, device=dev)
         pool.k[table[pos // bs], layer_idx, pos % bs] = k
         pool.v[table[pos // bs], layer_idx, pos % bs] = v
         keys = pool.k[table, layer_idx].reshape(-1, KVH, D)[:S]     # [S, KVH, D]
@@ -607,18 +623,22 @@ class Transformer:
         keys = keys.permute(1, 0, 2).unsqueeze(1)           # [KVH, 1, S, D]
         values = values.permute(1, 0, 2).unsqueeze(1)       # [KVH, 1, S, D]
 
-        # How much should each query attend to each key?
-        scores = (q @ keys.transpose(-1, -2)) / math.sqrt(D)  # [KVH, G, T, S]
+        # How much should each query attend to each key? Scores are computed and kept in
+        # float32 even when the model runs in 16 bits (Step 55): Qwen2.5's scores reach ~1,700,
+        # where bf16 can only store every 8th number, which distorts the softmax badly.
+        # (FlashAttention does the same: scores in float32, probabilities cast to 16 bits for
+        # the multiply with V.) For a float32 model .float() is a no-op.
+        scores = (q.float() @ keys.float().transpose(-1, -2)) / math.sqrt(D)  # [KVH, G, T, S]
 
         # Causal mask: the token at absolute position (start+i) must not
         # see keys at positions > start+i. When decoding (T == 1) the single
         # new token may see everything, so no mask is needed.
         if T > 1:
-            q_pos = torch.arange(start, S).unsqueeze(1)     # [T, 1]
-            k_pos = torch.arange(S).unsqueeze(0)            # [1, S]
+            q_pos = torch.arange(start, S, device=dev).unsqueeze(1)     # [T, 1]
+            k_pos = torch.arange(S, device=dev).unsqueeze(0)            # [1, S]
             scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
 
-        probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
+        probs = torch.softmax(scores, dim=-1).to(q.dtype)
         out = probs @ values                                # [KVH, G, T, D]
         return out.permute(2, 0, 1, 3).reshape(T, H * D)   # back to [T, H*D]
 
@@ -667,11 +687,13 @@ class Transformer:
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
         tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
+        tokens = tokens.to(self.device)
         if len(seqs) == 1:
             s0 = seqs[0][2]
             cos, sin = self.rope_cos[s0:s0 + lens[0]], self.rope_sin[s0:s0 + lens[0]]
         else:
             positions = torch.cat([torch.arange(s, s + T) for (_, _, s), T in zip(seqs, lens)])
+            positions = positions.to(self.device)
             cos, sin = self.rope_cos[positions], self.rope_sin[positions]
 
         x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
@@ -696,7 +718,8 @@ class Transformer:
             assert len(seqs) == 1, "all_logits is only supported for a single sequence"
         else:
             # Row index of each sequence's last token in the stacked matrix.
-            last = torch.tensor(lens).cumsum(0) - 1
+            last = torch.tensor(lens, device=self.device).cumsum(0) - 1
             x = x[last]
         x = rms_norm(x, self.final_norm, eps)
-        return linear(x, self.lm_head).float()
+        # Logits go back to the host, where sampling happens (a no-op on the CPU).
+        return linear(x, self.lm_head).float().cpu()

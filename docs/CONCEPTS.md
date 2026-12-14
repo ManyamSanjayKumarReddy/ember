@@ -849,3 +849,50 @@ same way on any machine, which is how vLLM and most servers are deployed. Ember 
 ### Wheel (pip package)
 A pre-built Python package file. A wheel with the Rust parts already compiled means `pip install ember-llm` works
 without installing Rust.
+
+### CUDA, kernel, launch
+CUDA is NVIDIA's platform for running code on its GPUs. A *kernel* is one function that runs on the GPU, executed by
+thousands of threads at once, each on a different piece of the data (one output element, one row, ...). The CPU
+*launches* a kernel: it sends the GPU a command saying which function to run on how many threads. A launch costs
+roughly 5–10 µs of CPU time and does not wait for the kernel to finish. A decode step of a 28-layer model run op by op
+in PyTorch is ~300–400 launches.
+
+### SM, warp, thread block
+A GPU is built from *streaming multiprocessors* (SMs): the L4 has 58, an A100 108, an H100 132. Each SM runs many
+threads, in groups of 32 called *warps* that execute the same instruction at the same time on different data (like a
+very wide SIMD register). A kernel's threads are split into *thread blocks*; each block runs on one SM and its
+threads can share that SM's fast on-chip memory (*shared memory*).
+
+### Host and device; synchronize
+The *host* is the CPU with its RAM; the *device* is the GPU with its memory. Data must be copied from host to device
+before the GPU can use it (over PCIe). Kernel launches are *asynchronous*: the host queues them and continues. So
+to time GPU work, call `torch.cuda.synchronize()` (wait until the queue is empty) before reading the clock;
+otherwise you measure only how fast the CPU queued the work.
+
+### GPU memory bandwidth
+How fast the GPU reads its own memory. The L4 has 24 GB of GDDR6 at ~300 GB/s, about 15× this laptop's RAM (~20
+GB/s); an A100 has HBM at ~1.5–2 TB/s. Decode reads every weight once per step, so the same rule as on the CPU gives
+the best possible speed: a 1.5B model in bf16 (3.1 GB) on an L4 can do at most ~300 / 3.1 ≈ 97 tokens/s for one user.
+
+### bf16 and fp16
+16-bit floating-point formats. fp16 has more digits (10-bit mantissa) but a small range (max ~65,504); bf16 keeps
+float32's range (8-bit exponent) with fewer digits (7-bit mantissa). Models are trained in bf16, so it is the safe
+choice. GPUs multiply 16-bit floats on special units (*tensor cores*) many times faster than float32, and the
+weights take half the memory, so decode reads half the bytes.
+
+### Launch-bound
+A GPU program is launch-bound when the GPU finishes each small kernel faster than the CPU can launch the next one,
+so it sits idle between kernels. Decode with one user is often launch-bound in plain PyTorch: hundreds of tiny
+kernels per token. The fixes are fewer, bigger kernels (*fusion*) and *CUDA graphs* (record the launches once,
+replay them with one call).
+
+### Reference path
+A simple, obviously-correct way to compute the same result as an optimized one, used to test it. On the CPU the
+reference was PyTorch float32 (Stage 1) checked against Hugging Face; on the GPU it is the same Python model with
+PyTorch's own CUDA kernels. Our own GPU kernels are then checked against it.
+
+### Serverless GPU (Modal): image, volume, cold start
+Modal runs a Python function in a container on a rented GPU only while the function runs, billed per second. The
+*image* is the container's software (Python packages, our code), built once and cached. A *volume* is storage that
+survives between runs (here: model files), billed per GB per month. A *cold start* is the delay to start a
+container, load the image and the model before the first useful work.
