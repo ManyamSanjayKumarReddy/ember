@@ -4,6 +4,7 @@
 - config from metadata == config.json (except fields GGUF stores differently)
 - the packed 4-bit model predicts like the original model on real text (4-bit error only)
 - whole Rust layers (Step 41) give the same predictions as the PyTorch path, prompt and decode
+- several users in one call (Step 51) give the same results as each user alone
 Skipped for files/models that aren't downloaded.
 Run:  python tests/test_gguf_model.py
 """
@@ -91,6 +92,41 @@ def test_rust_layers_match_pytorch():
     print(f"  Q4_K_M, Rust layers vs PyTorch path: KL {kl:.5f}, same top token {agree:.1%}")
     assert kl < 0.02 and agree > 0.95, (kl, agree)
 
+
+
+def test_rust_batch_matches_alone():
+    """Step 51: several users in one forward_batch == each of them alone.
+    - Decode rows only: the same kernels run either way, and each row's input is rounded to int8
+      on its own, so the logits are bit-identical.
+    - A prompt chunk among decode rows: the prompt user is bit-identical too, but with 43 rows in
+      the call the Q6_K matrices use the tiled prompt kernel instead of the row kernel, which adds
+      floats in another order: the decoding users then differ by rounding (measured KL <= 2e-4,
+      20x below the 0.004 that a 1e-6 nudge of the input causes; Step 41)."""
+    from engine.model import Transformer
+    m = Transformer.load(GGUF, max_seq=256)
+    assert m.rust_layers and m.rust_chunks
+    ids = torch.tensor(Tokenizer(GGUF).encode(TEXT[:3000], add_special_tokens=False)[:200])
+
+    def caches():   # user 0 starts fresh; users 1 and 2 already hold 60 and 130 tokens
+        cs = [m.new_cache() for _ in range(3)]
+        m.forward(ids[:60], cs[1], 0)
+        m.forward(ids[:130], cs[2], 0)
+        return cs
+
+    def compare(work):
+        together = m.forward_batch(work(caches()))
+        alone = torch.cat([m.forward_batch([w]) for w in work(caches())])
+        lp, lq = F.log_softmax(alone, -1), F.log_softmax(together, -1)
+        return (together == alone).all(dim=-1), (lp.exp() * (lp - lq)).sum(-1), together, alone
+
+    same, _, _, _ = compare(lambda cs: [(ids[40:41], cs[0], 0), (ids[60:61], cs[1], 60), (ids[130:131], cs[2], 130)])
+    print(f"  Q4_K_M, 3 decoding users in one call vs alone: bit-identical {same.tolist()}")
+    assert same.all()
+
+    same, kl, t, a = compare(lambda cs: [(ids[:40], cs[0], 0), (ids[60:61], cs[1], 60), (ids[130:132], cs[2], 130)])
+    print(f"  Q4_K_M, 40-token prompt chunk + 2 decoding users vs alone: bit-identical {same.tolist()}, "
+          f"KL {', '.join(f'{v:.1e}' for v in kl.tolist())}")
+    assert same[0] and kl.max() < 1e-3 and torch.equal(t.argmax(-1), a.argmax(-1)), kl
 
 if __name__ == "__main__":
     if not available():

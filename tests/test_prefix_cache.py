@@ -107,7 +107,8 @@ def test_cancelled_generation_leaves_valid_entry():
 
 def test_eviction_respects_budget():
     eng = engine(256)
-    eng.prefix_cache.max_bytes = 3 * eng.model.new_cache(200).nbytes()
+    pool = eng.model.kv_pool()   # an empty paged cache takes no memory (Step 53): size 200 positions
+    eng.prefix_cache.max_bytes = 3 * pool.blocks_for(200) * pool.block_bytes()
     for i in range(10):
         first_logits(eng, eng.tokenizer.encode(f"Document number {i}: " + "words " * 150))
     print(f"entries kept {len(eng.prefix_cache.entries)}, "

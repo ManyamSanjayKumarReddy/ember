@@ -45,6 +45,9 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
+    ap.add_argument("--kv-cache-mb", type=int, default=2048,
+                    help="KV cache pool for running requests and the prefix cache (paged, Step 53); "
+                         "memory is only used as it fills")
     ap.add_argument("--max-batch", type=int, default=8,
                     help="max requests processed together (continuous batching)")
     ap.add_argument("--draft", default=None,
@@ -69,7 +72,7 @@ def build(args):
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
                  max_batch=args.max_batch, draft=args.draft, spec_k=args.spec_k,
-                 adaptive=not args.fixed_k, prefill=args.prefill)
+                 adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb)
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)

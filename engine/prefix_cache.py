@@ -69,7 +69,8 @@ class PrefixCache:
             cache.ensure_capacity(capacity, self.model.max_seq)
         else:
             # Only a short shared start (e.g. the same system prompt in another
-            # conversation): copy that part so the other entry stays usable.
+            # conversation): share that part's blocks (Step 53: no copy; copy-on-write
+            # keeps the other entry intact) so it stays usable.
             cache = best.cache.copy_prefix(reuse, max(capacity, reuse + 1))
             self.entries.remove(best)
             self.entries.append(best)            # mark as recently used
@@ -86,6 +87,14 @@ class PrefixCache:
         self.entries.append(Entry(list(tokens), cache))
         while self.entries and self.nbytes() > self.max_bytes:
             self.entries.pop(0)                  # evict least recently used
+
+    def evict_oldest(self) -> bool:
+        """Drop the least recently used entry (its blocks go back to the pool unless a running
+        request shares them). False if there was none."""
+        if not self.entries:
+            return False
+        self.entries.pop(0)
+        return True
 
     def clear(self) -> None:
         self.entries.clear()

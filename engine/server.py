@@ -232,11 +232,15 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
 
     @app.get("/health")
     async def health():
-        pc = engine.prefix_cache
+        pc, pool = engine.prefix_cache, engine.model.kv_pool()
         return {"status": "ok", "model": engine.name, "running": sched.active,
                 "waiting": len(engine.waiting) + sched.queue.qsize(),
                 "prefix_cache": {"entries": len(pc.entries), "mb": round(pc.nbytes() / 2**20, 1),
-                                 "hits": pc.hits, "lookups": pc.lookups}}
+                                 "hits": pc.hits, "lookups": pc.lookups},
+                # paged KV cache (Step 53): blocks in use by running requests and prefix-cache entries
+                "kv_pool": {"blocks": pool.n_blocks, "used": pool.n_blocks - pool.n_free,
+                            "mb_used": round((pool.n_blocks - pool.n_free) * pool.block_bytes() / 2**20, 1),
+                            "mb_total": round(pool.n_blocks * pool.block_bytes() / 2**20, 1)}}
 
     @app.get("/v1/models")
     async def models():

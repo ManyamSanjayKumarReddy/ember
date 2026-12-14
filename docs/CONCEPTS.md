@@ -747,6 +747,46 @@ repacked layout keep the file's 16-bit scales instead of storing them as 32-bit 
 Telling the OS "I won't need these memory-mapped pages again". After repacking a tensor, its original file pages
 leave the process's memory immediately, so RAM holds one copy. They would simply be re-read from the file if touched.
 
+
+### Batched decode (many users at once)
+When several users are generating at the same time, each is a *sequence*: its own conversation, KV cache and
+position. A decode step for one user reads every weight once to make one token, limited by memory speed. Stacking all
+users' rows into one matrix lets one read of the weights serve all of them, so total tokens per second can grow almost
+with the number of users. Only the matmuls (and norms, SiLU) are shared; RoPE, the KV cache writes and attention stay
+per user. Step 51 runs this all in Rust in one call (`forward_layers_batch`); before, 2+ users fell back to a slow
+per-layer Python path.
+
+### Bit-identical
+Two results that are equal in every bit, not merely close. With floats this happens only when the same operations
+run in the same order. Step 51: decode batches are bit-identical to running each user alone. A batch with a prompt
+chunk is not, because more rows switch some matrices to another kernel that adds in a different order (a difference
+of KL ~1e-4).
+
+### Aliasing
+Two names for the same memory, e.g. two numpy arrays made from one torch tensor. If code writes through both at once
+(here: one KV cache passed as two users), the results are corrupted. Step 51's binding checks that no two caches'
+memory ranges overlap.
+### Paged KV cache: blocks, block table, pool
+Instead of one tensor per request sized for its whole possible length, the KV cache is one big *pool* of
+fixed-size *blocks* (here 16 positions, all layers). A request keeps a *block table*: the list of its blocks in
+order. Position p is in block `table[p // 16]`, slot `p % 16`. Blocks are taken one at a time as a request grows and
+given back when it ends. This is vLLM's PagedAttention, named after an operating system's virtual memory pages.
+Here the pool is [blocks, layers, 16, kv_heads, head_dim] (Steps 52–53).
+
+### Fragmentation
+Free memory cut into pieces too small to use: e.g. 3 GB free in total, but no single 1 GB gap for a new request's
+tensor. With equal-size blocks any free block fits any request, so there is none.
+
+### Reference count and copy-on-write
+A *reference count* says how many caches use a block; the block is free again when it drops to 0. Sharing lets two
+requests with the same prompt start use the same blocks without copying. *Copy-on-write*: a shared block is copied
+only at the moment someone needs to write into it, so the other users keep seeing the original.
+
+### Admission control and preemption
+*Admission control* decides when a waiting request may start. Step 53 admits a request only if the pool can hold
+every running request at its maximum length. *Preemption* (vLLM, not done here yet) admits more optimistically and,
+if the pool fills, pauses a request and frees its blocks to recompute later.
+
 ## Ember vision (docs/VISION.md)
 
 ### Ember

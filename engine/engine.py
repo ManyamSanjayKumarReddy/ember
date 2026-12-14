@@ -71,13 +71,14 @@ class Engine:
                  prefill_chunk: int = 256, quant: str = "auto",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
-                 prefill: str = "auto"):
+                 prefill: str = "auto", kv_cache_mb: int = 2048):
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
         self.tokenizer = Tokenizer(model_dir)
+        # kv_cache_mb: the KV block pool (Step 53), shared by running requests and the prefix cache.
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
-                                       quant=quant, prefill=prefill)
+                                       quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb)
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         self.prefill_chunk = prefill_chunk
@@ -107,7 +108,7 @@ class Engine:
         self.draft_model: Transformer | None = None
         if draft and draft != "ngram":
             self.draft_model = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq,
-                                                quant=quant, prefill=prefill)
+                                                quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb)
             if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size or \
                     self.draft_model.cfg.vocab_size != self.cfg.vocab_size:
                 raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")
@@ -124,16 +125,45 @@ class Engine:
                         max_seq=self.max_seq, on_chunk=on_chunk)
 
     def submit(self, seq: Sequence) -> None:
+        pool = self.model.kv_pool()
+        need = pool.blocks_for(len(seq.prompt) + seq.max_new)
+        if need > pool.n_blocks:
+            raise ValueError(
+                f"This request needs up to {need * pool.block_bytes() / 2**20:.0f} MB of KV cache "
+                f"(prompt + max_tokens = {len(seq.prompt) + seq.max_new} tokens), more than the whole pool "
+                f"({pool.n_blocks * pool.block_bytes() / 2**20:.0f} MB); lower max_tokens or raise --kv-cache-mb")
         self.waiting.append(seq)
 
     def has_work(self) -> bool:
         return bool(self.running or self.waiting)
 
+    def _reserved_blocks(self) -> int:
+        """Pool blocks the running requests may still take, up to their maximum length."""
+        return sum(s.cache.blocks_needed(len(s.prompt) + s.max_new) for s in self.running)
+
+    @staticmethod
+    def _make_room(prefix_cache: PrefixCache, pool, blocks: int) -> bool:
+        """Evict prefix-cache entries, oldest first, until `blocks` blocks are free."""
+        while pool.n_free < blocks and prefix_cache.evict_oldest():
+            pass
+        return pool.n_free >= blocks
+
     def _admit(self) -> None:
+        # Admission control (Step 53): start a request only if the pool can hold every running
+        # request at its maximum length plus this one, so no step can run out of blocks.
+        pool = self.model.kv_pool()
         while self.waiting and len(self.running) < self.max_batch:
-            seq = self.waiting.pop(0)
+            seq = self.waiting[0]
             if seq.cancelled:
+                self.waiting.pop(0)
                 continue
+            need = pool.blocks_for(len(seq.prompt) + seq.max_new)
+            if not self._make_room(self.prefix_cache, pool, self._reserved_blocks() + need):
+                if not self.running:   # nothing will ever free blocks: a bug, not a wait
+                    raise RuntimeError(f"KV pool: {pool.n_free} of {pool.n_blocks} blocks free with no "
+                                       f"request running; a cache is held outside the engine")
+                break               # wait until running requests finish and return their blocks
+            self.waiting.pop(0)
             # A KV cache with room for this request, possibly already holding a
             # prefix of its prompt from an earlier request (Stage 4).
             seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
@@ -147,6 +177,10 @@ class Engine:
         self.prefix_cache.release(seq.cache, seq.cached_tokens())
         if seq.draft_cache is not None:
             self.draft_prefix_cache.release(seq.draft_cache, seq.history[:seq.draft_computed])
+        # The prefix cache (if anything) holds the caches now; dropping the sequence's references
+        # lets their blocks go back to the pool when that entry is evicted, even if the caller
+        # keeps the Sequence object (Step 53).
+        seq.cache = seq.draft_cache = None
 
     def _cleanup(self) -> None:
         for seq in [s for s in self.running if s.done or s.cancelled]:
@@ -289,6 +323,11 @@ class Engine:
     def _draft_model_propose(self, seq: Sequence, k: int) -> tuple[list[int], list]:
         dm = self.draft_model
         if seq.draft_cache is None:
+            # Speculation runs for a lone request only, so the draft pool just needs room for it.
+            dpool = dm.kv_pool()
+            if not self._make_room(self.draft_prefix_cache, dpool,
+                                   dpool.blocks_for(len(seq.prompt) + seq.max_new)):
+                raise RuntimeError("the draft model's KV pool is too small for this request")
             seq.draft_cache, seq.draft_computed = self.draft_prefix_cache.acquire(
                 seq.history, len(seq.prompt) + seq.max_new)
             seed = None if seq.params.seed is None else seq.params.seed + 1

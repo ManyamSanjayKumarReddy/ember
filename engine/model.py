@@ -17,6 +17,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -90,45 +91,130 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 # Without it, generating token #500 would recompute attention inputs for
 # tokens 1..499 again. With it, each new token costs one "row" of work.
 # ----------------------------------------------------------------------------
+BLOCK_SIZE = 16   # positions per KV block (Step 53; vLLM's default too)
+
+
+class PoolFull(RuntimeError):
+    """The KV block pool has no free block left."""
+
+
+class BlockPool:
+    """All KV memory of one model, in blocks (BUILD_LOG Steps 52-53: paged KV cache).
+
+    k, v: [blocks, layers, BLOCK_SIZE, kv_heads, head_dim]. One block holds every layer for
+    its 16 positions. Each block has a reference count (how many caches use it); a block
+    is free when that is 0. torch.empty: the OS only backs blocks with memory once they are
+    written, and free blocks are reused most-recent-first, so the touched part stays small.
+    """
+
+    def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype):
+        if n_blocks < 1:
+            raise ValueError("the KV pool needs at least one block")
+        shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
+        self.k = torch.empty(shape, dtype=dtype)
+        self.v = torch.empty(shape, dtype=dtype)
+        self.n_blocks = n_blocks
+        self.refs = [0] * n_blocks
+        self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
+
+    @staticmethod
+    def blocks_for(n_positions: int) -> int:
+        return -(-n_positions // BLOCK_SIZE)
+
+    def block_bytes(self) -> int:
+        return 2 * self.k[0].nbytes
+
+    @property
+    def n_free(self) -> int:
+        return len(self.free)
+
+    def alloc(self) -> int:
+        if not self.free:
+            raise PoolFull(f"KV cache pool full ({self.n_blocks} blocks of {BLOCK_SIZE} positions, "
+                           f"{self.n_blocks * self.block_bytes() / 2**20:.0f} MB); raise --kv-cache-mb")
+        b = self.free.pop()
+        self.refs[b] = 1
+        return b
+
+    def share(self, b: int) -> int:
+        assert self.refs[b] > 0, "sharing a free block"
+        self.refs[b] += 1
+        return b
+
+    def release(self, b: int) -> None:
+        assert self.refs[b] > 0, "releasing a free block"
+        self.refs[b] -= 1
+        if self.refs[b] == 0:
+            self.free.append(b)
+
+
 class KVCache:
-    def __init__(self, cfg: ModelConfig, max_seq: int, dtype: torch.dtype):
-        shape = (cfg.n_layers, max_seq, cfg.n_kv_heads, cfg.head_dim)
-        self.k = torch.zeros(shape, dtype=dtype)
-        self.v = torch.zeros(shape, dtype=dtype)
-        self.max_seq = max_seq
-        self.length = 0  # how many positions are filled
+    """One sequence's keys and values: a block table into the model's BlockPool.
+
+    Position p lives in slot p % BLOCK_SIZE of block blocks[p // BLOCK_SIZE]. Blocks are taken
+    as the sequence grows (prepare_write) and given back when the cache is dropped. Blocks may
+    be shared with other caches (copy_prefix); a shared block is copied before anyone writes
+    into it (copy-on-write), so sharers never see each other's writes.
+    """
+
+    def __init__(self, pool: BlockPool, max_seq: int):
+        self.pool = pool
+        self.max_seq = max_seq       # most positions this cache may hold
+        self.length = 0              # how many positions are filled
+        self.blocks: list[int] = []
+        self._table = None           # int32 numpy copy of `blocks` for Rust, rebuilt on change
+
+    def __del__(self):
+        for b in getattr(self, "blocks", ()):
+            self.pool.release(b)
+        self.blocks = []
 
     def nbytes(self) -> int:
-        return self.k.nbytes + self.v.nbytes
+        return len(self.blocks) * self.pool.block_bytes()
+
+    def table(self) -> np.ndarray:
+        if self._table is None:
+            self._table = np.array(self.blocks, dtype=np.int32)
+        return self._table
 
     def ensure_capacity(self, n: int, limit: int) -> None:
-        """Make room for at least n positions (never more than `limit`).
-
-        Grows by reallocating and copying the filled part. Growing to at least
-        double the old size means repeated small growths stay cheap overall.
-        """
-        if n <= self.max_seq:
-            return
-        new = min(max(n, 2 * self.max_seq), limit)
-        if new < n:
+        """Allow at least n positions (never more than `limit`). Nothing is allocated or
+        copied: blocks are taken when positions are written."""
+        if n > limit:
             raise ValueError(f"Context full: need {n} positions, limit is {limit}")
-        shape = (self.k.shape[0], new, *self.k.shape[2:])
-        for name in ("k", "v"):
-            old = getattr(self, name)
-            grown = torch.zeros(shape, dtype=old.dtype)
-            grown[:, :self.length] = old[:, :self.length]
-            setattr(self, name, grown)
-        self.max_seq = new
+        self.max_seq = max(self.max_seq, n)
+
+    def blocks_needed(self, end: int) -> int:
+        """Free blocks that writing positions length..end-1 could take (new blocks, plus a
+        copy of a shared block it writes into)."""
+        have = len(self.blocks)
+        first = self.length // BLOCK_SIZE
+        shared = sum(1 for b in self.blocks[first:BlockPool.blocks_for(end)] if self.pool.refs[b] > 1)
+        return max(0, BlockPool.blocks_for(end) - have) + shared
+
+    def prepare_write(self, start: int, end: int) -> None:
+        """Make positions start..end-1 writable: add blocks up to `end`, and give this cache its
+        own copy of any shared block in that range (copy-on-write)."""
+        pool = self.pool
+        while len(self.blocks) * BLOCK_SIZE < end:
+            self.blocks.append(pool.alloc())
+            self._table = None
+        for i in range(start // BLOCK_SIZE, BlockPool.blocks_for(end)):
+            b = self.blocks[i]
+            if pool.refs[b] > 1:
+                own = pool.alloc()
+                pool.k[own] = pool.k[b]
+                pool.v[own] = pool.v[b]
+                pool.release(b)
+                self.blocks[i] = own
+                self._table = None
 
     def copy_prefix(self, n: int, capacity: int) -> "KVCache":
-        """A new cache holding a copy of this cache's first n positions."""
-        out = KVCache.__new__(KVCache)
-        shape = (self.k.shape[0], capacity, *self.k.shape[2:])
-        out.k = torch.zeros(shape, dtype=self.k.dtype)
-        out.v = torch.zeros(shape, dtype=self.v.dtype)
-        out.k[:, :n] = self.k[:, :n]
-        out.v[:, :n] = self.v[:, :n]
-        out.max_seq, out.length = capacity, n
+        """A new cache holding this cache's first n positions. Nothing is copied: the blocks
+        are shared, and copy-on-write keeps the two caches apart once either writes."""
+        out = KVCache(self.pool, capacity)
+        out.blocks = [self.pool.share(b) for b in self.blocks[:BlockPool.blocks_for(n)]]
+        out.length = n
         return out
 
 
@@ -196,7 +282,7 @@ class Transformer:
     @classmethod
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
              max_seq: int = 4096, quant: str = "auto", prefill: str = "auto",
-             repack: bool = True) -> "Transformer":
+             repack: bool = True, kv_cache_mb: int = 2048) -> "Transformer":
         """quant: "none" (float), "int8" (ours), "gguf" (a .gguf file's packed formats), or "auto":
         gguf for .gguf files, none otherwise. repack: GGUF Q4_K matrices are rearranged at load time
         for the faster kernel (Step 49); False keeps the file's layout (for comparisons)."""
@@ -271,6 +357,7 @@ class Transformer:
                         add(name, f.get_tensor(name))
         max_seq = min(max_seq, cfg.max_position_embeddings)
         model = cls(cfg, weights, max_seq, dtype)
+        model.kv_cache_mb = kv_cache_mb
         model.quant = quant
         model.prefill = model.set_prefill(prefill)
         return model
@@ -337,8 +424,20 @@ class Transformer:
             self._rust_layers_obj = rust().Layers(self._rust_layer_args())
         return self._rust_layers_obj
 
+    kv_cache_mb = 2048    # size of the KV block pool (Step 53); Transformer.load sets it
+
+    def kv_pool(self) -> BlockPool:
+        """This model's KV block pool, made on first use."""
+        if getattr(self, "_kv_pool", None) is None:
+            per_block = 2 * self.cfg.n_layers * BLOCK_SIZE * self.cfg.n_kv_heads * self.cfg.head_dim \
+                * torch.tensor([], dtype=self.dtype).element_size()
+            self._kv_pool = BlockPool(self.cfg, max(1, self.kv_cache_mb * 2**20 // per_block), self.dtype)
+        return self._kv_pool
+
     def new_cache(self, max_seq: int | None = None) -> KVCache:
-        return KVCache(self.cfg, max_seq or self.max_seq, self.dtype)
+        """An empty cache for up to max_seq positions (default: the model's). Takes no memory
+        until written: blocks come from the pool as positions are filled."""
+        return KVCache(self.kv_pool(), max_seq or self.max_seq)
 
     def weight_bytes(self) -> int:
         seen, total = set(), 0
@@ -391,12 +490,16 @@ class Transformer:
         H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
         G = H // KVH
 
-        # Save this step's keys/values, then read back everything seen so far.
+        # Save this step's keys/values in the sequence's blocks, then read back everything
+        # seen so far through its block table (paged KV cache, Step 53).
         S = start + T
-        cache.k[layer_idx, start:S] = k
-        cache.v[layer_idx, start:S] = v
-        keys = cache.k[layer_idx, :S]                       # [S, KVH, D]
-        values = cache.v[layer_idx, :S]
+        pool, bs = cache.pool, BLOCK_SIZE
+        table = torch.tensor(cache.blocks[:-(-S // bs)])
+        pos = torch.arange(start, S)
+        pool.k[table[pos // bs], layer_idx, pos % bs] = k
+        pool.v[table[pos // bs], layer_idx, pos % bs] = v
+        keys = pool.k[table, layer_idx].reshape(-1, KVH, D)[:S]     # [S, KVH, D]
+        values = pool.v[table, layer_idx].reshape(-1, KVH, D)[:S]
 
         # Grouped-Query Attention: query heads h = kv*G + g share KV head kv.
         # Reshape queries into [KVH, G, T, D] so one KV head serves its G queries
@@ -451,9 +554,18 @@ class Transformer:
         With all_logits (single sequence only): logits for every token, [T, V].
         """
         lens = [len(t) for t, _, _ in seqs]
+        pool = self.kv_pool()
         for (_, cache, start), T in zip(seqs, lens):
             if start + T > cache.max_seq:
                 raise ValueError(f"Context full: {start + T} > {cache.max_seq} tokens")
+            if cache.pool is not pool:
+                raise ValueError("this cache belongs to another model's KV pool")
+            if start > cache.length:
+                raise ValueError(f"positions {cache.length}..{start - 1} were never filled")
+        if len({id(c) for _, c, _ in seqs}) < len(seqs):
+            raise ValueError("one cache appears twice in the batch")
+        for (_, cache, start), T in zip(seqs, lens):
+            cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
         tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
         if len(seqs) == 1:
@@ -465,16 +577,15 @@ class Transformer:
 
         x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
         eps = self.cfg.rms_norm_eps
-        if len(seqs) == 1 and getattr(self, "rust_layers", False) and (
-                lens[0] <= SMALL_M or self.rust_chunks):
-            # One sequence (a decode step, a speculative check or a prompt chunk):
-            # each whole layer in Rust (Steps 35, 41).
-            from .kernels import rust
+        if getattr(self, "rust_layers", False) and (sum(lens) <= SMALL_M or self.rust_chunks):
+            # Decode steps, speculative checks and prompt chunks, of one sequence or several:
+            # whole layers in Rust (Steps 35, 41), all layers in one call (Step 44c), all
+            # sequences in one pass over the weights (Step 51), keys/values in the block pool
+            # (Steps 52-53).
             x = x.contiguous()
             xn, cn, sn = x.numpy(), cos.contiguous().numpy(), sin.contiguous().numpy()
-            cache, start = seqs[0][1], seqs[0][2]
-            # all layers in one call (Step 44c)
-            self._rust_stack().forward(xn, cache.k.numpy(), cache.v.numpy(), start, cn, sn, eps)
+            self._rust_stack().forward_paged(xn, pool.k.numpy(), pool.v.numpy(), [c.table() for _, c, _ in seqs],
+                                             [s for _, _, s in seqs], lens, cn, sn, eps)
         else:
             for i, L in enumerate(self.layers):
                 x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)

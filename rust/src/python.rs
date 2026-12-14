@@ -3,8 +3,8 @@
 //! too), releases Python's global lock, and calls the plain-Rust kernels.
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
-            PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
+            PyReadwriteArray3, PyReadwriteArray4, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -147,7 +147,7 @@ fn forward_layer<'py>(
     };
     let (xs, kc, vc) = (x.as_slice_mut()?, k_cache.as_slice_mut()?, v_cache.as_slice_mut()?);
     let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
-    py.detach(|| layer::forward_layer(xs, t, &w, dims, kc, vc, start, cs, ss))
+    py.detach(|| layer::forward_layer(xs, t, w, dims, kc, vc, start, cs, ss))
         .map_err(PyValueError::new_err)
 }
 
@@ -258,31 +258,105 @@ impl Layers {
     /// Every layer on x [t, d] (updated in place); k_cache/v_cache [layers, max_seq, kv_heads,
     /// head_dim]: keys/values written at positions start..start+t. cos/sin: [t, head_dim/2].
     #[allow(clippy::too_many_arguments)]
-    fn forward(&self, py: Python<'_>, mut x: PyReadwriteArray2<'_, f32>, mut k_cache: PyReadwriteArray4<'_, f32>,
-               mut v_cache: PyReadwriteArray4<'_, f32>, start: usize, cos: PyReadonlyArray2<'_, f32>,
+    fn forward(&self, py: Python<'_>, x: PyReadwriteArray2<'_, f32>, k_cache: PyReadwriteArray4<'_, f32>,
+               v_cache: PyReadwriteArray4<'_, f32>, start: usize, cos: PyReadonlyArray2<'_, f32>,
                sin: PyReadonlyArray2<'_, f32>, eps: f32) -> PyResult<()> {
-        let (t, d) = (x.shape()[0], x.shape()[1]);
-        let ks = k_cache.shape().to_vec();
-        if ks[0] != self.layers.len() || v_cache.shape() != ks.as_slice() {
-            return Err(PyValueError::new_err("caches must be [layers, max_seq, kv_heads, head_dim], one per layer"));
+        let t = x.shape()[0];
+        self.forward_batch(py, x, vec![k_cache], vec![v_cache], vec![start], vec![t], cos, sin, eps)
+    }
+
+    /// Several sequences at once (Step 51): x [sum of lens, d] holds their new rows, sequence after
+    /// sequence (updated in place). Sequence i has lens[i] rows at positions starts[i].., and its own
+    /// caches k_caches[i] / v_caches[i] [layers, max_seq_i, kv_heads, head_dim]. cos/sin: each row's
+    /// position, [sum of lens, head_dim/2]. Caches that share memory are refused.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batch(&self, py: Python<'_>, mut x: PyReadwriteArray2<'_, f32>,
+                     mut k_caches: Vec<PyReadwriteArray4<'_, f32>>, mut v_caches: Vec<PyReadwriteArray4<'_, f32>>,
+                     starts: Vec<usize>, lens: Vec<usize>, cos: PyReadonlyArray2<'_, f32>,
+                     sin: PyReadonlyArray2<'_, f32>, eps: f32) -> PyResult<()> {
+        let n = k_caches.len();
+        if n == 0 || v_caches.len() != n || starts.len() != n || lens.len() != n {
+            return Err(PyValueError::new_err("need one k cache, v cache, start and length per sequence"));
         }
+        let ks = k_caches[0].shape().to_vec();
         let (kv_heads, hd) = (ks[2], ks[3]);
+        for (k, v) in k_caches.iter().zip(&v_caches) {
+            let s = k.shape();
+            if s[0] != self.layers.len() || s[2] != kv_heads || s[3] != hd || v.shape() != s {
+                return Err(PyValueError::new_err(
+                    "caches must be [layers, max_seq, kv_heads, head_dim], one per layer, same head shape"));
+            }
+        }
+        no_shared_memory(k_caches.iter().chain(&v_caches).map(|a| (a.data() as usize, a.len())))?;
+        let layers = self.stack(x.shape()[1], kv_heads, hd, eps);
+        // Each plain cache is a pool of one block of max_seq positions (Step 52).
+        let mut pools = Vec::with_capacity(n);
+        for (k, v) in k_caches.iter_mut().zip(v_caches.iter_mut()) {
+            let block_size = k.shape()[1];
+            pools.push(layer::KvPool { k: k.as_slice_mut()?, v: v.as_slice_mut()?, block_size });
+        }
+        let seqs: Vec<layer::SeqCache> = starts.iter().zip(&lens).enumerate()
+            .map(|(i, (&start, &t))| layer::SeqCache { t, start, pool: i, table: &layer::ONE_BLOCK }).collect();
+        let xs = x.as_slice_mut()?;
+        let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
+        py.detach(|| layer::forward_layers_batch(xs, &layers, pools, &seqs, cs, ss)).map_err(PyValueError::new_err)
+    }
+
+    /// Several sequences sharing one paged KV cache (Step 52): k_pool/v_pool [blocks, layers,
+    /// block_size, kv_heads, head_dim]; sequence i's positions 0..starts[i]+lens[i] are in the blocks
+    /// tables[i] lists (int32), position p in slot p % block_size of block tables[i][p / block_size].
+    /// Otherwise like forward_batch. Two sequences writing the same slot are refused.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged(&self, py: Python<'_>, mut x: PyReadwriteArray2<'_, f32>, mut k_pool: PyReadwriteArrayDyn<'_, f32>,
+                     mut v_pool: PyReadwriteArrayDyn<'_, f32>, tables: Vec<PyReadonlyArray1<'_, i32>>,
+                     starts: Vec<usize>, lens: Vec<usize>, cos: PyReadonlyArray2<'_, f32>,
+                     sin: PyReadonlyArray2<'_, f32>, eps: f32) -> PyResult<()> {
+        let n = tables.len();
+        if n == 0 || starts.len() != n || lens.len() != n {
+            return Err(PyValueError::new_err("need one block table, start and length per sequence"));
+        }
+        let ks = k_pool.shape().to_vec();
+        if ks.len() != 5 || ks[1] != self.layers.len() || v_pool.shape() != ks.as_slice() {
+            return Err(PyValueError::new_err("pools must be [blocks, layers, block_size, kv_heads, head_dim], k and v alike"));
+        }
+        no_shared_memory([(k_pool.data() as usize, k_pool.len()), (v_pool.data() as usize, v_pool.len())].into_iter())?;
+        let layers = self.stack(x.shape()[1], ks[3], ks[4], eps);
+        let pools = vec![layer::KvPool { k: k_pool.as_slice_mut()?, v: v_pool.as_slice_mut()?, block_size: ks[2] }];
+        let mut seqs = Vec::with_capacity(n);
+        for ((table, &start), &t) in tables.iter().zip(&starts).zip(&lens) {
+            seqs.push(layer::SeqCache { t, start, pool: 0, table: table.as_slice()? });
+        }
+        let xs = x.as_slice_mut()?;
+        let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
+        py.detach(|| layer::forward_layers_batch(xs, &layers, pools, &seqs, cs, ss)).map_err(PyValueError::new_err)
+    }
+}
+
+impl Layers {
+    /// The layers as `layer` takes them, for model width d and the caches' head shape.
+    fn stack(&self, d: usize, kv_heads: usize, hd: usize, eps: f32) -> Vec<(layer::LayerWeights<'_>, layer::Dims)> {
         // SAFETY: `_keep` holds every array these pointers point into.
-        let layers: Vec<(layer::LayerWeights, layer::Dims)> = self.layers.iter().map(|l| unsafe {
+        self.layers.iter().map(|l| unsafe {
             let w = layer::LayerWeights {
                 attn_norm: l.attn_norm.get(), wqkv: l.wqkv.get(), bqkv: l.bqkv.map(|b| b.get()),
                 wo: l.wo.get(), mlp_norm: l.mlp_norm.get(), w_gate_up: l.w_gate_up.get(), w_down: l.w_down.get(),
             };
             let heads = if hd == 0 { 0 } else { w.wo.k() / hd };
-            let dims = layer::Dims { d, heads, kv_heads, head_dim: hd, inter: w.w_down.k(), eps };
-            (w, dims)
-        }).collect();
-        let layer_len = ks[1] * kv_heads * hd;
-        let (xs, kc, vc) = (x.as_slice_mut()?, k_cache.as_slice_mut()?, v_cache.as_slice_mut()?);
-        let (cs, ss) = (cos.as_slice()?, sin.as_slice()?);
-        py.detach(|| layer::forward_layers(xs, t, &layers, kc, vc, layer_len, start, cs, ss))
-            .map_err(PyValueError::new_err)
+            let inter = w.w_down.k();
+            (w, layer::Dims { d, heads, kv_heads, head_dim: hd, inter, eps })
+        }).collect()
     }
+}
+
+/// Two numpy arrays over the same memory (e.g. one torch cache's .numpy() taken twice) aren't caught
+/// by numpy's borrow check; they would be written twice at once, so refuse them. (address, f32 count)
+fn no_shared_memory(arrays: impl Iterator<Item = (usize, usize)>) -> PyResult<()> {
+    let mut spans: Vec<(usize, usize)> = arrays.map(|(at, n)| (at, at + n * 4)).collect();
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(PyValueError::new_err("two of the KV caches share memory (one cache passed twice?)"));
+    }
+    Ok(())
 }
 
 fn gguf_format(type_id: u32, row_bytes: usize) -> PyResult<(kquants::Format, usize)> {
