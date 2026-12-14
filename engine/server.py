@@ -140,7 +140,7 @@ def _text_content(content: Any) -> str:
 
 # ---------------------------------------------------------------------------
 def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
-    app = FastAPI(title="inference-engine")
+    app = FastAPI(title="ember")
     sched = Scheduler(engine)
 
     def params_from(body: _Common) -> SamplingParams:
