@@ -112,7 +112,7 @@ def test_rejects_bad_input():
 def test_model_decode_matches_reference_path():
     """In the model: decode steps of 3 users with the kernel vs the Step 55 per-user PyTorch path,
     starting from the same caches (the second set shares their blocks: copy-on-write)."""
-    path = Path(__file__).resolve().parent.parent / "models/SmolLM2-135M-Instruct"
+    path = Path(os.environ.get("SMOLLM", Path(__file__).resolve().parent.parent / "models/SmolLM2-135M-Instruct"))
     if not path.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return

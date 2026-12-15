@@ -853,6 +853,27 @@ How it is used (Step 57):
 - **No CPU waits inside:** anything that asks the GPU for a value (`.item()`, `.cpu()`, a Python `if` on a GPU
   number) cannot be recorded; it has to happen before or after the replay.
 
+### Profiler: kernel time vs gaps
+A profiler records every kernel the GPU runs, with its start and end time. Adding up the kernel times of one decode
+step says how long the GPU was *working*; the step's wall time minus that sum is how long it sat *idle* (waiting for
+the CPU to launch the next kernel, or between kernels inside a graph). Group the kernels by kind (matmuls, attention,
+small element-wise ops) to see which kind to make faster. (Step 58; PyTorch's `torch.profiler`.)
+
+### Achieved bandwidth
+For a kernel that mainly reads memory (like a matrix-vector product reading a weight matrix once): bytes it must read
+÷ its time. Compared with the GPU's peak (L4: 300 GB/s), it says how close the kernel is to the best possible: 90% is
+very good, 60% leaves room.
+
+### Matrix-vector product (GEMV)
+A matmul where one side has a single row: one user's decode step multiplies one activation vector by each weight
+matrix. Every weight is read once and used for only one multiply-add, so the speed is set by memory bandwidth, not by
+arithmetic. Libraries tuned for big matmuls (GEMM) do not always reach full bandwidth on this shape.
+
+### Kernel fusion on the GPU
+Doing several small operations in one kernel instead of one kernel each. `rms_norm` written as PyTorch ops is ~7
+kernels, each reading and writing the whole vector and each costing a few microseconds even inside a CUDA graph; one
+fused kernel reads the vector once and writes it once.
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.

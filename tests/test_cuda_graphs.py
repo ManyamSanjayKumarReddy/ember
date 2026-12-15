@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 from engine.model import DecodeGraphs, Transformer  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
-PATH = ROOT / "models/SmolLM2-135M-Instruct"
+PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))   # SMOLLM: on Modal
 
 
 def run(m, n_users, steps):
