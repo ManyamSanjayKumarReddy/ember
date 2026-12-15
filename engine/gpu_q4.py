@@ -186,7 +186,66 @@ def _q4_mm(x_ptr, q_ptr, s_ptr, m_ptr, b_ptr, y_ptr, M, N, MB, K: tl.constexpr, 
              mask=m_ok[:, None] & n_ok[None, :])
 
 
-_mm_tuned: dict = {}      # small_m -> autotuner, made on first use on a GPU
+@triton.jit
+def _q4_mm2(x_ptr, q_ptr, s_ptr, m_ptr, b_ptr, y_ptr, M, N, MB, K: tl.constexpr, G: tl.constexpr,
+            HAS_BIAS: tl.constexpr, IEEE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+            BLOCK_KP: tl.constexpr):
+    """Step 64: no re-interleaving. Byte j of a row holds k = 2j (low nibble) and k = 2j + 1 (high nibble): the low
+    nibbles multiply x's even columns, the high nibbles x's odd columns, as two tl.dots of half the depth. Scales and
+    minimums are loaded once per group ([BLOCK_N, groups in the tile]) and broadcast over the group's bytes."""
+    KP: tl.constexpr = K // 2
+    NG: tl.constexpr = K // G
+    GP: tl.constexpr = G // 2                  # bytes per group
+    TG: tl.constexpr = BLOCK_KP // GP          # groups per tile
+    rm = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_ok, n_ok = rm < M, rn < N
+    rm64, rn64 = rm.to(tl.int64), rn.to(tl.int64)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for p0 in range(0, KP, BLOCK_KP):
+        p = p0 + tl.arange(0, BLOCK_KP)
+        p_ok = p < KP
+        packed = tl.load(q_ptr + rn64[:, None] * KP + p[None, :], mask=n_ok[:, None] & p_ok[None, :], other=0)
+        gi = p0 // GP + tl.arange(0, TG)
+        g_ok = n_ok[:, None] & (gi < NG)[None, :]
+        s = tl.load(s_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+        mn = tl.load(m_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+        lo = tl.reshape(tl.reshape((packed & 15).to(tl.float32), (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+        hi = tl.reshape(tl.reshape((packed >> 4).to(tl.float32), (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+        x_row = x_ptr + rm64[:, None] * K + 2 * p[None, :]
+        xm = m_ok[:, None] & p_ok[None, :]
+        xe = tl.load(x_row, mask=xm, other=0.0)
+        xo = tl.load(x_row + 1, mask=xm, other=0.0)
+        lo = lo.to(x_ptr.dtype.element_ty)
+        hi = hi.to(x_ptr.dtype.element_ty)
+        if IEEE:
+            acc += tl.dot(xe, tl.trans(lo), input_precision="ieee")
+            acc += tl.dot(xo, tl.trans(hi), input_precision="ieee")
+        else:
+            acc += tl.dot(xe, tl.trans(lo))
+            acc += tl.dot(xo, tl.trans(hi))
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + rn, mask=n_ok, other=0.0).to(tl.float32)[None, :]
+    tl.store(y_ptr + rm64[:, None] * N + rn[None, :], acc.to(y_ptr.dtype.element_ty),
+             mask=m_ok[:, None] & n_ok[None, :])
+
+
+matmul_version = 2          # Step 64; 1: Step 63's kernel (for comparisons)
+
+
+def _mm2_configs(small_m: bool, group: int):
+    gp = group // 2
+    if small_m:
+        cfgs = [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
+                for bn in (32, 64, 128) for bk in (32, 64, 128) for w, st in ((4, 3), (4, 4), (8, 3))]
+    else:
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
+                for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
+    return [c for c in cfgs if c.kwargs["BLOCK_KP"] % gp == 0] or \
+        [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:4]]
+
+
+_mm_tuned: dict = {}      # (version, small_m, group) -> autotuner, made on first use on a GPU
 
 
 def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> torch.Tensor:
@@ -202,10 +261,20 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
     bias = b if b is not None else x
     MB = min(256, triton.next_power_of_2(M))                 # autotuning key: decode batches and prompt sizes
     args = dict(K=K, G=w.group, HAS_BIAS=b is not None, IEEE=x.dtype == torch.float32)
+    kernel = _q4_mm2 if matmul_version == 2 else _q4_mm
     if INTERPRET or x.device.type != "cuda" or not AUTOTUNE:
-        _q4_mm[(triton.cdiv(M, 16), triton.cdiv(N, 32))](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args,
-                                                          BLOCK_M=16, BLOCK_N=32, BLOCK_KP=32)
+        bkp = 32 if matmul_version == 1 else max(32, w.group // 2)
+        kernel[(triton.cdiv(M, 16), triton.cdiv(N, 32))](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args,
+                                                         BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp)
         return y
+    small = MB <= 16
+    key = (matmul_version, small, w.group)
+    if key not in _mm_tuned:
+        cfgs = _mm2_configs(small, w.group) if matmul_version == 2 else _mm_configs(small)
+        _mm_tuned[key] = triton.autotune(configs=cfgs, key=["MB", "N", "K", "G"])(kernel)
+    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
+    _mm_tuned[key][grid](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args)
+    return y
     small = MB <= 16
     if small not in _mm_tuned:
         _mm_tuned[small] = triton.autotune(configs=_mm_configs(small), key=["MB", "N", "K", "G"])(_q4_mm)
