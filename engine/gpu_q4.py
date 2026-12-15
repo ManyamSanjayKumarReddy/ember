@@ -12,6 +12,10 @@ both nibbles, multiplies by the even and odd x, adds up each group and accumulat
 More rows (several users, prompts): `q4_matmul` (Step 63) unpacks a tile of W to bf16 in registers and multiplies on
 the tensor cores (tl.dot), so the 4-bit weights are read once for all rows. (Step 61 rebuilt the whole bf16 matrix
 first and called cuBLAS: `matmul_kernel = "off"`.)
+Many rows (prompts; from 32 rows for matrices whose bf16 copy fits in the L2, else from 256: `Q4Weight.unpacks`):
+`q4_unpack` (Steps 64b-c) writes the matrix once as bf16 into a scratch buffer and cuBLAS multiplies at full speed;
+there the arithmetic, not the bytes, sets the time.
+On the CPU (no interpreter) a Q4Weight is multiplied by its dequantized matrix: a slow reference path.
 
 Debug without a GPU: TRITON_INTERPRET=1 (set before importing); a fixed configuration is used then.
 """
@@ -68,12 +72,41 @@ class Q4Weight:
         return (q * self.scale.float()[..., None] + self.min.float()[..., None]).reshape(N, K).to(dtype)
 
     def __call__(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+        if self.q.device.type == "cpu" and not INTERPRET:
+            return F.linear(x, self.dequantize(x.dtype), b)      # no GPU: the slow reference path
         if x.dim() == 2 and x.shape[0] == 1:
             return q4_gemv(x, self, b)
         if matmul_kernel == "off" or x.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             return F.linear(x, self.dequantize(x.dtype), b)      # Step 61's way: rebuild the matrix, then cuBLAS
-        y = q4_matmul(x.reshape(-1, x.shape[-1]), self, b)        # Step 63
+        if self.unpacks(x.numel() // x.shape[-1], x.dtype):       # Steps 64b-c: unpack once, then cuBLAS
+            return F.linear(x, q4_unpack(self, x.dtype), b)
+        y = q4_matmul(x.reshape(-1, x.shape[-1]), self, b)        # Step 63-64
         return y.reshape(*x.shape[:-1], self.shape[0])
+
+    def unpacks(self, rows: int, dtype: torch.dtype) -> bool:
+        """Step 64c: unpack + cuBLAS for these rows? From `unpack_small_from` rows if the unpacked copy fits in the
+        L2 (it is then read back from the cache), else from `unpack_from` (it costs a full write and read)."""
+        fits = self.shape[0] * self.shape[1] * torch.tensor([], dtype=dtype).element_size() <= l2_bytes
+        start = unpack_small_from if fits else unpack_from
+        return bool(start) and rows >= start
+
+    @classmethod
+    def from_packed(cls, q: torch.Tensor, scale: torch.Tensor, mn: torch.Tensor, group: int,
+                    method: str = "?", dtype: torch.dtype = torch.bfloat16) -> "Q4Weight":
+        """A Q4Weight from stored parts (Step 66's file): q uint8 [N, K/2], scale and min fp16 [N, K/group]."""
+        self = cls.__new__(cls)
+        N, KP = q.shape
+        if q.dtype != torch.uint8 or scale.shape != (N, 2 * KP // group) or mn.shape != scale.shape:
+            raise ValueError(f"inconsistent 4-bit parts: q {tuple(q.shape)} {q.dtype}, scale {tuple(scale.shape)}, "
+                             f"min {tuple(mn.shape)}, group {group}")
+        self.shape, self.group, self.dtype, self.method = (N, 2 * KP), group, dtype, method
+        self.q, self.scale, self.min = q.contiguous(), scale.contiguous(), mn.contiguous()
+        return self
+
+    def to(self, device) -> "Q4Weight":
+        """Moved to another device (in place; returns self)."""
+        self.q, self.scale, self.min = (t.to(device) for t in (self.q, self.scale, self.min))
+        return self
 
 
 CONFIGS = [triton.Config({"BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
@@ -233,11 +266,15 @@ def _q4_mm2(x_ptr, q_ptr, s_ptr, m_ptr, b_ptr, y_ptr, M, N, MB, K: tl.constexpr,
 matmul_version = 2          # Step 64; 1: Step 63's kernel (for comparisons)
 
 
-def _mm2_configs(small_m: bool, group: int):
+def _mm2_configs(size: str, group: int):
+    """size: "small" (<= 16 rows: decode), "medium" (17-64 rows: big decode batches, Step 64b), "large" (prompts)."""
     gp = group // 2
-    if small_m:
+    if size == "small":
         cfgs = [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
                 for bn in (32, 64, 128) for bk in (32, 64, 128) for w, st in ((4, 3), (4, 4), (8, 3))]
+    elif size == "medium":
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
+                for bm in (32, 64) for bn in (32, 64, 128) for bk in (32, 64) for w, st in ((4, 3), (4, 4))]
     else:
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
                 for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
@@ -245,7 +282,7 @@ def _mm2_configs(small_m: bool, group: int):
         [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:4]]
 
 
-_mm_tuned: dict = {}      # (version, small_m, group) -> autotuner, made on first use on a GPU
+_mm_tuned: dict = {}      # (version, size, group) -> autotuner, made on first use on a GPU
 
 
 def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> torch.Tensor:
@@ -267,17 +304,68 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
         kernel[(triton.cdiv(M, 16), triton.cdiv(N, 32))](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args,
                                                          BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp)
         return y
-    small = MB <= 16
-    key = (matmul_version, small, w.group)
+    size = "small" if MB <= 16 else "medium" if MB <= 64 and matmul_version == 2 else "large"
+    key = (matmul_version, size, w.group)
     if key not in _mm_tuned:
-        cfgs = _mm2_configs(small, w.group) if matmul_version == 2 else _mm_configs(small)
+        cfgs = _mm2_configs(size, w.group) if matmul_version == 2 else _mm_configs(size == "small")
         _mm_tuned[key] = triton.autotune(configs=cfgs, key=["MB", "N", "K", "G"])(kernel)
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
     _mm_tuned[key][grid](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args)
     return y
-    small = MB <= 16
-    if small not in _mm_tuned:
-        _mm_tuned[small] = triton.autotune(configs=_mm_configs(small), key=["MB", "N", "K", "G"])(_q4_mm)
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
-    _mm_tuned[small][grid](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args)
-    return y
+
+
+# ----------------------------------------------------------------------------- Step 64b: many rows
+# Rows from which a matmul unpacks the matrix once and calls cuBLAS (0: never), from Step 64b's measurements on the
+# L4: a matrix whose unpacked copy fits in the L2 (wqkv, wo, w_down of Qwen2.5-1.5B) from 32 rows, a bigger one
+# (w_gate_up, lm_head) from 256; below that, q4_matmul.
+unpack_small_from = 32
+unpack_from = 256
+l2_bytes = 32 * 2**20       # the L4's L2 is 48 MB; leave room for the activations and the 4-bit matrix itself
+
+
+@triton.jit
+def _q4_unpack(q_ptr, s_ptr, m_ptr, out_ptr, N, K: tl.constexpr, G: tl.constexpr, BLOCK_N: tl.constexpr,
+               BLOCK_KP: tl.constexpr):
+    """out[n, k] = q[n, k] * s[n, k // G] + m[n, k // G] in out's dtype (float32 arithmetic, rounded once)."""
+    KP: tl.constexpr = K // 2
+    NG: tl.constexpr = K // G
+    GP: tl.constexpr = G // 2
+    TG: tl.constexpr = BLOCK_KP // GP
+    rn = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    p0 = tl.program_id(1) * BLOCK_KP
+    p = p0 + tl.arange(0, BLOCK_KP)
+    n_ok, p_ok = rn < N, p < KP
+    rn64 = rn.to(tl.int64)
+    packed = tl.load(q_ptr + rn64[:, None] * KP + p[None, :], mask=n_ok[:, None] & p_ok[None, :], other=0)
+    gi = p0 // GP + tl.arange(0, TG)
+    g_ok = n_ok[:, None] & (gi < NG)[None, :]
+    s = tl.load(s_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+    mn = tl.load(m_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+    lo = tl.reshape(tl.reshape((packed & 15).to(tl.float32), (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+    hi = tl.reshape(tl.reshape((packed >> 4).to(tl.float32), (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+    w = tl.reshape(tl.join(lo, hi), (BLOCK_N, 2 * BLOCK_KP)).to(out_ptr.dtype.element_ty)   # back in k order
+    k = 2 * p0 + tl.arange(0, 2 * BLOCK_KP)
+    tl.store(out_ptr + rn64[:, None] * K + k[None, :], w, mask=n_ok[:, None] & (k < K)[None, :])
+
+
+_scratch: dict = {}         # (N, K, dtype, device) -> buffer; shared by all matrices of that shape, never freed
+                            # (CUDA graphs keep pointing at them)
+
+
+def q4_unpack(w: Q4Weight, dtype: torch.dtype = torch.bfloat16, out: torch.Tensor | None = None) -> torch.Tensor:
+    """The matrix as `dtype` [N, K], written into `out` or into the shared scratch buffer for its shape (valid until
+    the next unpack of a matrix of the same shape: use it right away)."""
+    N, K = w.shape
+    if out is None:
+        key = (N, K, dtype, w.q.device)
+        if key not in _scratch:
+            _scratch[key] = torch.empty(N, K, dtype=dtype, device=w.q.device)
+        out = _scratch[key]
+    bkp = max(64, w.group // 2)
+    _q4_unpack[(triton.cdiv(N, 16), triton.cdiv(K // 2, bkp))](w.q, w.scale, w.min, out, N, K=K, G=w.group,
+                                                               BLOCK_N=16, BLOCK_KP=bkp, num_warps=4)
+    return out
+
+
+def scratch_bytes() -> int:
+    return sum(t.nbytes for t in _scratch.values())

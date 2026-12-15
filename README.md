@@ -48,6 +48,13 @@ cd rust && cargo test --release           # the kernels' own unit tests
 With it installed, `--quant int8` processes prompts with int8 activations (W8A8) and whole layers in Rust
 automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) path.
 
+**GPU** (Stage 9, in progress; an NVIDIA GPU, with PyTorch's CUDA build, which includes Triton): `--device cuda --dtype bfloat16` runs the
+model with our Triton kernels and CUDA graphs. 4-bit weights (Steps 61–66) are made once and saved next to the model:
+```bash
+python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember-q4.safetensors
+python -m engine serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
+```
+
 ### GGUF models (llama.cpp / Ollama files)
 
 Models split into several files (`…-00001-of-00002.gguf`, …) work too: pass the first file, keeping the others
@@ -113,6 +120,9 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data, models split across files |
 | `engine/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
 | `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
+| `engine/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
+| `engine/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
+| `engine/quantize4.py`, `engine/q4file.py` | Choosing the 4-bit values (calibrated weighted search, GPTQ); the `ember-q4.safetensors` file |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
 | `engine/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |

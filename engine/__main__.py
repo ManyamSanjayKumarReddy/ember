@@ -5,6 +5,7 @@
     python -m engine serve [--port 8000]            OpenAI-compatible API server
     python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
     python -m engine ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
+    python -m engine quantize --device cuda [--lm-head]  4-bit weights for --quant q4 (GPU)
 """
 
 from __future__ import annotations
@@ -35,15 +36,16 @@ def model_default_params(model_dir: str):
 def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
-    ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf"],
+    ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
-                         "own formats (e.g. 4-bit); auto = gguf for .gguf files, none otherwise")
+                         "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember-q4.safetensors "
+                         "(make it with `quantize`; for --device cuda); auto = gguf for .gguf files, none otherwise")
     ap.add_argument("--prefill", default="auto", choices=["auto", "w8a16", "w8a8"],
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
                          "w8a16 = exact; auto = w8a8 when the Rust module is installed")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
     ap.add_argument("--device", default="cpu",
-                    help="cpu, or cuda: the PyTorch-on-GPU reference path (Step 55; float weights)")
+                    help="cpu, or cuda: the GPU path (Steps 55-66; float weights or --quant q4)")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
@@ -190,7 +192,7 @@ def cmd_ppl(args):
     ids = ids[:args.max_tokens]
     for quant in args.quant.split(","):
         model = Transformer.load(args.model, dtype=DTYPES[args.dtype], max_seq=args.window,
-                                 quant=quant)
+                                 quant=quant, device=args.device)
         for prefill in args.prefill.split(","):
             prefill = model.set_prefill(prefill)
             r = perplexity(model, ids, window=args.window)
@@ -198,6 +200,29 @@ def cmd_ppl(args):
                   f"perplexity {r['ppl']:.3f} over {r['tokens']} tokens "
                   f"(weights {model.weight_bytes() / 1e9:.2f} GB)")
         del model
+
+
+def cmd_quantize(args):
+    """Step 66: 4-bit weights (Step 62's weighted search, calibrated on the repo's docs) saved next to the model."""
+    import time
+
+    import torch
+    from . import q4file
+    from .engine import DTYPES
+    from .model import Transformer
+    from .quantize4 import calibration_ids
+    from .tokenizer import Tokenizer
+    t0 = time.time()
+    model = Transformer.load(args.model, dtype=DTYPES[args.dtype], device=args.device, max_seq=args.window,
+                             kv_cache_mb=256)
+    ids = calibration_ids(Tokenizer(args.model), args.calib_tokens) if args.method != "rtn" else None
+    print(f"quantizing {Path(args.model).name} on {args.device}: method {args.method}, groups of {args.group}, "
+          f"lm_head {'4-bit' if args.lm_head else 'kept'}, {len(ids or [])} calibration tokens ...", file=sys.stderr)
+    model.to_4bit(args.group, lm_head=args.lm_head, method=args.method, calib_ids=ids)
+    path = q4file.save(model, args.model, args.out, calib_tokens=len(ids or []))
+    print(f"wrote {path} ({path.stat().st_size / 1e6:.0f} MB) in {time.time() - t0:.0f} s", file=sys.stderr)
+    if args.device == "cuda":
+        torch.cuda.empty_cache()
 
 
 def main(argv=None):
@@ -236,6 +261,19 @@ def main(argv=None):
                    help="comma list of user counts, e.g. 1,2,4,8: decode throughput when batched")
     p.set_defaults(func=cmd_bench)
 
+    p = sub.add_parser("quantize", help="make 4-bit weights for --quant q4 (Step 66)")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--device", default="cpu", help="cpu or cuda (much faster)")
+    p.add_argument("--dtype", default="float32", help="activations during calibration")
+    p.add_argument("--method", default="search_w", choices=["rtn", "search", "search_w"])
+    p.add_argument("--group", type=int, default=32)
+    p.add_argument("--lm-head", action=argparse.BooleanOptionalAction, default=True,
+                   help="the output layer in 4 bits too (Step 65: +0.6%% perplexity, 2.3x bf16 speed for one user)")
+    p.add_argument("--calib-tokens", type=int, default=16384)
+    p.add_argument("--window", type=int, default=512)
+    p.add_argument("--out", default=None, help="default: ember-q4.safetensors in the model directory")
+    p.set_defaults(func=cmd_quantize)
+
     p = sub.add_parser("ppl", help="perplexity on a text file (accuracy check)")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--text", default=str(ROOT / "data/eval.txt"))
@@ -244,6 +282,7 @@ def main(argv=None):
     p.add_argument("--prefill", default="auto", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--window", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=8192)
+    p.add_argument("--device", default="cpu")
     p.set_defaults(func=cmd_ppl)
 
     args = ap.parse_args(argv)

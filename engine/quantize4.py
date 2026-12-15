@@ -138,8 +138,10 @@ class HessianRecorder:
 
     takes_bias = True
 
-    def __init__(self, w: torch.Tensor, full: bool = True):
-        self.w, self.full = w, full
+    def __init__(self, w: torch.Tensor, full: bool = True, output: bool = True):
+        """output=False: return an empty [..., 0] result instead of doing the matmul (lm_head during calibration:
+        all positions' logits are never needed, only lm_head's inputs)."""
+        self.w, self.full, self.output = w, full, output
         K = w.shape[1]
         self.H = torch.zeros((K, K) if full else (K,), dtype=torch.float32, device=w.device)
         self.n = 0
@@ -151,6 +153,8 @@ class HessianRecorder:
         else:
             self.H.add_((xf * xf).sum(0))
         self.n += xf.shape[0]
+        if not self.output:
+            return x.new_zeros(*x.shape[:-1], 0)
         return F.linear(x, self.w, b)
 
     def mean(self) -> torch.Tensor:
@@ -163,22 +167,28 @@ NAMES = ("wqkv", "wo", "w_gate_up", "w_down")
 
 
 @torch.inference_mode()
-def calibrate(model, ids: list[int], window: int = 512, full: bool = True) -> dict:
+def calibrate(model, ids: list[int], window: int = 512, full: bool = True, lm_head: bool = False) -> dict:
     """Mean x^T x (full) or mean x^2 per input (not full) of every layer matrix's inputs, over `ids` in windows.
-    Returns {(layer, name): H [K, K] or [K]}."""
+    Returns {(layer, name): H [K, K] or [K]}; with lm_head also {"lm_head": [K]} (Step 65: its inputs at every
+    position, so the forward pass runs lm_head on all positions, without computing the logits)."""
     recs = {}
     for i, L in enumerate(model.layers):
         for n in NAMES:
             recs[i, n] = HessianRecorder(getattr(L, n), full)
             setattr(L, n, recs[i, n])
+    head = model.lm_head
+    if lm_head:
+        recs["lm_head"] = model.lm_head = HessianRecorder(head, full=False, output=False)
     try:
         for s in range(0, len(ids), window):
             chunk = torch.tensor(ids[s:s + window])
             if len(chunk) > 1:
-                model.forward(chunk, model.new_cache(len(chunk)), 0)
+                model.forward(chunk, model.new_cache(len(chunk)), 0, all_logits=lm_head)
     finally:
-        for (i, n), r in recs.items():
-            setattr(model.layers[i], n, r.w)
+        for k, r in recs.items():
+            if k != "lm_head":
+                setattr(model.layers[k[0]], k[1], r.w)
+        model.lm_head = head
     return {k: r.mean() for k, r in recs.items()}
 
 

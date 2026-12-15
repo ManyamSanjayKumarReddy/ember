@@ -446,6 +446,11 @@ class Transformer:
         def opt(name: str) -> torch.Tensor | None:
             return weights.pop(name, None)
 
+        def fused(key: str, names: list[str]):
+            if key in weights:          # already fused (4-bit weights from a file, Step 66)
+                return weights.pop(key)
+            return fuse([w(n) for n in names])
+
         self.embed = w("model.embed_tokens.weight")                 # [V, d]
         self.layers: list[LayerWeights] = []
         for i in range(cfg.n_layers):
@@ -454,13 +459,13 @@ class Transformer:
             biases = [opt(a + n + "_proj.bias") for n in "qkv"]
             self.layers.append(LayerWeights(
                 attn_norm=w(p + "input_layernorm.weight"),
-                wqkv=fuse([w(a + "q_proj.weight"), w(a + "k_proj.weight"), w(a + "v_proj.weight")]),
+                wqkv=fused(p + "wqkv", [a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"]),
                 bqkv=torch.cat(biases) if biases[0] is not None else None,
                 wo=w(a + "o_proj.weight"),
                 q_norm=opt(a + "q_norm.weight"),
                 k_norm=opt(a + "k_norm.weight"),
                 mlp_norm=w(p + "post_attention_layernorm.weight"),
-                w_gate_up=fuse([w(p + "mlp.gate_proj.weight"), w(p + "mlp.up_proj.weight")]),
+                w_gate_up=fused(p + "w_gate_up", [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"]),
                 w_down=w(p + "mlp.down_proj.weight"),
             ))
         self.final_norm = w("model.norm.weight")
@@ -481,20 +486,40 @@ class Transformer:
     def load(cls, model_dir: str | Path, dtype: torch.dtype = torch.float32,
              max_seq: int = 4096, quant: str = "auto", prefill: str = "auto",
              repack: bool = True, kv_cache_mb: int = 2048,
-             device: str = "cpu") -> "Transformer":
+             device: str = "cpu", q4_file: str | Path | None = None) -> "Transformer":
         """quant: "none" (float), "int8" (ours), "gguf" (a .gguf file's packed formats), or "auto":
         gguf for .gguf files, none otherwise. repack: GGUF Q4_K matrices are rearranged at load time
         for the faster kernel (Step 49); False keeps the file's layout (for comparisons).
         device: "cpu", or "cuda" for the PyTorch-on-GPU reference path (Step 55; float weights only,
-        so a .gguf file is unpacked: use quant="none")."""
+        so a .gguf file is unpacked: use quant="none").
+        quant="q4" (Step 66): the 4-bit matrices from `q4_file` (default: ember-q4.safetensors in the model
+        directory, made by `python -m engine quantize`); those matrices are never loaded in full precision. Meant
+        for cuda; on the CPU they run through a slow reference path."""
         model_dir = Path(model_dir)
         device = torch.device(device)
         if device.type != "cpu":
             if quant == "auto":
                 quant = "none"
-            if quant != "none":
-                raise ValueError(f"quant={quant!r} runs on the CPU only; on {device} use quant='none'")
+            if quant not in ("none", "q4"):
+                raise ValueError(f"quant={quant!r} runs on the CPU only; on {device} use quant='none' or 'q4'")
         weights: dict[str, torch.Tensor] = {}
+        q4, q4_meta, skip = {}, {}, set()
+        if quant == "q4":
+            if model_dir.suffix == ".gguf":
+                raise ValueError("quant='q4' needs a Hugging Face model directory, not a .gguf file")
+            from . import q4file
+            q4, q4_meta = q4file.load(q4_file or q4file.default_path(model_dir), model_dir, device, dtype)
+            # names in the model's files that the 4-bit file replaces
+            for name in q4:
+                if name == "lm_head":
+                    skip.add("lm_head.weight")
+                    continue
+                _, i, m = name.split(".")
+                p = f"model.layers.{i}."
+                skip.update({"wqkv": [p + f"self_attn.{x}_proj.weight" for x in "qkv"],
+                             "wo": [p + "self_attn.o_proj.weight"],
+                             "w_gate_up": [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"],
+                             "w_down": [p + "mlp.down_proj.weight"]}[m])
 
         def add(name: str, t: torch.Tensor) -> None:
             if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight")):
@@ -562,11 +587,21 @@ class Transformer:
                 # so we never hold both the bf16 and float32 copy of the whole model.
                 with safe_open(model_dir / fname, framework="pt") as f:
                     for name in f.keys():
-                        add(name, f.get_tensor(name))
+                        if name not in skip:
+                            add(name, f.get_tensor(name))
+            for name, qw in q4.items():     # Step 66: under the names Transformer() looks for
+                if name == "lm_head":
+                    weights["lm_head.weight"] = qw
+                else:
+                    _, i, m = name.split(".")
+                    p = f"model.layers.{i}."
+                    weights[{"wqkv": p + "wqkv", "wo": p + "self_attn.o_proj.weight", "w_gate_up": p + "w_gate_up",
+                             "w_down": p + "mlp.down_proj.weight"}[m]] = qw
         max_seq = min(max_seq, cfg.max_position_embeddings)
         model = cls(cfg, weights, max_seq, dtype)
         model.kv_cache_mb = kv_cache_mb
         model.quant = quant
+        model.q4_meta = q4_meta
         model.prefill = model.set_prefill(prefill)
         return model
 
@@ -706,7 +741,8 @@ class Transformer:
     def to_4bit(self, group: int = 32, lm_head: bool = False, method: str = "search_w",
                 calib_ids: list[int] | None = None, groups: dict[str, int] | None = None) -> "Transformer":
         """Step 61-62: the layers' matrices (and lm_head if asked) to 4 bits in groups of `group` weights, each with
-        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is.
+        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is (with tied embeddings lm_head
+        becomes a separate 4-bit copy).
         method: how the 4-bit values are chosen (engine/quantize4.py): rtn | search | search_w | gptq | gptq_search;
         the last three need calib_ids (calibration text, e.g. quantize4.calibration_ids(tokenizer)). Default
         search_w: Step 62's choice, +4.7% perplexity on Qwen2.5-1.5B (round-to-nearest: +11.8%); it needs only each
@@ -718,15 +754,17 @@ class Transformer:
         if method in ("search_w", "gptq", "gptq_search"):
             if not calib_ids:
                 raise ValueError(f"method {method!r} needs calibration tokens (calib_ids)")
-            Hs = calibrate(self, calib_ids, full=method.startswith("gptq"))
+            Hs = calibrate(self, calib_ids, full=method.startswith("gptq"), lm_head=lm_head)
         groups = groups or {}
         for i, L in enumerate(self.layers):
             for name in NAMES:
                 w = getattr(L, name)
                 setattr(L, name, Q4Weight(w, groups.get(name, group), method, Hs.pop((i, name), None)))
                 del w
-        if lm_head:
-            self.lm_head = Q4Weight(self.lm_head, group, "rtn" if method == "rtn" else "search")
+        if lm_head:     # Step 65: weighted by its inputs' mean squares when calibrated (a separate copy if tied)
+            H = Hs.pop("lm_head", None)
+            self.lm_head = Q4Weight(self.lm_head, group, "search_w" if H is not None else
+                                    "rtn" if method == "rtn" else "search", H)
         self._graphs = None                   # graphs recorded before would replay the old weights
         if self.device.type == "cuda":
             torch.cuda.empty_cache()

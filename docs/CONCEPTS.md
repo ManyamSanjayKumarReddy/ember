@@ -909,6 +909,26 @@ Units in each SM that multiply small matrices (e.g. 16×16 by 16×16 in bf16) in
 than ordinary multiply-adds. Triton uses them through `tl.dot`. A matrix-vector product (one row) cannot use them
 well; several users' rows, or a prompt's tokens, can (Step 63).
 
+### Unpack once, then a library matmul
+For many rows (a prompt, a big batch) a matmul is limited by arithmetic, not by reading the weights, and a 4-bit
+kernel that unpacks each tile of weights for every tile of rows repeats that work many times. Unpacking the whole
+matrix once into a bf16 *scratch buffer* (memory kept and reused, here one per matrix shape) and calling the library's
+matmul (cuBLAS) costs one extra write and read of the matrix but runs the arithmetic at full speed. For few rows the
+fused kernel wins (it reads only 4 bits per weight); engines switch between the two by the number of rows (Step 64b).
+The size of the matrix matters too: if the unpacked copy fits in the L2 cache, it is written to and read back from
+the cache, almost for free (Step 64c: from 32 rows for such matrices, from 256 for bigger ones).
+
+### Tied embeddings
+Some models use one matrix for both ends: the embedding (token id → vector, reading one row per token) and the output
+layer, lm_head (vector → a score for every token, reading the whole matrix every step). Qwen2.5-1.5B and SmolLM2 do.
+Quantizing the output layer then means keeping two copies: the embedding as it was, lm_head in 4 bits (Step 65).
+
+### Quantized checkpoint file
+Quantizing takes time (calibration and a search per group), so engines do it once and save the result: the packed
+integers, scales and minimums, plus metadata saying how they were made (group size, method) and for which model.
+Loading it skips both the work and the full-precision copy. GGUF files are one such format; ours is a safetensors file
+next to the model (Step 66).
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.
