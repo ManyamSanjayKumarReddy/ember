@@ -703,15 +703,30 @@ class Transformer:
         return (self.gemv != "off" and isinstance(self.lm_head, ok) and isinstance(self.layers[0].w_down, ok)
                 and (self.gemv == "on" or self.device.type == "cuda"))
 
-    def to_4bit(self, group: int = 32, lm_head: bool = False) -> "Transformer":
-        """Step 61: the layers' matrices (and lm_head if asked) to 4 bits in groups of `group` weights, each with
-        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is."""
+    def to_4bit(self, group: int = 32, lm_head: bool = False, method: str = "search_w",
+                calib_ids: list[int] | None = None, groups: dict[str, int] | None = None) -> "Transformer":
+        """Step 61-62: the layers' matrices (and lm_head if asked) to 4 bits in groups of `group` weights, each with
+        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is.
+        method: how the 4-bit values are chosen (engine/quantize4.py): rtn | search | search_w | gptq | gptq_search;
+        the last three need calib_ids (calibration text, e.g. quantize4.calibration_ids(tokenizer)). Default
+        search_w: Step 62's choice, +4.7% perplexity on Qwen2.5-1.5B (round-to-nearest: +11.8%); it needs only each
+        input's mean square. The gptq methods hold every matrix's full x^T x at once (~10 GB for Qwen2.5-1.5B).
+        groups: a different group size for some matrices, e.g. {"w_down": 16}."""
         from .gpu_q4 import Q4Weight
-        for L in self.layers:
-            for name in ("wqkv", "wo", "w_gate_up", "w_down"):
-                setattr(L, name, Q4Weight(getattr(L, name), group))
+        from .quantize4 import NAMES, calibrate
+        Hs = {}
+        if method in ("search_w", "gptq", "gptq_search"):
+            if not calib_ids:
+                raise ValueError(f"method {method!r} needs calibration tokens (calib_ids)")
+            Hs = calibrate(self, calib_ids, full=method.startswith("gptq"))
+        groups = groups or {}
+        for i, L in enumerate(self.layers):
+            for name in NAMES:
+                w = getattr(L, name)
+                setattr(L, name, Q4Weight(w, groups.get(name, group), method, Hs.pop((i, name), None)))
+                del w
         if lm_head:
-            self.lm_head = Q4Weight(self.lm_head, group)
+            self.lm_head = Q4Weight(self.lm_head, group, "rtn" if method == "rtn" else "search")
         self._graphs = None                   # graphs recorded before would replay the old weights
         if self.device.type == "cuda":
             torch.cuda.empty_cache()

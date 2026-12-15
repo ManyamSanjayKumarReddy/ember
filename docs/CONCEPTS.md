@@ -892,6 +892,23 @@ stored as an integer q from 0 to 15 (4 bits) with w ≈ q·s + m; s = (max − m
 more bytes for the scales (G = 32 with fp16 s and m: 4 + 32/32 = 5 bits per weight). In a dot product with x, a group
 contributes s·Σ(q·x) + m·Σx, so the kernel never needs to rebuild the weights.
 
+### Calibration data; activation-aware rounding
+Some quantizers look at real inputs: a few thousand tokens of *calibration text* are run through the model and the
+inputs of every matrix are measured. A weight that multiplies large inputs must be rounded more carefully: weighting
+each column's rounding error by the mean square of its input (Step 62, "weighted search") cut Qwen2.5-1.5B's 4-bit
+loss from +11.8% to +4.7% perplexity. The calibration text must never be the evaluation text.
+
+### GPTQ (error feedback)
+Quantizes a matrix one column at a time and moves each column's rounding error onto the columns not yet quantized,
+in the way that cancels it best for the calibration inputs (it uses their x^T x and its inverse). Very good on inputs
+like the calibration text; with too little or unrepresentative text it *overfits* (Step 62: worse than plain rounding
+on held-out text).
+
+### Tensor cores and tl.dot
+Units in each SM that multiply small matrices (e.g. 16×16 by 16×16 in bf16) in one instruction, many times faster
+than ordinary multiply-adds. Triton uses them through `tl.dot`. A matrix-vector product (one row) cannot use them
+well; several users' rows, or a prompt's tokens, can (Step 63).
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.

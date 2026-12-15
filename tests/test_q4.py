@@ -86,7 +86,7 @@ def test_model_step():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
     from engine.model import Transformer
-    m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV).to_4bit(32)
+    m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV).to_4bit(32, method="rtn")
     ref = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     for L4, L in zip(m.layers, ref.layers):        # the reference runs the same weights, dequantized
         for name in ("wqkv", "wo", "w_gate_up", "w_down"):

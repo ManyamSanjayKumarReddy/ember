@@ -32,20 +32,22 @@ class Q4Weight:
 
     takes_bias = True      # engine.quant.linear passes the bias in (fused into the kernel)
 
-    def __init__(self, w: torch.Tensor, group: int = 32):
+    def __init__(self, w: torch.Tensor, group: int = 32, method: str = "rtn", H: torch.Tensor | None = None,
+                 damp: float = 0.1):
+        """method: how q, s, m are chosen (engine/quantize4.py, Step 62): rtn | search | search_w | gptq |
+        gptq_search. H: mean x^T x of this matrix's inputs on calibration text (search_w uses its diagonal)."""
+        from .quantize4 import quantize
         N, K = w.shape
         if K % group or group % 2:
             raise ValueError(f"K={K} must be a multiple of the (even) group size {group}")
-        self.shape, self.group, self.dtype = (N, K), group, w.dtype
-        g = w.float().reshape(N, K // group, group)
-        lo, hi = g.amin(-1), g.amax(-1)
-        scale = ((hi - lo) / 15).half()
-        scale = torch.where(scale == 0, torch.ones_like(scale), scale)    # a constant group: q = 0, w = m
-        mn = lo.half()
-        q = torch.round((g - mn.float()[..., None]) / scale.float()[..., None]).clamp_(0, 15)
-        q = q.to(torch.uint8).reshape(N, K)
+        self.shape, self.group, self.dtype, self.method = (N, K), group, w.dtype, method
+        imp = None
+        if H is not None and method == "search_w":
+            imp = H if H.dim() == 1 else torch.diag(H)       # only the inputs' mean squares are used
+        q, self.scale, self.min = quantize(w, group, method, imp=imp, H=H, damp=damp)
+        q = q.clone()
         self.q = (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
-        self.scale, self.min = scale.contiguous(), mn.contiguous()
+        self.scale, self.min = self.scale.clone().contiguous(), self.min.clone().contiguous()
 
     @property
     def nbytes(self) -> int:

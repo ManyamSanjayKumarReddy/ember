@@ -1,0 +1,190 @@
+"""Choosing the 4-bit weights (BUILD_LOG Step 62). The format and kernel are engine/gpu_q4.py's; this file only
+decides q (0..15), the fp16 scale s and the fp16 minimum m of every group of G weights along a row.
+
+- rtn:      s = (max - min) / 15, m = min, q rounded (Step 61)
+- search:   per group, try narrower ranges, and alternate "round q" / "least-squares s, m for these q"; keep the
+            lowest (optionally weighted) squared error
+- gptq:     columns one at a time; each column's rounding error is pushed onto the columns not yet done, using
+            H = sum of x^T x over calibration inputs (Frantar et al., 2022). Group s, m chosen at a group's first
+            column from the corrected weights, by rtn or by the weighted search.
+
+All work in float32 on the weights' device. Returns (q uint8 [N, K], s fp16 [N, K/G], m fp16 [N, K/G]).
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+
+def _fp16_params(s: torch.Tensor, m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    s16 = s.half()
+    s16 = torch.where((s16 == 0) | ~torch.isfinite(s16), torch.ones_like(s16), s16)
+    return s16, m.half()
+
+
+def _round(g: torch.Tensor, s16: torch.Tensor, m16: torch.Tensor) -> torch.Tensor:
+    return torch.round((g - m16.float()[..., None]) / s16.float()[..., None]).clamp_(0, 15)
+
+
+def params_rtn(g: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """g: [..., G] groups. Scale and minimum from the range."""
+    lo, hi = g.amin(-1), g.amax(-1)
+    return _fp16_params((hi - lo) / 15, lo)
+
+
+def params_search(g: torch.Tensor, imp: torch.Tensor | None = None, shrinks=(1.0, 0.95, 0.9, 0.85, 0.8, 0.75),
+                  iters: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+    """g: [..., G]; imp: importance of each position, broadcastable to g (None: all 1). Minimises
+    sum imp * (g - (q s + m))^2 over a few starting ranges, each refined by alternating rounding and a weighted
+    least-squares fit of s and m."""
+    imp = torch.ones_like(g) if imp is None else imp.expand_as(g)
+    lo, hi = g.amin(-1), g.amax(-1)
+    best_s, best_m = params_rtn(g)
+    best_err = (imp * (g - (_round(g, best_s, best_m) * best_s.float()[..., None]
+                            + best_m.float()[..., None])) ** 2).sum(-1)
+    C, E = imp.sum(-1), (imp * g).sum(-1)
+    for f in shrinks:
+        rng = (hi - lo) * f
+        s, m = rng / 15, lo + (hi - lo - rng) / 2
+        for _ in range(iters):
+            s16, m16 = _fp16_params(s, m)
+            q = _round(g, s16, m16)
+            A, B, D = (imp * q * q).sum(-1), (imp * q).sum(-1), (imp * q * g).sum(-1)
+            det = A * C - B * B
+            ok = det > 1e-12 * (A * C).clamp_min(1e-30)
+            s_new = (C * D - B * E) / torch.where(ok, det, torch.ones_like(det))
+            m_new = (A * E - B * D) / torch.where(ok, det, torch.ones_like(det))
+            ok &= s_new > 0
+            s, m = torch.where(ok, s_new, s), torch.where(ok, m_new, m)
+        s16, m16 = _fp16_params(s, m)
+        err = (imp * (g - (_round(g, s16, m16) * s16.float()[..., None] + m16.float()[..., None])) ** 2).sum(-1)
+        better = err < best_err
+        best_s, best_m = torch.where(better, s16, best_s), torch.where(better, m16, best_m)
+        best_err = torch.where(better, err, best_err)
+    return best_s, best_m
+
+
+@torch.inference_mode()
+def quantize(w: torch.Tensor, group: int, method: str = "rtn", imp: torch.Tensor | None = None,
+             H: torch.Tensor | None = None, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """w [N, K] -> (q uint8 [N, K], s fp16 [N, K/G], m fp16 [N, K/G]).
+    method: rtn | search | search_w (imp: [K] mean x^2) | gptq | gptq_search (H: [K, K] mean x^T x).
+    damp: GPTQ adds damp x mean(diag H) to H's diagonal (more: trusts the calibration inputs' correlations less)."""
+    N, K = w.shape
+    if method.startswith("gptq"):
+        if H is None:
+            raise ValueError("gptq needs H")
+        return _gptq(w.float(), H, group, search=method == "gptq_search", damp=damp)
+    g = w.float().reshape(N, K // group, group)
+    if method == "rtn":
+        s, m = params_rtn(g)
+    elif method == "search":
+        s, m = params_search(g)
+    elif method == "search_w":
+        if imp is None:
+            raise ValueError("search_w needs imp")
+        s, m = params_search(g, imp.float().reshape(1, K // group, group))
+    else:
+        raise ValueError(f"unknown method {method!r}")
+    return _round(g, s, m).to(torch.uint8).reshape(N, K), s, m
+
+
+@torch.inference_mode()
+def _gptq(W: torch.Tensor, H: torch.Tensor, group: int, search: bool, block: int = 128,
+          damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, K = W.shape
+    W = W.clone()
+    H = H.float().clone()
+    dead = torch.diag(H) == 0
+    H[dead, dead] = 1
+    W[:, dead] = 0
+    imp_all = torch.diag(H).clone()
+    H += damp * torch.mean(torch.diag(H)) * torch.eye(K, device=H.device)
+    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True)
+    Q = torch.zeros(N, K, dtype=torch.uint8, device=W.device)
+    S = torch.zeros(N, K // group, dtype=torch.float16, device=W.device)
+    M = torch.zeros_like(S)
+    if block % group:
+        raise ValueError("the block must be a multiple of the group")
+    for i1 in range(0, K, block):
+        i2 = min(i1 + block, K)
+        W1 = W[:, i1:i2].clone()
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = Hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            col = i1 + i
+            if col % group == 0:
+                g = W1[:, i:i + group].unsqueeze(1)                               # [N, 1, G]
+                if search:
+                    s16, m16 = params_search(g, imp_all[col:col + group].reshape(1, 1, group))
+                else:
+                    s16, m16 = params_rtn(g)
+                S[:, col // group], M[:, col // group] = s16[:, 0], m16[:, 0]
+                sf, mf = s16[:, 0].float(), m16[:, 0].float()
+            w = W1[:, i]
+            q = torch.round((w - mf) / sf).clamp_(0, 15)
+            Q[:, col] = q.to(torch.uint8)
+            err = (w - (q * sf + mf)) / Hinv1[i, i]
+            W1[:, i:] -= err[:, None] * Hinv1[i, i:][None, :]
+            Err1[:, i] = err
+        W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
+    return Q, S, M
+
+
+class HessianRecorder:
+    """Stands in for a weight matrix during calibration: does the matmul and adds up its inputs' x^T x (full=True,
+    for GPTQ) or only their squares, the diagonal (full=False: all search_w needs, K numbers instead of K^2)."""
+
+    takes_bias = True
+
+    def __init__(self, w: torch.Tensor, full: bool = True):
+        self.w, self.full = w, full
+        K = w.shape[1]
+        self.H = torch.zeros((K, K) if full else (K,), dtype=torch.float32, device=w.device)
+        self.n = 0
+
+    def __call__(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+        xf = x.reshape(-1, x.shape[-1]).float()
+        if self.full:
+            self.H.addmm_(xf.t(), xf)
+        else:
+            self.H.add_((xf * xf).sum(0))
+        self.n += xf.shape[0]
+        return F.linear(x, self.w, b)
+
+    def mean(self) -> torch.Tensor:
+        """In place: the full H of all Qwen2.5-1.5B's matrices is ~10 GB, a copy would not fit next to the model.
+        Without full: the diagonal as a [K, K] diagonal-only matrix is not built; returns the [K] vector."""
+        return self.H.div_(max(self.n, 1))
+
+
+NAMES = ("wqkv", "wo", "w_gate_up", "w_down")
+
+
+@torch.inference_mode()
+def calibrate(model, ids: list[int], window: int = 512, full: bool = True) -> dict:
+    """Mean x^T x (full) or mean x^2 per input (not full) of every layer matrix's inputs, over `ids` in windows.
+    Returns {(layer, name): H [K, K] or [K]}."""
+    recs = {}
+    for i, L in enumerate(model.layers):
+        for n in NAMES:
+            recs[i, n] = HessianRecorder(getattr(L, n), full)
+            setattr(L, n, recs[i, n])
+    try:
+        for s in range(0, len(ids), window):
+            chunk = torch.tensor(ids[s:s + window])
+            if len(chunk) > 1:
+                model.forward(chunk, model.new_cache(len(chunk)), 0)
+    finally:
+        for (i, n), r in recs.items():
+            setattr(model.layers[i], n, r.w)
+    return {k: r.mean() for k, r in recs.items()}
+
+
+def calibration_ids(tokenizer, n: int = 16384) -> list[int]:
+    """Step 62's calibration text: the repo's own docs (CONCEPTS.md + BUILD_LOG.md), never the eval text."""
+    from pathlib import Path
+    docs = Path(__file__).resolve().parent.parent / "docs"
+    text = (docs / "CONCEPTS.md").read_text() + (docs / "BUILD_LOG.md").read_text()
+    return tokenizer.encode(text, add_special_tokens=False)[:n]
