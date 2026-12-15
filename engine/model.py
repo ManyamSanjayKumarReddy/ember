@@ -349,7 +349,13 @@ class DecodeGraphs:
         self.spare = self.pool.alloc()                       # never released
         self.W = BlockPool.blocks_for(model.max_seq)
         self.record = model.device.type == "cuda"
-        self.runs: dict[int, tuple] = {}                     # n -> (host buf, device buf, logits, graph)
+        self._variants: dict[bool, dict[int, tuple]] = {}
+
+    @property
+    def runs(self) -> dict[int, tuple]:
+        """n -> (host buf, device buf, logits, graph), for the step as the model is set now: a graph replays
+        what it recorded, so the fused (Step 59) and unfused steps are recorded separately."""
+        return self._variants.setdefault(self.model._use_fused(), {})
 
     @staticmethod
     def size_for(B: int) -> int | None:
@@ -674,6 +680,16 @@ class Transformer:
             g = self._graphs = DecodeGraphs(self)
         return g
 
+    # Step 59: the decode step's small ops (norms + residual adds, RoPE + KV writes, SiLU x up) as three
+    # fused Triton kernels. "auto": on CUDA; "on": also on the CPU (Triton's interpreter, for tests).
+    fused_ops = "auto"
+
+    def _use_fused(self) -> bool:
+        if self.fused_ops == "off" or self.layers[0].q_norm is not None:
+            return False
+        from .gpu_fused import supported
+        return supported(self.cfg) and (self.fused_ops == "on" or self.device.type == "cuda")
+
     def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
         """One decode step for n users whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU
         work, no reads back to the host, so it can be recorded as a CUDA graph. Returns logits [n, V]."""
@@ -683,11 +699,33 @@ class Transformer:
         cos, sin = self.rope_cos[positions], self.rope_sin[positions]
         x = self.embed[tokens].to(self.dtype)
         eps = self.cfg.rms_norm_eps
+        if self._use_fused():
+            return self._decode_layers_fused(x, cos, sin, meta)
         ones = [1] * n
         for i, L in enumerate(self.layers):
             x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
         return linear(rms_norm(x, self.final_norm, eps), self.lm_head)
+
+    def _decode_layers_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                             meta: "DecodeMeta") -> torch.Tensor:
+        """The layers of `_decode_step` with fused small ops (Step 59): per layer 4 matmuls, the attention
+        kernel and 4 fused kernels. The residual add after attention is done by the MLP's norm kernel, the
+        one after the MLP by the next layer's attention norm (or the final norm)."""
+        from .gpu_attention import paged_decode_attention
+        from .gpu_fused import add_rms_norm, rope_kv_write, silu_mul
+        cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
+        n, H, KVH, D = x.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        x, h = add_rms_norm(x, None, self.layers[0].attn_norm, eps)
+        for i, L in enumerate(self.layers):
+            q = rope_kv_write(linear(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
+                              meta.write_block, meta.write_slot, H, KVH)
+            a = paged_decode_attention(q, pool.k, pool.v, i, meta.tables, meta.lens, D ** -0.5)
+            x, h = add_rms_norm(x, linear(a.reshape(n, H * D), L.wo), L.mlp_norm, eps)
+            m = linear(silu_mul(linear(h, L.w_gate_up)), L.w_down)
+            nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
+            x, h = add_rms_norm(x, m, nxt, eps)
+        return linear(h, self.lm_head)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
         if any(T != 1 for T in lens) or self.attention_kernel == "off":
