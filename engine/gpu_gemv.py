@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
+AUTOTUNE = os.environ.get("EMBER_AUTOTUNE", "1") != "0"     # 0: a fixed configuration (tests)
 
 CONFIGS = [triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=w, num_stages=3)
            for bn in (4, 8, 16, 32) for bk in (256, 512) for w in (4, 8)]
@@ -58,7 +59,7 @@ def gemv(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None) -> tor
     x = x.reshape(K).contiguous()
     y = torch.empty(1, N, dtype=w.dtype, device=w.device)
     bias = b if b is not None else w
-    if INTERPRET or w.device.type != "cuda":
+    if INTERPRET or w.device.type != "cuda" or not AUTOTUNE:
         _gemv[(triton.cdiv(N, 16),)](x, w, bias, y, N, K, HAS_BIAS=b is not None, BLOCK_N=16, BLOCK_K=256)
     else:
         global _gemv_tuned
