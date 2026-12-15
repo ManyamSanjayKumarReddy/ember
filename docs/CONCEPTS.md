@@ -842,6 +842,17 @@ A GPU feature that records a sequence of kernel launches once and replays it wit
 hundreds of small kernels; launching each separately costs a few microseconds of CPU time, which adds up to a large
 share of a fast decode step.
 
+How it is used (Step 57):
+- **Capture:** run the decode step once inside `torch.cuda.graph(g)`. Nothing is computed for real; every launch is
+  recorded, with the exact memory addresses it reads and writes.
+- **Replay:** `g.replay()` launches the whole recording at once. Same kernels, same addresses, same sizes.
+- **Static buffers:** because the addresses are baked in, the inputs (tokens, positions, block tables) must be written
+  *into the same tensors* before every replay (`buf.copy_(new)`), and the outputs are read from the same tensors after.
+- **Fixed shapes:** a graph is recorded for one batch size. Engines record a few sizes (1, 2, 4, 8, 16, ...) and pad
+  a batch up to the next one; the padding rows do harmless work in a spare block.
+- **No CPU waits inside:** anything that asks the GPU for a value (`.item()`, `.cpu()`, a Python `if` on a GPU
+  number) cannot be recorded; it has to happen before or after the replay.
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.

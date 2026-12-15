@@ -328,6 +328,86 @@ class DecodeMeta:
     write_slot: torch.Tensor    # int64 [B]: its slot in that block
 
 
+GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64)   # batch sizes recorded as CUDA graphs (Step 57)
+
+
+class DecodeGraphs:
+    """Decode steps on static buffers, replayed as CUDA graphs (BUILD_LOG Step 57).
+
+    A graph replays the exact kernels it recorded, on the exact memory it recorded, so every input
+    lives in one fixed int32 device buffer per batch size n, laid out as
+        tokens[n] | positions[n] | write block[n] | write slot[n] | lengths[n] | block tables[n, W]
+    and is refreshed with one copy before each replay. A batch of B users runs the smallest recorded
+    size n >= B; rows B..n-1 are padding that writes and reads only `spare`, one KV block reserved
+    from the pool for good. W covers the model's longest context; the kernel reads only as many
+    blocks as each length needs. On a CPU (tests) the same buffers run eagerly, without recording.
+    """
+
+    def __init__(self, model: "Transformer"):
+        self.model = model
+        self.pool = model.kv_pool()
+        self.spare = self.pool.alloc()                       # never released
+        self.W = BlockPool.blocks_for(model.max_seq)
+        self.record = model.device.type == "cuda"
+        self.runs: dict[int, tuple] = {}                     # n -> (host buf, device buf, logits, graph)
+
+    @staticmethod
+    def size_for(B: int) -> int | None:
+        return next((n for n in GRAPH_SIZES if n >= B), None)
+
+    def _fill(self, host: np.ndarray, n: int, seqs: list) -> None:
+        W, bs = self.W, BLOCK_SIZE
+        host[:] = 0
+        host[2 * n:3 * n] = self.spare                       # padding rows: the spare block, slot 0,
+        host[4 * n:5 * n] = 1                                # length 1
+        tables = host[5 * n:].reshape(n, W)
+        tables[:] = self.spare
+        for i, (tok, cache, start) in enumerate(seqs):
+            used = BlockPool.blocks_for(start + 1)
+            host[i] = int(tok[0])
+            host[n + i] = start
+            host[2 * n + i] = cache.blocks[start // bs]
+            host[3 * n + i] = start % bs
+            host[4 * n + i] = start + 1
+            tables[i, :used] = cache.blocks[:used]
+
+    def _setup(self, n: int) -> tuple:
+        m = self.model
+        host_t = torch.zeros(n * (5 + self.W), dtype=torch.int32, pin_memory=self.record)
+        host = host_t.numpy()
+        self._fill(host, n, [])                              # all padding: warm-up writes only the spare block
+        buf = host_t.to(m.device)
+        graph = None
+        if self.record:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):                    # compile Triton, create cuBLAS handles first
+                for _ in range(2):
+                    m._decode_step(buf, n, self.W)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                logits = m._decode_step(buf, n, self.W)
+        else:
+            logits = None
+        return host_t, buf, logits, graph
+
+    def run(self, seqs: list) -> torch.Tensor:
+        """One decode step for seqs (one new token each, caches prepared); float32 logits [B, V] on the host."""
+        B = len(seqs)
+        n = self.size_for(B)
+        if n not in self.runs:
+            self.runs[n] = self._setup(n)
+        host_t, buf, logits, graph = self.runs[n]
+        self._fill(host_t.numpy(), n, seqs)
+        buf.copy_(host_t, non_blocking=self.record)
+        if graph is not None:
+            graph.replay()
+        else:
+            logits = self.model._decode_step(buf, n, self.W)
+        return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
+
+
 # ----------------------------------------------------------------------------
 # Weights
 # ----------------------------------------------------------------------------
@@ -579,6 +659,36 @@ class Transformer:
     # for tests); "off": always the per-sequence PyTorch path below (the Step 55 reference).
     attention_kernel = "auto"
 
+    # Step 57: decode steps that use the kernel run as CUDA graphs. "auto": on CUDA; "on": also on the
+    # CPU, without recording (the static-buffer path, for tests); "off": the Step 56 path.
+    cuda_graphs = "auto"
+
+    def _use_graphs(self, n_seqs: int) -> bool:
+        if self.cuda_graphs == "off" or DecodeGraphs.size_for(n_seqs) is None:
+            return False
+        return self.cuda_graphs == "on" or self.device.type == "cuda"
+
+    def _decode_graphs(self) -> DecodeGraphs:
+        g = getattr(self, "_graphs", None)
+        if g is None or g.pool is not self.kv_pool():
+            g = self._graphs = DecodeGraphs(self)
+        return g
+
+    def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
+        """One decode step for n users whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU
+        work, no reads back to the host, so it can be recorded as a CUDA graph. Returns logits [n, V]."""
+        tokens, positions = buf[:n].long(), buf[n:2 * n].long()
+        meta = DecodeMeta(tables=buf[5 * n:].view(n, W), lens=buf[4 * n:5 * n],
+                          write_block=buf[2 * n:3 * n].long(), write_slot=buf[3 * n:4 * n].long())
+        cos, sin = self.rope_cos[positions], self.rope_sin[positions]
+        x = self.embed[tokens].to(self.dtype)
+        eps = self.cfg.rms_norm_eps
+        ones = [1] * n
+        for i, L in enumerate(self.layers):
+            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
+            x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        return linear(rms_norm(x, self.final_norm, eps), self.lm_head)
+
     def _use_attention_kernel(self, lens: list[int]) -> bool:
         if any(T != 1 for T in lens) or self.attention_kernel == "off":
             return False
@@ -629,7 +739,7 @@ class Transformer:
             # Step 56: one indexed write stores every user's new key/value in its block, then one
             # kernel does every user's attention, reading the pool through the block tables.
             from .gpu_attention import paged_decode_attention
-            pool = seqs[0][1].pool
+            pool = self.kv_pool()
             pool.k[meta.write_block, layer_idx, meta.write_slot] = k
             pool.v[meta.write_block, layer_idx, meta.write_slot] = v
             out = paged_decode_attention(q, pool.k, pool.v, layer_idx, meta.tables, meta.lens, D ** -0.5)
@@ -733,6 +843,13 @@ class Transformer:
             raise ValueError("one cache appears twice in the batch")
         for (_, cache, start), T in zip(seqs, lens):
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
+
+        if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(len(seqs)):
+            # Step 57: a decode step as one CUDA graph replay (inputs copied in, logits copied out).
+            logits = self._decode_graphs().run(seqs)
+            for (_, cache, start), T in zip(seqs, lens):
+                cache.length = start + T
+            return logits
 
         tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
         tokens = tokens.to(self.device)

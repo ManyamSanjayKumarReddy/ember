@@ -1,0 +1,87 @@
+"""Step 57: decode steps on static, padded buffers (replayed as CUDA graphs on a GPU).
+
+The graph path must give the same logits as the Step 56 path (kernel, no graph) and the Step 55
+path (per-user PyTorch), for batch sizes that are and are not recorded sizes (3 -> 4, 5 -> 8), while
+users cross block boundaries, with copy-on-write of shared blocks, and without the padding rows
+touching any real user's blocks.
+
+On a machine with a GPU the graphs are really recorded and replayed; on the laptop the same static
+buffers run eagerly with the kernel in Triton's interpreter (exact, slow).
+
+Run:  python tests/test_cuda_graphs.py
+"""
+import os
+import sys
+from pathlib import Path
+
+import torch
+
+if not torch.cuda.is_available():
+    os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernel is defined
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from engine.model import DecodeGraphs, Transformer  # noqa: E402
+
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+PATH = ROOT / "models/SmolLM2-135M-Instruct"
+
+
+def run(m, n_users, steps):
+    """n_users decode `steps` tokens three ways from the same prompts; returns the worst logit diffs."""
+    prompts = [list(range(10 + u, 10 + u + n)) for u, n in enumerate((5, 16, 23, 1, 31, 9, 14)[:n_users])]
+    sets = {"graph": [], "kernel": [], "torch": []}
+    nxt = []
+    for p in prompts:
+        c = m.new_cache()
+        nxt.append(int(m.forward(torch.tensor(p), c, 0)[0].argmax()))
+        sets["graph"].append(c)
+        sets["kernel"].append(c.copy_prefix(len(p), m.max_seq))   # shares the blocks: copy-on-write
+        sets["torch"].append(c.copy_prefix(len(p), m.max_seq))
+    modes = {"graph": ("on", "on"), "kernel": ("on", "off"), "torch": ("off", "off")}
+    pos, worst = [len(p) for p in prompts], {"kernel": 0.0, "torch": 0.0}
+    for _ in range(steps):
+        out = {}
+        for name, (kernel, graphs) in modes.items():
+            m.attention_kernel, m.cuda_graphs = kernel, graphs
+            out[name] = m.forward_batch([(torch.tensor([t]), c, s) for t, c, s in zip(nxt, sets[name], pos)])
+        for ref in ("kernel", "torch"):
+            worst[ref] = max(worst[ref], (out["graph"] - out[ref]).abs().max().item())
+            assert (out["graph"].argmax(-1) == out[ref].argmax(-1)).all(), ref
+        nxt, pos = [int(x) for x in out["torch"].argmax(-1)], [s + 1 for s in pos]
+    m.attention_kernel, m.cuda_graphs = "auto", "auto"
+    for name in sets:
+        for c, s in zip(sets[name], pos):
+            assert c.length == s
+    return worst
+
+
+def test_graph_path_matches():
+    if not PATH.exists():
+        print("  skipped: no SmolLM2-135M-Instruct")
+        return
+    m = Transformer.load(PATH, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
+    steps = 20 if DEV == "cuda" else 10        # from 23 and 31: crosses the block boundary at 32
+    for n in (1, 3, 5):
+        worst = run(m, n, steps)
+        print(f"  {n} users (recorded size {DecodeGraphs.size_for(n)}) x {steps} steps: max |logit diff| "
+              f"vs kernel {worst['kernel']:.2e}, vs PyTorch {worst['torch']:.2e} (bar 1e-3), same tokens")
+        assert max(worst.values()) < 1e-3
+    g = m._decode_graphs()
+    assert sorted(g.runs) == [1, 4, 8], sorted(g.runs)
+    assert all(r[3] is not None for r in g.runs.values()) == (DEV == "cuda")
+    # The spare block is held by the graphs for good and by nobody else.
+    assert m.kv_pool().refs[g.spare] == 1
+
+
+def test_sizes():
+    assert [DecodeGraphs.size_for(b) for b in (1, 2, 3, 5, 16, 17, 64)] == [1, 2, 4, 8, 16, 32, 64]
+    assert DecodeGraphs.size_for(65) is None
+
+
+if __name__ == "__main__":
+    print(f"device: {DEV}{' (Triton interpreter, no recording)' if DEV == 'cpu' else ''}")
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            print(f"--- {name}")
+            fn()
+    print("OK")
