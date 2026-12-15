@@ -698,9 +698,24 @@ class Transformer:
     gemv_skip: frozenset = frozenset()
 
     def _use_gemv(self) -> bool:
-        return (self.gemv != "off" and isinstance(self.lm_head, torch.Tensor)
-                and isinstance(self.layers[0].w_down, torch.Tensor)
+        from .gpu_q4 import Q4Weight
+        ok = (torch.Tensor, Q4Weight)
+        return (self.gemv != "off" and isinstance(self.lm_head, ok) and isinstance(self.layers[0].w_down, ok)
                 and (self.gemv == "on" or self.device.type == "cuda"))
+
+    def to_4bit(self, group: int = 32, lm_head: bool = False) -> "Transformer":
+        """Step 61: the layers' matrices (and lm_head if asked) to 4 bits in groups of `group` weights, each with
+        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is."""
+        from .gpu_q4 import Q4Weight
+        for L in self.layers:
+            for name in ("wqkv", "wo", "w_gate_up", "w_down"):
+                setattr(L, name, Q4Weight(getattr(L, name), group))
+        if lm_head:
+            self.lm_head = Q4Weight(self.lm_head, group)
+        self._graphs = None                   # graphs recorded before would replay the old weights
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        return self
 
     def _step_variant(self) -> tuple:
         gemv = self._use_gemv()
@@ -733,11 +748,14 @@ class Transformer:
         cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
         n, H, KVH, D = x.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
         mm = linear
-        if n == 1 and self._use_gemv():         # Step 60
+        if n == 1 and self._use_gemv():         # Step 60 (bf16), Step 61 (4-bit)
             from .gpu_gemv import gemv
+            from .gpu_q4 import Q4Weight, q4_gemv
             skip = self.gemv_skip
 
             def mm(v, w, b=None):
+                if isinstance(w, Q4Weight):
+                    return q4_gemv(v, w, b)
                 return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
         x, h = add_rms_norm(x, None, self.layers[0].attn_norm, eps)
         for i, L in enumerate(self.layers):

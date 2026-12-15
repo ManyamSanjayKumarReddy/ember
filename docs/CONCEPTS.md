@@ -885,6 +885,13 @@ Trying several kernel settings (block sizes, number of warps, pipeline stages) o
 fastest. Triton's `@triton.autotune` does it on the first call for each new shape and remembers the winner; the
 timing flushes the L2 between runs. (Step 60.)
 
+### Group-wise quantization: scale and minimum
+Each row of a weight matrix is cut into groups of G consecutive weights (Step 61: G = 32). Each group gets its own
+scale s and minimum m, so a group of small weights is not rounded as coarsely as a group of large ones. A weight is
+stored as an integer q from 0 to 15 (4 bits) with w ≈ q·s + m; s = (max − min) / 15. Smaller groups: better quality,
+more bytes for the scales (G = 32 with fp16 s and m: 4 + 32/32 = 5 bits per weight). In a dot product with x, a group
+contributes s·Σ(q·x) + m·Σx, so the kernel never needs to rebuild the weights.
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.

@@ -185,6 +185,8 @@ def _unpack(w: "GGUFLinear") -> torch.Tensor:
 def linear(x: torch.Tensor, w, b: torch.Tensor | None = None) -> torch.Tensor:
     if isinstance(w, torch.Tensor):
         return F.linear(x, w, b)
+    if getattr(w, "takes_bias", False):     # 4-bit GPU weights (Step 61)
+        return w(x, b)
     out = w(x)
     return out if b is None else out + b
 
