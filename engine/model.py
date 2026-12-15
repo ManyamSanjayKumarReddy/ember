@@ -349,13 +349,14 @@ class DecodeGraphs:
         self.spare = self.pool.alloc()                       # never released
         self.W = BlockPool.blocks_for(model.max_seq)
         self.record = model.device.type == "cuda"
-        self._variants: dict[bool, dict[int, tuple]] = {}
+        self._variants: dict[tuple, dict[int, tuple]] = {}
 
     @property
     def runs(self) -> dict[int, tuple]:
         """n -> (host buf, device buf, logits, graph), for the step as the model is set now: a graph replays
-        what it recorded, so the fused (Step 59) and unfused steps are recorded separately."""
-        return self._variants.setdefault(self.model._use_fused(), {})
+        what it recorded, so each variant of the step (fused or not, Step 59; own matrix-vector kernel or not, Step 60)
+        is recorded separately."""
+        return self._variants.setdefault(self.model._step_variant(), {})
 
     @staticmethod
     def size_for(B: int) -> int | None:
@@ -690,6 +691,21 @@ class Transformer:
         from .gpu_fused import supported
         return supported(self.cfg) and (self.fused_ops == "on" or self.device.type == "cuda")
 
+    # Step 60: our matrix-vector kernel for one user's decode step (fused step only); more users use cuBLAS.
+    # "auto": on CUDA; "on": also on the CPU (interpreter, tests); "off": cuBLAS. gemv_skip: (N, K) shapes where
+    # cuBLAS measured faster on the L4, which keep cuBLAS.
+    gemv = "auto"
+    gemv_skip: frozenset = frozenset()
+
+    def _use_gemv(self) -> bool:
+        return (self.gemv != "off" and isinstance(self.lm_head, torch.Tensor)
+                and isinstance(self.layers[0].w_down, torch.Tensor)
+                and (self.gemv == "on" or self.device.type == "cuda"))
+
+    def _step_variant(self) -> tuple:
+        gemv = self._use_gemv()
+        return (self._use_fused(), gemv, self.gemv_skip if gemv else None)
+
     def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
         """One decode step for n users whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU
         work, no reads back to the host, so it can be recorded as a CUDA graph. Returns logits [n, V]."""
@@ -716,16 +732,23 @@ class Transformer:
         from .gpu_fused import add_rms_norm, rope_kv_write, silu_mul
         cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
         n, H, KVH, D = x.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        mm = linear
+        if n == 1 and self._use_gemv():         # Step 60
+            from .gpu_gemv import gemv
+            skip = self.gemv_skip
+
+            def mm(v, w, b=None):
+                return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
         x, h = add_rms_norm(x, None, self.layers[0].attn_norm, eps)
         for i, L in enumerate(self.layers):
-            q = rope_kv_write(linear(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
+            q = rope_kv_write(mm(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
                               meta.write_block, meta.write_slot, H, KVH)
             a = paged_decode_attention(q, pool.k, pool.v, i, meta.tables, meta.lens, D ** -0.5)
-            x, h = add_rms_norm(x, linear(a.reshape(n, H * D), L.wo), L.mlp_norm, eps)
-            m = linear(silu_mul(linear(h, L.w_gate_up)), L.w_down)
+            x, h = add_rms_norm(x, mm(a.reshape(n, H * D), L.wo), L.mlp_norm, eps)
+            m = mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
             nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
             x, h = add_rms_norm(x, m, nxt, eps)
-        return linear(h, self.lm_head)
+        return mm(h, self.lm_head)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
         if any(T != 1 for T in lens) or self.attention_kernel == "off":

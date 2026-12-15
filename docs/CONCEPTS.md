@@ -874,6 +874,17 @@ Doing several small operations in one kernel instead of one kernel each. `rms_no
 kernels, each reading and writing the whole vector and each costing a few microseconds even inside a CUDA graph; one
 fused kernel reads the vector once and writes it once.
 
+### L2 cache (GPU)
+A memory on the GPU chip shared by all SMs (L4: 48 MB), much faster than the main GPU memory. Data read recently may
+still be there. A weight matrix smaller than 48 MB, timed alone in a loop, is read from L2 after the first time and
+looks faster than memory allows (Step 58: "435 GB/s" on a 300 GB/s GPU). In a real decode step the 3 GB of weights
+pass through once, so they come from memory. Fair timing cycles through copies that together exceed the L2.
+
+### Autotuning
+Trying several kernel settings (block sizes, number of warps, pipeline stages) on the real shapes and keeping the
+fastest. Triton's `@triton.autotune` does it on the first call for each new shape and remembers the winner; the
+timing flushes the L2 between runs. (Step 60.)
+
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
 same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.
