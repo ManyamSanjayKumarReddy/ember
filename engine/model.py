@@ -327,11 +327,13 @@ class DecodeMeta:
     lens: torch.Tensor          # int32 [rows]: positions the row sees, incl. its own (= position + 1)
     write_block: torch.Tensor   # int64 [rows]: block of the row's new key/value
     write_slot: torch.Tensor    # int64 [rows]: its slot in that block
+    tiles: torch.Tensor | None = None   # int32 [tiles, 2]: (first row, rows) for the tiled prompt kernel (Step 68)
 
 
 # Row counts recorded as CUDA graphs: decode batches (Step 57) and, since Step 67, prompt chunks and mixed batches.
 GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 MAX_LOGIT_ROWS = 64   # sequences per graph: lm_head runs on one row per sequence, never on a whole chunk
+PREFILL_FROM = 128    # steps of this many rows or more use the tiled prompt-attention kernel (Step 68)
 
 
 class DecodeGraphs:
@@ -340,6 +342,7 @@ class DecodeGraphs:
     A graph replays the exact kernels it recorded, on the exact memory it recorded, so every input
     lives in one fixed int32 device buffer per row count n, laid out as
         tokens[n] | positions[n] | write block[n] | write slot[n] | lengths[n] | block tables[n, W] | logit rows[L]
+        | prompt tiles[n, 2] (Step 68: (first row, rows), unused below PREFILL_FROM rows; empty tiles have 0 rows)
     and is refreshed with one copy before each replay. A row is one new token: a decode step has one
     per user, a prompt chunk of T tokens T rows of one sequence (lengths start+1..start+T: the causal
     mask). A step of R rows runs the smallest recorded size n >= R; rows R..n-1 are padding that writes
@@ -382,8 +385,11 @@ class DecodeGraphs:
         host[4 * n:5 * n] = 1                                # length 1
         tables = host[5 * n:5 * n + n * W].reshape(n, W)
         tables[:] = self.spare
-        out = host[5 * n + n * W:]
-        assert out.shape[0] == L
+        out = host[5 * n + n * W:5 * n + n * W + L]
+        tiles = host[5 * n + n * W + L:].reshape(n, 2)
+        from .gpu_attention import prefill_tiles
+        for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs])):
+            tiles[t] = tile
         r = 0
         for i, (tok, cache, start) in enumerate(seqs):
             T = len(tok)
@@ -394,7 +400,7 @@ class DecodeGraphs:
 
     def _setup(self, n: int) -> tuple:
         m = self.model
-        host_t = torch.zeros(n * (5 + self.W) + self.logit_rows(n), dtype=torch.int32, pin_memory=self.record)
+        host_t = torch.zeros(n * (7 + self.W) + self.logit_rows(n), dtype=torch.int32, pin_memory=self.record)
         host = host_t.numpy()
         self._fill(host, n, [])                              # all padding: warm-up writes only the spare block
         buf = host_t.to(m.device)
@@ -808,7 +814,10 @@ class Transformer:
         tokens, positions = buf[:n].long(), buf[n:2 * n].long()
         meta = DecodeMeta(tables=buf[5 * n:5 * n + n * W].view(n, W), lens=buf[4 * n:5 * n],
                           write_block=buf[2 * n:3 * n].long(), write_slot=buf[3 * n:4 * n].long())
-        out_rows = buf[5 * n + n * W:].long()
+        L = DecodeGraphs.logit_rows(n)
+        out_rows = buf[5 * n + n * W:5 * n + n * W + L].long()
+        if n >= PREFILL_FROM:
+            meta.tiles = buf[5 * n + n * W + L:].view(n, 2)
         cos, sin = self.rope_cos[positions], self.rope_sin[positions]
         return self._rows_forward(self.embed[tokens].to(self.dtype), cos, sin, meta, out_rows)
 
@@ -834,7 +843,6 @@ class Transformer:
         kernel and 4 fused kernels. The residual add after attention is done by the MLP's norm kernel, the
         one after the MLP by the next layer's attention norm (or the final norm). Returns the final norm's
         output for every row (the caller picks rows for lm_head)."""
-        from .gpu_attention import paged_decode_attention
         from .gpu_fused import add_rms_norm, rope_kv_write, silu_mul
         cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
         n, H, KVH, D = x.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
@@ -852,7 +860,7 @@ class Transformer:
         for i, L in enumerate(self.layers):
             q = rope_kv_write(mm(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
                               meta.write_block, meta.write_slot, H, KVH)
-            a = paged_decode_attention(q, pool.k, pool.v, i, meta.tables, meta.lens, D ** -0.5)
+            a = self._kernel_attention(q, i, meta)
             x, h = add_rms_norm(x, mm(a.reshape(n, H * D), L.wo), L.mlp_norm, eps)
             m = mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
             nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
@@ -863,6 +871,19 @@ class Transformer:
     # through the attention kernel and the fused step, like decode rows. "auto": with the kernel; "off": such
     # batches take the Step 55 path (per-sequence PyTorch attention), as before Step 67.
     fused_prompts = "auto"
+
+    # Step 68: "auto": few rows split each row's positions over several programs (FlashDecoding), steps of
+    # >= PREFILL_FROM rows use the tiled prompt kernel; "off": one program per (row, KV head), as Steps 56-67.
+    attention_splits = "auto"
+    prefill_attention = "auto"
+
+    def _kernel_attention(self, q: torch.Tensor, layer: int, meta: "DecodeMeta") -> torch.Tensor:
+        from .gpu_attention import paged_decode_attention, paged_prefill_attention
+        pool, scale = self.kv_pool(), self.cfg.head_dim ** -0.5
+        if meta.tiles is not None and self.prefill_attention != "off":
+            return paged_prefill_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, meta.tiles, scale)
+        return paged_decode_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, scale,
+                                      splits=1 if self.attention_splits == "off" else None)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
         if self.attention_kernel == "off" or (self.fused_prompts == "off" and any(T != 1 for T in lens)):
@@ -884,10 +905,15 @@ class Transformer:
             _rows_into(scratch[0], scratch[1], buf[R * W + R:R * W + 2 * R], buf[R * W + 2 * R:],
                        buf[R * W:R * W + R], tables, r, np.zeros(T, dtype=np.int32), cache, start)
             r += T
+        if R >= PREFILL_FROM:
+            from .gpu_attention import prefill_tiles
+            buf = np.concatenate([buf, np.asarray(prefill_tiles(lens), dtype=np.int32).reshape(-1)])
         t = torch.from_numpy(buf).to(self.device)
+        e = R * W + 3 * R
         return DecodeMeta(tables=t[:R * W].view(R, W), lens=t[R * W:R * W + R],
                           write_block=t[R * W + R:R * W + 2 * R].long(),
-                          write_slot=t[R * W + 2 * R:].long())
+                          write_slot=t[R * W + 2 * R:e].long(),
+                          tiles=t[e:].view(-1, 2) if R >= PREFILL_FROM else None)
 
     def _attention(self, x: torch.Tensor, L: LayerWeights, layer_idx: int,
                    seqs: list, lens: list[int], cos: torch.Tensor,
@@ -914,11 +940,10 @@ class Transformer:
         if meta is not None:
             # Step 56: one indexed write stores every user's new key/value in its block, then one
             # kernel does every user's attention, reading the pool through the block tables.
-            from .gpu_attention import paged_decode_attention
             pool = self.kv_pool()
             pool.k[meta.write_block, layer_idx, meta.write_slot] = k
             pool.v[meta.write_block, layer_idx, meta.write_slot] = v
-            out = paged_decode_attention(q, pool.k, pool.v, layer_idx, meta.tables, meta.lens, D ** -0.5)
+            out = self._kernel_attention(q, layer_idx, meta)
             return linear(out.reshape(N, H * D), L.wo)
 
         # Attention itself is per sequence: each has its own cache and length.

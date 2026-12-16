@@ -1,4 +1,4 @@
-"""Step 67: prompt chunks, mixed batches and all-logits runs as rows through the attention kernel and the fused step.
+"""Steps 67-68: prompt chunks, mixed batches and all-logits runs as rows through the attention kernel and the fused step.
 
 Each scenario runs four ways on its own caches:
 - torch:   the Step 55 path (per-sequence PyTorch attention, unfused): the reference;
@@ -68,8 +68,18 @@ def scenarios(m):
     def padded():                       # 70 rows: the 128-row graph with 58 padding rows
         return m.forward(toks(700, 70), m.new_cache(), 0)
 
+    def tiled():                        # Step 68: 130 rows use the tiled prompt kernel (eager; the 256-row graph)
+        c = m.new_cache()
+        a = m.forward(toks(800, 130), c, 0)
+        return torch.cat([a, m.forward(toks(930, 1), c, 130)])
+
+    def long_decode():                  # Step 68: one user after 300 positions: 16 splits of 19 blocks
+        c = m.new_cache()
+        m.forward(toks(1000, 300), c, 0)
+        return torch.cat([m.forward(toks(1300 + i, 1), c, 300 + i) for i in range(2)])
+
     return {"chunks": chunks, "shared_prefix": shared_prefix, "mixed": mixed, "all_logits": all_logits,
-            "padded": padded}
+            "padded": padded, "tiled": tiled, "long_decode": long_decode}
 
 
 def test_rows_match_reference():

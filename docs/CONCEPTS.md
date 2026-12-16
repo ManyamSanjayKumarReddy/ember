@@ -1018,3 +1018,12 @@ In decode, each user has one query, so a kernel with one program per (user, head
 2 KV heads, 2 of the L4's 58 SMs do the attention. FlashDecoding splits each user's positions into slices handled by
 separate programs, each producing a partial (m, l, o), and a second small kernel combines them with the online-softmax
 rescaling. Worth it for long contexts.
+
+### Tiled prompt attention (query tiles)
+The decode kernel gives each new row (token) its own program, which reads the whole cache for itself: a 512-token
+prompt reads the cache 512 times over. A query tile puts several consecutive rows of the same sequence (up to 8 here)
+and all the query heads that share a KV head into one program. That program loads each K/V block once and does the
+math for the whole tile as one small matrix multiply (`tl.dot`, which uses the tensor cores) instead of separate
+vector products. Causality still comes from each row's own length: later rows in the tile simply see more positions.
+Tiles never cross from one sequence into the next. The tile must be at least 16 queries tall for `tl.dot`, so small
+head groups are padded.

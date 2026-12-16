@@ -13,7 +13,8 @@ import torch
 if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernel is defined
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from engine.gpu_attention import paged_decode_attention, reference  # noqa: E402
+from engine.gpu_attention import (paged_decode_attention, paged_prefill_attention, prefill_tiles,  # noqa: E402
+                                  reference)
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 BS = 16
@@ -137,6 +138,62 @@ def test_model_decode_matches_reference_path():
     m.attention_kernel = "auto"
     print(f"  3 users x 12 decode steps: max |logit diff| {worst:.2e} (bar 1e-3), same tokens")
     assert worst < 1e-3
+
+
+
+def _bar(dtype, big):
+    return 2e-6 * max(1.0, big) if dtype == torch.float32 else 1e-2
+
+
+def test_splits():
+    """Step 68: the positions split over S programs per (row, KV head), merged by _combine: every S against float64,
+    lengths where some shares are empty (1, 15 with S = 16) and long ones (3,000)."""
+    dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
+    for dtype in dtypes:
+        q, kp, vp, layer, tables, lens_t = make_case([1, 15, 300, 3000], 12, 2, 128, dtype)
+        exact = reference(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, acc=torch.float64)
+        if dtype != torch.float32:
+            exact = exact.to(dtype).double()
+        for S in (1, 2, 4, 16):
+            got = paged_decode_attention(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, splits=S).double()
+            err = (got - exact).abs().max().item()
+            print(f"  {str(dtype).removeprefix('torch.')} S={S:2d}: max |err| {err:.2e} (bar {_bar(dtype, 8.0):.1e})")
+            assert err <= _bar(dtype, 8.0), (S, err)
+
+
+def prefill_case(seqs, H, KVH, D, dtype, seed=1):
+    """Rows for prompt chunks: seqs = [(start, T), ...]; each sequence's rows share its block table, lengths
+    start+1..start+T (the causal mask). Returns q, pools, layer, per-row tables and lens, tiles."""
+    lens = []
+    for start, T in seqs:
+        lens += [start + T] * T                  # make_case sizes each sequence's table by its full length
+    q, kp, vp, layer, tables, _ = make_case(lens, H, KVH, D, dtype, seed=seed)
+    r, row_lens = 0, []
+    for start, T in seqs:
+        tables[r:r + T] = tables[r]              # one table per sequence
+        row_lens += list(range(start + 1, start + T + 1))
+        r += T
+    tiles = torch.tensor(prefill_tiles([T for _, T in seqs]) + [(0, 0)] * 3, dtype=torch.int32).to(DEV)
+    return q, kp, vp, layer, tables, torch.tensor(row_lens, dtype=torch.int32).to(DEV), tiles
+
+
+def test_prefill_tiled():
+    """Step 68: the tiled prompt kernel against float64, per row: one sequence from 0, one from 37 (a chunk after a
+    prefix), a 1-row "decode" tile, GQA 6:1, 7:1 and none; three empty tiles (graph padding) do nothing."""
+    dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
+    cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1)], 12, 2, 128),
+             ([(5, 19)], 14, 2, 64), ([(0, 17)], 16, 16, 64)]
+    for dtype in dtypes:
+        for seqs, H, KVH, D in cases:
+            q, kp, vp, layer, tables, lens_t, tiles = prefill_case(seqs, H, KVH, D, dtype)
+            got = paged_prefill_attention(q, kp, vp, layer, tables, lens_t, tiles, D ** -0.5).double()
+            exact = reference(q, kp, vp, layer, tables, lens_t, D ** -0.5, acc=torch.float64)
+            if dtype != torch.float32:
+                exact = exact.to(dtype).double()
+            err = (got - exact).abs().max().item()
+            print(f"  {str(dtype).removeprefix('torch.')} seqs {seqs} H {H}/{KVH} D {D}: max |err| {err:.2e} "
+                  f"(bar {_bar(dtype, 8.0):.1e})")
+            assert err <= _bar(dtype, 8.0), err
 
 
 if __name__ == "__main__":
