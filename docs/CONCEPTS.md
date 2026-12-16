@@ -1005,6 +1005,14 @@ which seems to need two passes over all scores. The online form keeps a running 
 output o; when a new block of scores raises the maximum to m', the old l and o are rescaled by e^(m − m'). One pass,
 and the scores are never stored. This is the core of FlashAttention and of decode-attention kernels.
 
+### A prompt as rows (causal attention from per-row lengths)
+A decode step has one new token per user; each is a *row* with its own position, its own KV slot to write and its
+own length (how many positions it may see). A prompt chunk of T tokens is T such rows of one sequence: positions
+start..start+T−1, lengths start+1..start+T, all sharing the sequence's block table. If every row's key and value are
+written before attention runs, row i reads exactly positions 0..start+i, which is the causal mask, with no mask
+built at all. So one kernel serves decode steps, prompt chunks, and batches mixing both (continuous batching), and
+one CUDA graph per *row count* covers all of them (Step 67).
+
 ### Split-K / FlashDecoding
 In decode, each user has one query, so a kernel with one program per (user, head) has few programs: with one user and
 2 KV heads, 2 of the L4's 58 SMs do the attention. FlashDecoding splits each user's positions into slices handled by
