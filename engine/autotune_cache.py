@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 
 _tuners: dict = {}          # name -> autotuner
+_tables: dict = {}          # name -> {str key: JSON value}: other choices made by timing (Step 72)
 _loaded: dict | None = None
 
 
@@ -42,7 +43,7 @@ def _read() -> dict:
     if _loaded is None:
         try:
             _loaded = json.loads(path().read_text()).get(_section(), {})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):     # no file, a broken one, or no GPU
             _loaded = {}
     return _loaded
 
@@ -61,11 +62,23 @@ def attach(name: str, tuner) -> None:
             tuner.cache[tuple(json.loads(k))] = tuner.configs[i]
 
 
+def table(name: str) -> dict:
+    """A dict of choices kept on disk under `name` (Step 72: 4-bit kernel or unpack per shape); fill it, save()
+    writes it. With the cache off, an empty dict that is never saved."""
+    if name not in _tables:
+        _tables[name] = dict(_read().get(name, {})) if _enabled() else {}
+    return _tables[name]
+
+
 def save() -> None:
     """Write every registered tuner's choices (merged with what the file holds for other GPUs and versions)."""
-    if not _enabled() or not _tuners:
+    if not _enabled() or not (_tuners or _tables):
         return
-    entries = {}
+    try:
+        section = _section()
+    except RuntimeError:               # no GPU: choices are per GPU, nothing to file them under
+        return
+    entries = {name: dict(t) for name, t in _tables.items()}
     for name, tuner in _tuners.items():
         index = {id(c): i for i, c in enumerate(tuner.configs)}
         entries[name] = {_key_to_str(k): index[id(c)] for k, c in tuner.cache.items() if id(c) in index}
@@ -76,7 +89,7 @@ def save() -> None:
             whole = json.loads(p.read_text())
         except (OSError, ValueError):
             whole = {}
-        whole[_section()] = {**whole.get(_section(), {}), **entries}
+        whole[section] = {**whole.get(section, {}), **entries}
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(whole, indent=1))
         tmp.replace(p)

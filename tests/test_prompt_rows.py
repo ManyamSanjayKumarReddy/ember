@@ -88,7 +88,7 @@ def test_rows_match_reference():
         return
     m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     assert DecodeGraphs.size_for(70, 1) == 128 and DecodeGraphs.size_for(512, 64) == 512
-    assert DecodeGraphs.size_for(513, 1) is None and DecodeGraphs.size_for(100, 65) is None
+    assert DecodeGraphs.size_for(513, 1) is None and DecodeGraphs.size_for(100, 129) is None
     names = list(scenarios(m))
     got = {}
     for mode, (kernel, fused, graphs, prompts) in MODES.items():

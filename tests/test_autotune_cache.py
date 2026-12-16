@@ -46,6 +46,24 @@ def test_round_trip():
         print(f"  saved to {ac.path().name}, restored after a 'restart'; other GPUs kept apart")
 
 
+
+def test_table():
+    """Step 72: plain choices (4-bit kernel or unpack per shape) are kept the same way."""
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["XDG_CACHE_HOME"] = tmp
+        ac._section = lambda: "fake GPU | triton x | torch y"
+        ac._tuners.clear()
+        ac._tables.clear()
+        ac._loaded = None
+        ac.table("q4_unpack_or_kernel")["17920x1536/g32/128/bfloat16"] = "kernel"
+        ac.save()
+        ac._tables.clear()
+        ac._loaded = None
+        assert ac.table("q4_unpack_or_kernel") == {"17920x1536/g32/128/bfloat16": "kernel"}
+        ac._tables.clear()
+        print("  a choice table restored after a 'restart'")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

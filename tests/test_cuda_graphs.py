@@ -77,7 +77,35 @@ def test_graph_path_matches():
 
 def test_sizes():
     assert [DecodeGraphs.size_for(b) for b in (1, 2, 3, 5, 16, 17, 64)] == [1, 2, 4, 8, 16, 32, 64]
-    assert DecodeGraphs.size_for(65) is None
+    # Step 73: up to 128 sequences per graph (64 before: 65-128 users ran without graphs)
+    assert [DecodeGraphs.size_for(b) for b in (65, 128)] == [128, 128]
+    assert DecodeGraphs.size_for(129) is None
+    assert DecodeGraphs.size_for(300, 2) == 512
+
+
+def test_fill_decode():
+    """Step 73: the decode-only fill writes exactly what the general one does."""
+    import types
+    import numpy as np
+    import torch
+    from engine import model as M
+    W = M.BlockPool.blocks_for(2048)
+    g = types.SimpleNamespace(W=W, spare=7, logit_rows=DecodeGraphs.logit_rows)
+    g._fill_decode = DecodeGraphs._fill_decode
+    for B, n in ((1, 1), (3, 4), (40, 64), (128, 128)):
+        seqs = [([11 + i], types.SimpleNamespace(blocks=list(range(1000 + 200 * i, 1128 + 200 * i))), 15 + 13 * i)
+                for i in range(B)]
+        size = n * (7 + W) + DecodeGraphs.logit_rows(n)
+        fast, slow = np.zeros(size, np.int32), np.zeros(size, np.int32)
+        DecodeGraphs._fill(g, fast, n, seqs)
+        saved = M.n_rows_all_one
+        M.n_rows_all_one = lambda seqs: False
+        try:
+            DecodeGraphs._fill(g, slow, n, [(torch.tensor(t), c, s) for t, c, s in seqs])
+        finally:
+            M.n_rows_all_one = saved
+        assert (fast == slow).all(), (B, np.nonzero(fast != slow))
+    print("  decode fill = general fill for 1, 3, 40 and 128 users")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
 import sys
 import math
 from collections import OrderedDict
@@ -332,7 +334,8 @@ class DecodeMeta:
 
 # Row counts recorded as CUDA graphs: decode batches (Step 57) and, since Step 67, prompt chunks and mixed batches.
 GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
-MAX_LOGIT_ROWS = 64   # sequences per graph: lm_head runs on one row per sequence, never on a whole chunk
+MAX_LOGIT_ROWS = 128  # sequences per graph: lm_head runs on one row per sequence, never on a whole chunk
+                      # (64 until Step 73: 65-128 users then ran without graphs)
 PREFILL_FROM = 128    # steps of this many rows or more use the tiled prompt-attention kernel (Step 68)
 
 
@@ -391,6 +394,8 @@ class DecodeGraphs:
         from .gpu_attention import prefill_tiles
         for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs])):
             tiles[t] = tile
+        if seqs and n_rows_all_one(seqs):
+            return self._fill_decode(host, n, seqs, tables, out)
         r = 0
         for i, (tok, cache, start) in enumerate(seqs):
             T = len(tok)
@@ -398,6 +403,23 @@ class DecodeGraphs:
                        tables, r, tok, cache, start)
             out[i] = r + T - 1                               # the sequence's last row gives its logits
             r += T
+
+    @staticmethod
+    def _fill_decode(host: np.ndarray, n: int, seqs: list, tables: np.ndarray, out: np.ndarray) -> None:
+        """_fill when every sequence brings one token (a decode step, Step 73): the per-row arrays in a few numpy
+        operations, not six per sequence. Only the block tables are still copied sequence by sequence."""
+        B = len(seqs)
+        pos = np.fromiter((s for _, _, s in seqs), dtype=np.int64, count=B)
+        host[:B] = [int(t[0]) for t, _, _ in seqs]
+        host[n:n + B] = pos
+        bidx = pos // BLOCK_SIZE
+        for i, (_, cache, start) in enumerate(seqs):
+            k = int(bidx[i]) + 1
+            tables[i, :k] = cache.blocks[:k]
+        host[2 * n:2 * n + B] = tables[np.arange(B), bidx]
+        host[3 * n:3 * n + B] = pos % BLOCK_SIZE
+        host[4 * n:4 * n + B] = pos + 1
+        out[:B] = np.arange(B)
 
     def _setup(self, n: int) -> tuple:
         m = self.model
@@ -426,7 +448,11 @@ class DecodeGraphs:
         B = len(seqs)
         n = self.size_for(sum(len(t) for t, _, _ in seqs), B)
         if n not in self.runs:
+            t0 = time.perf_counter()
             self.runs[n] = self._setup(n)
+            if os.environ.get("EMBER_STEP_LOG"):        # Step 75: a recording while serving is a slow step
+                print(f"[ember graph] recorded {n} rows, variant {self.model._step_variant()}, "
+                      f"{(time.perf_counter() - t0) * 1e3:.0f} ms", file=sys.stderr, flush=True)
         host_t, buf, logits, graph = self.runs[n]
         if self.copied is not None:
             self.copied.synchronize()    # the last step's input copy has left the host buffer (on_device steps)
@@ -443,6 +469,10 @@ class DecodeGraphs:
                 self.copied.record()
             return logits[:B].to(torch.float32, copy=True)   # a copy even in float32: the buffer is the graph's
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
+
+
+def n_rows_all_one(seqs: list) -> bool:
+    return all(len(t) == 1 for t, _, _ in seqs)
 
 
 def _rows_into(tokens, positions, wblock, wslot, lens, tables, r: int, tok, cache: "KVCache", start: int) -> None:
@@ -1065,7 +1095,10 @@ class Transformer:
                 cache.length = start + T
             return logits
 
-        tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
+        if isinstance(seqs[0][0], torch.Tensor):
+            tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
+        else:                                               # lists of ids (the engine, Step 73)
+            tokens = torch.tensor([i for t, _, _ in seqs for i in t])
         tokens = tokens.to(self.device)
         if len(seqs) == 1:
             s0 = seqs[0][2]

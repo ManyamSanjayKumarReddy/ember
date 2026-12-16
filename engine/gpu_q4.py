@@ -80,17 +80,35 @@ class Q4Weight:
             return q4_gemv(x, self, b)
         if matmul_kernel == "off" or x.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             return F.linear(x, self.dequantize(x.dtype), b)      # Step 61's way: rebuild the matrix, then cuBLAS
-        if self.unpacks(x.numel() // x.shape[-1], x.dtype):       # Steps 64b-c: unpack once, then cuBLAS
+        if self.unpacks(x.numel() // x.shape[-1], x.dtype, x, b):  # Steps 64b-c, 72: unpack once, then cuBLAS
             return F.linear(x, q4_unpack(self, x.dtype), b)
         y = q4_matmul(x.reshape(-1, x.shape[-1]), self, b)        # Step 63-64
         return y.reshape(*x.shape[:-1], self.shape[0])
 
-    def unpacks(self, rows: int, dtype: torch.dtype) -> bool:
-        """Step 64c: unpack + cuBLAS for these rows? From `unpack_small_from` rows if the unpacked copy fits in the
-        L2 (it is then read back from the cache), else from `unpack_from` (it costs a full write and read)."""
+    def unpacks(self, rows: int, dtype: torch.dtype, x: torch.Tensor | None = None,
+                b: torch.Tensor | None = None) -> bool:
+        """Unpack + cuBLAS for these rows, or our kernel? Step 64c's rule: from `unpack_small_from` rows if the
+        unpacked copy fits in the L2 (it is then read back from the cache), else from `unpack_from` (it costs a full
+        write and read). Step 72: between `choose_from` and `unpack_from` rows, both are timed on x the first time a
+        (shape, row bucket) is met outside a CUDA graph recording, and the faster one is kept (on disk too)."""
         fits = self.shape[0] * self.shape[1] * torch.tensor([], dtype=dtype).element_size() <= l2_bytes
         start = unpack_small_from if fits else unpack_from
-        return bool(start) and rows >= start
+        rule = bool(start) and rows >= start
+        if not choose or not start or not choose_from <= rows < unpack_from or x is None or x.device.type != "cuda":
+            return rule
+        MB = triton.next_power_of_2(rows)
+        key = f"{self.shape[0]}x{self.shape[1]}/g{self.group}/{MB}/{str(dtype).split('.')[-1]}"
+        table = _choices()
+        if key in table:
+            return table[key] == "unpack"
+        if not AUTOTUNE or torch.cuda.is_current_stream_capturing():
+            return rule
+        x2 = x.reshape(-1, x.shape[-1])
+        kernel = _time(lambda: q4_matmul(x2, self, b))
+        unpack = _time(lambda: F.linear(x2, q4_unpack(self, x.dtype), b))
+        table[key] = "unpack" if unpack < kernel else "kernel"
+        timings[key] = (round(kernel * 1e3, 1), round(unpack * 1e3, 1))     # µs, for the build log
+        return table[key] == "unpack"
 
     @classmethod
     def from_packed(cls, q: torch.Tensor, scale: torch.Tensor, mn: torch.Tensor, group: int,
@@ -278,6 +296,11 @@ def _mm2_configs(size: str, group: int):
     elif size == "medium":
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
                 for bm in (32, 64) for bn in (32, 64, 128) for bk in (32, 64) for w, st in ((4, 3), (4, 4))]
+    elif size == "batch":    # Step 72: 65-256 rows (64-128 users decoding together), more shapes to try
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
+                for bm, bn, w in ((64, 64, 4), (64, 128, 4), (64, 128, 8), (128, 64, 4), (128, 64, 8),
+                                  (128, 128, 8), (64, 256, 8), (128, 256, 8))
+                for bk in (32, 64) for st in (2, 3, 4)]
     else:
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
                 for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
@@ -286,6 +309,7 @@ def _mm2_configs(size: str, group: int):
 
 
 _mm_tuned: dict = {}      # (version, size, group) -> autotuner, made on first use on a GPU
+large_batch = True        # Step 72: 65-256 rows get the "batch" settings (False: "large", as before)
 
 
 def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> torch.Tensor:
@@ -307,7 +331,8 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
         kernel[(triton.cdiv(M, 16), triton.cdiv(N, 32))](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args,
                                                          BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp)
         return y
-    size = "small" if MB <= 16 else "medium" if MB <= 64 and matmul_version == 2 else "large"
+    size = ("small" if MB <= 16 else "medium" if MB <= 64 and matmul_version == 2 else
+            "batch" if M <= 256 and matmul_version == 2 and large_batch else "large")
     key = (matmul_version, size, w.group)
     if key not in _mm_tuned:
         cfgs = _mm2_configs(size, w.group) if matmul_version == 2 else _mm_configs(size == "small")
@@ -324,6 +349,29 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
 # (w_gate_up, lm_head) from 256; below that, q4_matmul.
 unpack_small_from = 32
 unpack_from = 256
+# Step 72: from this many rows up to unpack_from, choose kernel or unpack by timing both (choose=False: the rule).
+choose = True
+choose_from = 17
+timings: dict = {}          # key -> (kernel µs, unpack µs) of the choices timed in this process
+
+
+def _choices() -> dict:
+    return autotune_cache.table("q4_unpack_or_kernel")
+
+
+def _time(fn, reps: int = 10) -> float:
+    """Milliseconds per call (median of `reps`), after one untimed call (it may autotune or compile)."""
+    fn()
+    torch.cuda.synchronize()
+    times = []
+    for _ in range(reps):
+        a, z = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a.record()
+        fn()
+        z.record()
+        z.synchronize()
+        times.append(a.elapsed_time(z))
+    return sorted(times)[reps // 2]
 l2_bytes = 32 * 2**20       # the L4's L2 is 48 MB; leave room for the activations and the 4-bit matrix itself
 
 

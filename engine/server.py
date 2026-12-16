@@ -43,6 +43,11 @@ class GenRequest:
         self.loop.call_soon_threadsafe(self.out.put_nowait, item)
 
 
+def _deliver(items: list[tuple[GenRequest, Any]]):
+    for req, item in items:
+        req.out.put_nowait(item)
+
+
 class Scheduler:
     """Continuous batching loop (BUILD_LOG Stage 5).
 
@@ -55,6 +60,7 @@ class Scheduler:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.queue: queue.Queue[GenRequest] = queue.Queue()
+        self.pending: list[tuple[GenRequest, Any]] = []   # this step's chunks
         threading.Thread(target=self._worker, daemon=True, name="engine-worker").start()
 
     def submit(self, prompt_ids: list[int], params: SamplingParams) -> GenRequest:
@@ -66,9 +72,11 @@ class Scheduler:
         if req.cancelled:
             return
         def on_chunk(chunk: Chunk, req=req):
-            req.emit(chunk)
+            # Kept until the step ends, then handed to the event loop in one call (Step 73): a hand-off per token
+            # woke the HTTP thread in the middle of the step, and the step shared the GIL with it.
+            self.pending.append((req, chunk))
             if chunk.finish_reason:
-                req.emit(_DONE)
+                self.pending.append((req, _DONE))
         try:
             seq = self.engine.new_sequence(req.prompt_ids, req.params, on_chunk=on_chunk)
         except ValueError as e:              # e.g. prompt too long
@@ -93,11 +101,18 @@ class Scheduler:
                     seq.cancelled = True
             try:
                 eng.step()
+                self._flush()
             except Exception as e:                   # report to every affected client
+                self._flush()
                 for seq in eng.abort_all():
                     if seq.owner is not None:
                         seq.owner.emit(e)
                         seq.owner.emit(_DONE)
+
+    def _flush(self):
+        if self.pending:
+            items, self.pending = self.pending, []
+            items[0][0].loop.call_soon_threadsafe(_deliver, items)
 
     @property
     def active(self) -> int:
