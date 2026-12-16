@@ -197,9 +197,12 @@ def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
     return out
 
 
-PREFILL_TM = 8          # rows per tile of the prompt kernel (Step 68)
-PREFILL_BN = 64         # positions per step of its loop (Step 68b; Step 68: 16, one pool block)
-PREFILL_WARPS = 4       # chosen by the L4 sweep (gpu/check_attention.py)
+# The prompt kernel's shape, from the L4 sweep (Step 68b, gpu/check_attention.sweep_prefill; one layer, Qwen2.5-1.5B,
+# bf16): 2,048 rows 0.817 ms with Step 68's (8 rows, 16 positions, 4 warps) -> 0.450 ms; 512 rows 0.109 -> 0.066 ms.
+# The warps matter most: the same tile with 4 warps took 13.1 ms (2,048 rows).
+PREFILL_TM = 16         # rows per tile (Step 68: 8)
+PREFILL_BN = 64         # positions per step of its loop (Step 68: 16, one pool block)
+PREFILL_WARPS = 8
 
 
 def prefill_tiles(row_counts: list[int], tm: int | None = None) -> list[tuple[int, int]]:
