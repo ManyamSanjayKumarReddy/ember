@@ -358,6 +358,7 @@ class DecodeGraphs:
         self.spare = self.pool.alloc()                       # never released
         self.W = BlockPool.blocks_for(model.max_seq)
         self.record = model.device.type == "cuda"
+        self.copied = None                                   # Step 71: event after the last on-device step's input copy
         self._variants: dict[tuple, dict[int, tuple]] = {}
 
     @property
@@ -419,20 +420,28 @@ class DecodeGraphs:
             logits = None
         return host_t, buf, logits, graph
 
-    def run(self, seqs: list) -> torch.Tensor:
+    def run(self, seqs: list, on_device: bool = False) -> torch.Tensor:
         """One step for seqs (any new tokens each, caches prepared); float32 logits of each sequence's last token
-        [len(seqs), V] on the host."""
+        [len(seqs), V] on the host, or on the device (a copy: the graph's output buffer is reused next step)."""
         B = len(seqs)
         n = self.size_for(sum(len(t) for t, _, _ in seqs), B)
         if n not in self.runs:
             self.runs[n] = self._setup(n)
         host_t, buf, logits, graph = self.runs[n]
+        if self.copied is not None:
+            self.copied.synchronize()    # the last step's input copy has left the host buffer (on_device steps)
+            self.copied = None
         self._fill(host_t.numpy(), n, seqs)
         buf.copy_(host_t, non_blocking=self.record)
         if graph is not None:
             graph.replay()
         else:
             logits = self.model._decode_step(buf, n, self.W)
+        if on_device:                # no wait here: the caller samples on the device; the next step waits for the copy
+            if self.record:
+                self.copied = torch.cuda.Event()
+                self.copied.record()
+            return logits[:B].to(torch.float32, copy=True)   # a copy even in float32: the buffer is the graph's
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
 
 
@@ -526,7 +535,7 @@ class Transformer:
         for the faster kernel (Step 49); False keeps the file's layout (for comparisons).
         device: "cpu", or "cuda" for the PyTorch-on-GPU reference path (Step 55; float weights only,
         so a .gguf file is unpacked: use quant="none").
-        quant="q4" (Step 66): the 4-bit matrices from `q4_file` (default: ember-q4.safetensors in the model
+        quant="q4" (Step 66): the 4-bit matrices from `q4_file` (default: ember/q4.safetensors in the model
         directory, made by `python -m engine quantize`); those matrices are never loaded in full precision. Meant
         for cuda; on the CPU they run through a slow reference path."""
         model_dir = Path(model_dir)
@@ -542,7 +551,7 @@ class Transformer:
             if model_dir.suffix == ".gguf":
                 raise ValueError("quant='q4' needs a Hugging Face model directory, not a .gguf file")
             from . import q4file
-            q4, q4_meta = q4file.load(q4_file or q4file.default_path(model_dir), model_dir, device, dtype)
+            q4, q4_meta = q4file.load(q4_file or q4file.default_path(model_dir, reading=True), model_dir, device, dtype)
             # names in the model's files that the 4-bit file replaces
             for name in q4:
                 if name == "lm_head":
@@ -1021,7 +1030,7 @@ class Transformer:
 
     @torch.inference_mode()
     def forward_batch(self, seqs: list[tuple[torch.Tensor, KVCache, int]],
-                      all_logits: bool = False) -> torch.Tensor:
+                      all_logits: bool = False, on_device: bool = False) -> torch.Tensor:
         """Run new tokens of several sequences together (continuous batching).
 
         seqs: (tokens [T_i], that sequence's KV cache, position of its first new token).
@@ -1030,7 +1039,10 @@ class Transformer:
 
         Returns float32 logits for the last new token of each sequence: [len(seqs), V].
         With all_logits (single sequence only): logits for every token, [T, V].
+        on_device (Step 71): leave them on the model's device (the engine samples there, all rows at once);
+        otherwise they are copied to the host.
         """
+        out = (lambda t: t.float()) if on_device else (lambda t: t.float().cpu())
         lens = [len(t) for t, _, _ in seqs]
         pool = self.kv_pool()
         for (_, cache, start), T in zip(seqs, lens):
@@ -1048,7 +1060,7 @@ class Transformer:
         if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(sum(lens), len(seqs)):
             # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
             # prompt chunks and mixed batches (rows, not users).
-            logits = self._decode_graphs().run(seqs)
+            logits = self._decode_graphs().run(seqs, on_device=on_device)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
             return logits
@@ -1083,7 +1095,7 @@ class Transformer:
                 cache.length = start + T
             if all_logits:
                 assert len(seqs) == 1, "all_logits is only supported for a single sequence"
-            return logits.float().cpu()
+            return out(logits)
         else:
             meta = None
             for i, L in enumerate(self.layers):
@@ -1099,5 +1111,5 @@ class Transformer:
             last = torch.tensor(lens, device=self.device).cumsum(0) - 1
             x = x[last]
         x = rms_norm(x, self.final_norm, eps)
-        # Logits go back to the host, where sampling happens (a no-op on the CPU).
-        return linear(x, self.lm_head).float().cpu()
+        # Logits go back to the host unless the caller samples on the device (a no-op on the CPU).
+        return out(linear(x, self.lm_head))

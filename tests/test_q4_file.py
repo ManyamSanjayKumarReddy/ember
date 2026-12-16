@@ -155,6 +155,21 @@ def test_file():
             raise AssertionError("a file made for another model was accepted")
 
 
+def test_default_path():
+    """Step 71's fixes: written to ember/q4.safetensors (out of model loaders' way); the old name still reads."""
+    from engine import q4file
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert q4file.default_path(d) == d / "ember" / "q4.safetensors"
+        assert q4file.default_path(d, reading=True) == d / "ember" / "q4.safetensors"     # neither exists
+        (d / "ember-q4.safetensors").write_bytes(b"")
+        assert q4file.default_path(d, reading=True) == d / "ember-q4.safetensors"         # only the old one
+        (d / "ember").mkdir()
+        (d / "ember" / "q4.safetensors").write_bytes(b"")
+        assert q4file.default_path(d, reading=True) == d / "ember" / "q4.safetensors"     # the new one wins
+    print("  writes ember/q4.safetensors; reads the old ember-q4.safetensors when it's the only one")
+
+
 if __name__ == "__main__":
     print(f"device: {DEV}{' (Triton interpreter)' if DEV == 'cpu' else ''}")
     for name, fn in list(globals().items()):

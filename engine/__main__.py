@@ -43,7 +43,7 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
-                         "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember-q4.safetensors "
+                         "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember/q4.safetensors "
                          "(make it with `quantize`; for --device cuda); auto = gguf for .gguf files, none otherwise")
     ap.add_argument("--prefill", default="auto", choices=["auto", "w8a16", "w8a8"],
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
@@ -57,8 +57,10 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--kv-cache-mb", type=int, default=2048,
                     help="KV cache pool for running requests and the prefix cache (paged, Step 53); "
                          "memory is only used as it fills")
-    ap.add_argument("--max-batch", type=int, default=8,
-                    help="max requests processed together (continuous batching)")
+    ap.add_argument("--prefill-chunk", type=int, default=None,
+                    help="prompt tokens processed per step (default: 2048 on cuda, 256 on cpu)")
+    ap.add_argument("--max-batch", type=int, default=None,
+                    help="max requests processed together (continuous batching); default 128 on cuda, 8 on cpu")
     ap.add_argument("--draft", default=None,
                     help="speculative decoding: 'ngram', or a smaller model dir with the same tokenizer")
     ap.add_argument("--spec-k", type=int, default=4,
@@ -80,7 +82,8 @@ def build(args):
     print(f"Loading {args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
-                 max_batch=args.max_batch, draft=args.draft, spec_k=args.spec_k,
+                 max_batch=args.max_batch or (128 if args.device == "cuda" else 8), draft=args.draft,
+                 spec_k=args.spec_k, prefill_chunk=args.prefill_chunk,
                  adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb,
                  device=args.device)
     p = model_default_params(args.model)
@@ -153,6 +156,9 @@ def cmd_serve(args):
     import uvicorn
     from .server import create_app
     eng, params = build(args)
+    if args.warmup if args.warmup is not None else args.device == "cuda":
+        print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
+        print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
     print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
           file=sys.stderr)
     uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
@@ -252,6 +258,8 @@ def main(argv=None):
     add_common(p)
     p.add_argument("--host", default=DEFAULT_HOST, help="use 0.0.0.0 to allow other devices")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
+                   help="run every step shape once before serving (default: on for cuda)")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("bench", help="measure prefill/decode speed")
@@ -280,7 +288,7 @@ def main(argv=None):
                    help="the output layer in 4 bits too (Step 65: +0.6%% perplexity, 2.3x bf16 speed for one user)")
     p.add_argument("--calib-tokens", type=int, default=16384)
     p.add_argument("--window", type=int, default=512)
-    p.add_argument("--out", default=None, help="default: ember-q4.safetensors in the model directory")
+    p.add_argument("--out", default=None, help="default: ember/q4.safetensors in the model directory")
     p.set_defaults(func=cmd_quantize)
 
     p = sub.add_parser("ppl", help="perplexity on a text file (accuracy check)")

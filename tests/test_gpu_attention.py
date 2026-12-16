@@ -188,20 +188,26 @@ def prefill_case(seqs, H, KVH, D, dtype, seed=1):
 def test_prefill_tiled():
     """Step 68: the tiled prompt kernel against float64, per row: one sequence from 0, one from 37 (a chunk after a
     prefix), a 1-row "decode" tile, GQA 6:1, 7:1 and none; three empty tiles (graph padding) do nothing."""
+    import engine.gpu_attention as ga
     dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
     cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1)], 12, 2, 128),
              ([(5, 19)], 14, 2, 64), ([(0, 17)], 16, 16, 64)]
-    for dtype in dtypes:
-        for seqs, H, KVH, D in cases:
-            q, kp, vp, layer, tables, lens_t, tiles = prefill_case(seqs, H, KVH, D, dtype)
-            got = paged_prefill_attention(q, kp, vp, layer, tables, lens_t, tiles, D ** -0.5).double()
-            exact = reference(q, kp, vp, layer, tables, lens_t, D ** -0.5, acc=torch.float64)
-            if dtype != torch.float32:
-                exact = exact.to(dtype).double()
-            err = _err(got, exact, dtype)
-            print(f"  {str(dtype).removeprefix('torch.')} seqs {seqs} H {H}/{KVH} D {D}: max |err| {err:.2e} "
-                  f"(bar {_bar(dtype, 8.0):.1e})")
-            assert err <= _bar(dtype, 8.0), err
+    # Step 68b: tile rows and positions per step of the loop (16 = one pool block, Step 68)
+    shapes = [(8, 16), (8, 64), (16, 64), (16, 128)] if DEV == "cuda" else [(8, 16), (16, 64)]
+    saved = ga.PREFILL_TM, ga.PREFILL_BN
+    for (ga.PREFILL_TM, ga.PREFILL_BN), dtype, (seqs, H, KVH, D) in (
+            (sh, dt, c) for sh in shapes for dt in dtypes for c in cases):
+        print(f"  TM {ga.PREFILL_TM:2d} BN {ga.PREFILL_BN:3d}:", end="")
+        q, kp, vp, layer, tables, lens_t, tiles = prefill_case(seqs, H, KVH, D, dtype)
+        got = paged_prefill_attention(q, kp, vp, layer, tables, lens_t, tiles, D ** -0.5).double()
+        exact = reference(q, kp, vp, layer, tables, lens_t, D ** -0.5, acc=torch.float64)
+        if dtype != torch.float32:
+            exact = exact.to(dtype).double()
+        err = _err(got, exact, dtype)
+        print(f" {str(dtype).removeprefix('torch.')} seqs {seqs} H {H}/{KVH} D {D}: max |err| {err:.2e} "
+              f"(bar {_bar(dtype, 8.0):.1e})")
+        assert err <= _bar(dtype, 8.0), err
+    ga.PREFILL_TM, ga.PREFILL_BN = saved
 
 
 if __name__ == "__main__":

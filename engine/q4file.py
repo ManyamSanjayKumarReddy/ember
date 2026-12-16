@@ -1,6 +1,6 @@
 """4-bit weights saved to a file (BUILD_LOG Step 66).
 
-`ember-q4.safetensors`, next to the model's own files, holds every 4-bit matrix of `Transformer.to_4bit` as three
+`ember/q4.safetensors`, in a subfolder of the model's folder, holds every 4-bit matrix of `Transformer.to_4bit` as three
 tensors: `<name>.q` (uint8 [N, K/2], two weights per byte), `<name>.scale` and `<name>.min` (fp16 [N, K/group]).
 Names: `layers.<i>.wqkv`, `layers.<i>.wo`, `layers.<i>.w_gate_up`, `layers.<i>.w_down` (the engine's fused
 matrices) and `lm_head` if it is 4-bit. The norms, biases and the embedding still come from the model's files.
@@ -22,7 +22,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-FILE_NAME = "ember-q4.safetensors"
+# A subfolder (Step 71's fixes): model loaders such as vLLM read every *.safetensors at the top of a model folder, and
+# refused to start on our names when the file sat there as ember-q4.safetensors (Step 70). That name still loads.
+FILE_NAME = "ember/q4.safetensors"
+OLD_FILE_NAME = "ember-q4.safetensors"
 FORMAT, VERSION = "ember-q4", "1"
 NAMES = ("wqkv", "wo", "w_gate_up", "w_down")
 
@@ -31,14 +34,22 @@ def config_sha(model_dir: str | Path) -> str:
     return hashlib.sha256((Path(model_dir) / "config.json").read_bytes()).hexdigest()
 
 
-def default_path(model_dir: str | Path) -> Path:
-    return Path(model_dir) / FILE_NAME
+def default_path(model_dir: str | Path, reading: bool = False) -> Path:
+    """Where quantize writes; when reading, a file under the old name is found too (with a note)."""
+    new, old = Path(model_dir) / FILE_NAME, Path(model_dir) / OLD_FILE_NAME
+    if reading and not new.exists() and old.exists():
+        import sys
+        print(f"note: using {old}; other tools (e.g. vLLM) may try to load it as part of the model. "
+              f"Move it to {new}.", file=sys.stderr)
+        return old
+    return new
 
 
 def save(model, model_dir: str | Path, path: str | Path | None = None, calib_tokens: int = 0) -> Path:
     """Writes the 4-bit matrices of `model` (after `to_4bit`). Returns the file's path."""
     from .gpu_q4 import Q4Weight
     path = Path(path) if path else default_path(model_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
     tensors, groups, methods = {}, set(), set()
 
     def put(name: str, w) -> None:

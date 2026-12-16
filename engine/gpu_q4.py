@@ -29,6 +29,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from . import autotune_cache
+
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 # EMBER_AUTOTUNE=0: one fixed configuration per kernel, no autotuning (correctness tests: autotuning every test
 # shape, group size, batch size and dtype took >20 min on the L4 in Step 63's first run).
@@ -164,6 +166,7 @@ def q4_gemv(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> torc
         global _q4_tuned
         if _q4_tuned is None:
             _q4_tuned = triton.autotune(configs=CONFIGS, key=["N", "K", "G"])(_q4_gemv)
+            autotune_cache.attach("q4_gemv", _q4_tuned)        # earlier runs' choices on this GPU (Step 71)
         _q4_tuned[lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)](x, w.q, w.scale, w.min, bias, y, N, K=K,
                                                                     G=w.group, HAS_BIAS=b is not None)
     return y
@@ -309,6 +312,7 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
     if key not in _mm_tuned:
         cfgs = _mm2_configs(size, w.group) if matmul_version == 2 else _mm_configs(size == "small")
         _mm_tuned[key] = triton.autotune(configs=cfgs, key=["MB", "N", "K", "G"])(kernel)
+        autotune_cache.attach("q4_mm/" + "/".join(map(str, key)), _mm_tuned[key])
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
     _mm_tuned[key][grid](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args)
     return y

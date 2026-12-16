@@ -109,6 +109,8 @@ class Sequence:
         self.owner = None                  # whoever submitted it (e.g. the HTTP request)
         self.t_arrival = time.perf_counter()
         self.t_first: float | None = None
+        self.slot: int | None = None       # row in the engine's SeenTokens (Step 71), while running
+        self.seen_done = 0                 # history[:seen_done] is marked in that row
 
     # ------------------------------------------------------------- state
     @property
@@ -127,13 +129,20 @@ class Sequence:
 
     def advance(self, n_fed: int, logits: torch.Tensor) -> None:
         """Called after the forward pass with this sequence's last-token logits."""
+        if self.feed(n_fed):
+            self.take(self.sampler(logits, self.history))
+
+    def feed(self, n_fed: int) -> bool:
+        """n_fed tokens went through the model; True if a new token is due (not mid-prompt)."""
         self.computed += n_fed
-        if self.prefilling:
-            return                         # mid-prompt chunk: logits aren't needed yet
+        return not self.prefilling
+
+    def take(self, token: int) -> None:
+        """The token sampled for this step (the engine samples all sequences at once, Step 71)."""
         if self.t_first is None:
             self.t_first = time.perf_counter()
             self.stats.prefill_seconds = self.t_first - self.t_arrival
-        self._accept(self.sampler(logits, self.history))
+        self._accept(token)
 
     # ----------------------------------------------------------- output
     def _accept(self, token: int) -> None:

@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from . import autotune_cache
+
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 AUTOTUNE = os.environ.get("EMBER_AUTOTUNE", "1") != "0"     # 0: a fixed configuration (tests)
 
@@ -65,6 +67,7 @@ def gemv(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None) -> tor
         global _gemv_tuned
         if _gemv_tuned is None:
             _gemv_tuned = triton.autotune(configs=CONFIGS, key=["N", "K"])(_gemv)
+            autotune_cache.attach("gemv", _gemv_tuned)         # earlier runs' choices on this GPU (Step 71)
         _gemv_tuned[lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)](x, w, bias, y, N, K, HAS_BIAS=b is not None)
     return y
 

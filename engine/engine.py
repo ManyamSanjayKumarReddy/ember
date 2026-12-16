@@ -27,6 +27,7 @@ from typing import Iterator
 import torch
 
 from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
+from .batch_sampler import SeenTokens, sample
 from .model import Transformer
 from .prefix_cache import PrefixCache
 from .sampler import Sampler, SamplingParams
@@ -68,7 +69,7 @@ DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch
 class Engine:
     def __init__(self, model_dir: str | Path, dtype: str = "float32",
                  max_seq: int = 4096, threads: int | None = None,
-                 prefill_chunk: int = 256, quant: str = "auto",
+                 prefill_chunk: int | None = None, quant: str = "auto",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
                  prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu"):
@@ -82,7 +83,9 @@ class Engine:
                                        device=device)
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
-        self.prefill_chunk = prefill_chunk
+        # Prompt tokens per step (with the decode tokens): 256 on a CPU; 2,048 on a GPU, where a step of 2,048 rows
+        # costs about as much as one of 256 and 128 users' prompts otherwise queue for ~64 steps (Step 71).
+        self.prefill_chunk = prefill_chunk or (2048 if self.model.device.type == "cuda" else 256)
         # Max sequences running at once; more wait in `self.waiting`.
         self.max_batch = max_batch
         # Keeps KV caches of finished requests so a prompt that starts the same
@@ -94,6 +97,11 @@ class Engine:
         if eos is not None:
             stop_ids.add(eos)
         self.stop_ids = stop_ids
+
+        # Step 71: all sequences of a step sample at once, where the logits are.
+        self.seen = SeenTokens(max_batch, self.cfg.vocab_size, self.model.device)
+        self.gen = torch.Generator(device=self.model.device)
+        self.gen.seed()
 
         self.waiting: list[Sequence] = []   # submitted, no KV cache yet
         self.running: list[Sequence] = []   # prefilling or decoding
@@ -170,10 +178,14 @@ class Engine:
             # prefix of its prompt from an earlier request (Stage 4).
             seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
             seq.computed = seq.stats.cached_tokens = reused
+            seq.slot, seq.seen_done = self.seen.take(), 0
             self.running.append(seq)
 
     def _retire(self, seq: Sequence) -> None:
         self.running.remove(seq)
+        if seq.slot is not None:
+            self.seen.give_back(seq.slot)
+            seq.slot = None
         # cached_tokens() is exactly what the cache holds, so the stored entry is
         # consistent even if the request was cancelled midway.
         self.prefix_cache.release(seq.cache, seq.cached_tokens())
@@ -183,6 +195,31 @@ class Engine:
         # lets their blocks go back to the pool when that entry is evicted, even if the caller
         # keeps the Sequence object (Step 53).
         seq.cache = seq.draft_cache = None
+
+    def warmup(self) -> float:
+        """Run every step shape a server will meet once, before the first request (Step 71's fixes): Triton compiles
+        and autotunes our kernels and the CUDA graphs are recorded now, not during a user's request (vLLM does the
+        same at start-up). Decode steps of 1, 2, 4, ... max_batch sequences, their 8-token prompts (8 to 8 x
+        max_batch rows) and one full prompt chunk. Returns the seconds it took."""
+        from . import autotune_cache
+        t0 = time.perf_counter()
+        params = SamplingParams(temperature=0, max_tokens=2, ignore_eos=True)
+        n, sizes = 1, []
+        while n <= self.max_batch:
+            sizes.append(n)
+            n *= 2
+        jobs = [[[(i * 7 + j) % 1000 + 10 for j in range(8)] for i in range(n)] for n in sizes]
+        jobs.append([[(j % 1000) + 10 for j in range(min(self.prefill_chunk + 1, self.max_seq - 4))]])
+        for prompts in jobs:
+            seqs = [self.new_sequence(p, params) for p in prompts]
+            for s in seqs:
+                self.submit(s)
+            while not all(s.done for s in seqs):
+                self.step()
+            for s in seqs:
+                s.drain()
+        autotune_cache.save()
+        return time.perf_counter() - t0
 
     def _cleanup(self) -> None:
         for seq in [s for s in self.running if s.done or s.cancelled]:
@@ -230,13 +267,31 @@ class Engine:
                 budget -= len(tokens)
 
         logits = self.model.forward_batch(
-            [(torch.tensor(tokens), seq.cache, seq.computed) for seq, tokens in batch])
-        for (seq, tokens), row in zip(batch, logits):
-            seq.advance(len(tokens), row)
+            [(torch.tensor(tokens), seq.cache, seq.computed) for seq, tokens in batch], on_device=True)
+        due = [i for i, (seq, tokens) in enumerate(batch) if seq.feed(len(tokens))]
+        if due:
+            seqs = [batch[i][0] for i in due]
+            for seq, tok in zip(seqs, self._sample(seqs, logits, due)):
+                seq.take(tok)
+        for seq, _ in batch:
             # newly completed blocks become findable for other requests right away (Step 54)
             self.prefix_cache.note(seq.cache, seq.history, seq.computed)
         self._cleanup()
         return True
+
+    def _sample(self, seqs: list[Sequence], logits: torch.Tensor, rows: list[int]) -> list[int]:
+        """One token for each of seqs (their logits: rows of `logits`), all at once (Step 71)."""
+        if len(rows) < logits.shape[0]:
+            logits = logits[torch.tensor(rows, device=logits.device)]
+        params = [s.params for s in seqs]
+        seen = None
+        if any(p.repetition_penalty != 1.0 for p in params):
+            slots = [s.slot for s in seqs]
+            done = self.seen.update(slots, [s.history for s in seqs], [s.seen_done for s in seqs])
+            for s, d in zip(seqs, done):
+                s.seen_done = d
+            seen = self.seen.mask[torch.tensor(slots, device=self.seen.mask.device)]
+        return sample(logits, params, seen, self.gen, [s.sampler for s in seqs], [s.history for s in seqs])
 
     # ----------------------------------------------- speculative decoding
     def _speculative_step(self, seq: Sequence) -> None:

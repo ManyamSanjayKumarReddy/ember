@@ -111,9 +111,11 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
                    layer, scale, table_stride,
                    s_blk, s_layer, s_slot, s_kvh,
                    G: tl.constexpr, G_PAD: tl.constexpr, TM: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
-                   BS: tl.constexpr, IEEE: tl.constexpr):
+                   BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr):
     """One program per (tile, KV head): up to TM consecutive rows of ONE sequence (same block table, lengths
-    increasing by one), all G query heads of this KV head: a [TM * G_PAD, D] query block sharing each key tile."""
+    increasing by one), all G query heads of this KV head: a [TM * G_PAD, D] query block sharing each key tile.
+    Each step of the loop takes BN positions (Step 68b: BN / BS pool blocks, each found through the table; Step 68
+    took one block, 16 positions, too small a product for the tensor cores)."""
     M: tl.constexpr = TM * G_PAD
     t = tl.program_id(0)
     h = tl.program_id(1)
@@ -126,7 +128,7 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
         row = (r0 + tl.minimum(i, nr - 1)).to(tl.int64)
         q_rows = row * (KVH * G) + h * G + tl.minimum(g, G - 1)
         d = tl.arange(0, D)
-        s = tl.arange(0, BS)
+        s = tl.arange(0, BN)
         q = tl.load(q_ptr + q_rows[:, None] * D + d[None, :], mask=ok[:, None], other=0.0)
         qlen = tl.load(lens_ptr + row)         # each query's own length: the causal mask
         n = tl.load(lens_ptr + r0 + nr - 1)    # the tile's longest row (its last)
@@ -135,12 +137,13 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
         acc = tl.zeros([M, D], tl.float32)
         tab = tables_ptr + r0.to(tl.int64) * table_stride
         b = 0
-        while b * BS < n:
-            blk = tl.load(tab + b).to(tl.int64)
-            offs = blk * s_blk + layer * s_layer + h * s_kvh + s[:, None] * s_slot + d[None, :]
-            pos = b * BS + s
-            k = tl.load(k_ptr + offs, mask=(pos < n)[:, None], other=0.0)
-            v = tl.load(v_ptr + offs, mask=(pos < n)[:, None], other=0.0)
+        while b * BN < n:
+            pos = b * BN + s
+            inside = pos < n
+            blk = tl.load(tab + pos // BS, mask=inside, other=0).to(tl.int64)     # each position's pool block
+            offs = (blk * s_blk + layer * s_layer + h * s_kvh + (pos % BS) * s_slot)[:, None] + d[None, :]
+            k = tl.load(k_ptr + offs, mask=inside[:, None], other=0.0)
+            v = tl.load(v_ptr + offs, mask=inside[:, None], other=0.0)
             if IEEE:
                 sc = tl.dot(q, tl.trans(k), input_precision="ieee")
             else:
@@ -195,10 +198,14 @@ def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
 
 
 PREFILL_TM = 8          # rows per tile of the prompt kernel (Step 68)
+PREFILL_BN = 64         # positions per step of its loop (Step 68b; Step 68: 16, one pool block)
+PREFILL_WARPS = 4       # chosen by the L4 sweep (gpu/check_attention.py)
 
 
-def prefill_tiles(row_counts: list[int], tm: int = PREFILL_TM) -> list[tuple[int, int]]:
-    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm; tiles never span two."""
+def prefill_tiles(row_counts: list[int], tm: int | None = None) -> list[tuple[int, int]]:
+    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm (default: PREFILL_TM as it
+    is now, so the tiles match the kernel); tiles never span two."""
+    tm = tm or PREFILL_TM
     tiles, r = [], 0
     for T in row_counts:
         for a in range(0, T, tm):
@@ -225,8 +232,9 @@ def paged_prefill_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch
     tiles = tiles.reshape(-1, 2).contiguous()
     _paged_prefill[(tiles.shape[0], KVH)](q, k_pool, v_pool, tables, lens, tiles, out, layer, scale,
                                           tables.stride(0), sb, sl, ss, sk, G=G,
-                                          G_PAD=max(triton.next_power_of_2(G), 16 // PREFILL_TM), TM=PREFILL_TM, KVH=KVH, D=D, BS=BS,
-                                          IEEE=q.dtype == torch.float32)
+                                          G_PAD=max(triton.next_power_of_2(G), 16 // PREFILL_TM), TM=PREFILL_TM,
+                                          KVH=KVH, D=D, BS=BS, BN=max(PREFILL_BN, BS),
+                                          IEEE=q.dtype == torch.float32, num_warps=PREFILL_WARPS)
     return out
 
 
