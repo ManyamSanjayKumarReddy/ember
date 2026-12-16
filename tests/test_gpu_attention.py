@@ -145,6 +145,14 @@ def _bar(dtype, big):
     return 2e-6 * max(1.0, big) if dtype == torch.float32 else 1e-2
 
 
+def _err(got, exact, dtype):
+    """float32: largest absolute error. bf16: largest error relative to max(1, |exact|), so the 1e-2 bar allows one
+    bf16 step at any size (an output in [2, 4) that rounds the other way is off by 2^-6 = 0.0156: seen on the L4 in
+    Step 68 for the 300-row tiled case; a flat 1e-2 only allowed half a step there)."""
+    d = (got - exact).abs()
+    return (d if dtype == torch.float32 else d / exact.abs().clamp(min=1.0)).max().item()
+
+
 def test_splits():
     """Step 68: the positions split over S programs per (row, KV head), merged by _combine: every S against float64,
     lengths where some shares are empty (1, 15 with S = 16) and long ones (3,000)."""
@@ -156,7 +164,7 @@ def test_splits():
             exact = exact.to(dtype).double()
         for S in (1, 2, 4, 16):
             got = paged_decode_attention(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, splits=S).double()
-            err = (got - exact).abs().max().item()
+            err = _err(got, exact, dtype)
             print(f"  {str(dtype).removeprefix('torch.')} S={S:2d}: max |err| {err:.2e} (bar {_bar(dtype, 8.0):.1e})")
             assert err <= _bar(dtype, 8.0), (S, err)
 
@@ -190,7 +198,7 @@ def test_prefill_tiled():
             exact = reference(q, kp, vp, layer, tables, lens_t, D ** -0.5, acc=torch.float64)
             if dtype != torch.float32:
                 exact = exact.to(dtype).double()
-            err = (got - exact).abs().max().item()
+            err = _err(got, exact, dtype)
             print(f"  {str(dtype).removeprefix('torch.')} seqs {seqs} H {H}/{KVH} D {D}: max |err| {err:.2e} "
                   f"(bar {_bar(dtype, 8.0):.1e})")
             assert err <= _bar(dtype, 8.0), err
