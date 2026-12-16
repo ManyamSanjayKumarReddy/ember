@@ -93,8 +93,11 @@ docker run --rm --gpus all -v $PWD/models:/models ember:cuda \
 docker run --rm --gpus all -p 8000:8000 -v $PWD/models:/models ember:cuda \
     serve --model /models/Qwen2.5-1.5B-Instruct --quant q4
 ```
-Needs an NVIDIA driver 560+ and the NVIDIA Container Toolkit on the host. The first request takes ~45 s while the
-GPU kernels compile and the CUDA graphs are recorded; after that, replies start at once (BUILD_LOG Step 69).
+Needs an NVIDIA driver 560+ and the NVIDIA Container Toolkit on the host. On the GPU the server warms up before it
+answers (compiles the kernels, records the CUDA graphs, tunes the 4-bit kernels: ~20 s bf16, ~3.5 min the first time
+for 4-bit, ~12 s on later starts, whose tuning is kept in `~/.cache/ember`; mount a volume there to keep it across
+containers). It serves up to 128 requests at once by default (`--max-batch`), 2,048 prompt tokens per step
+(`--prefill-chunk`). BUILD_LOG Steps 69 and 71.
 
 ### Using the API
 
