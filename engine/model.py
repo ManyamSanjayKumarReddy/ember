@@ -321,26 +321,32 @@ class KVCache:
 
 @dataclass
 class DecodeMeta:
-    """Per decode step, on the device (Step 56): see Transformer._decode_meta."""
-    tables: torch.Tensor        # int32 [B, max blocks], rows padded with 0
-    lens: torch.Tensor          # int32 [B]: positions each user sees, incl. the new token
-    write_block: torch.Tensor   # int64 [B]: block of each user's new key/value
-    write_slot: torch.Tensor    # int64 [B]: its slot in that block
+    """Per step, on the device (Step 56; rows since Step 67): see Transformer._decode_meta. One row per new token:
+    a decode step has one row per user, a prompt chunk of T tokens T rows of one sequence."""
+    tables: torch.Tensor        # int32 [rows, max blocks]: the row's sequence's block table, padded with 0
+    lens: torch.Tensor          # int32 [rows]: positions the row sees, incl. its own (= position + 1)
+    write_block: torch.Tensor   # int64 [rows]: block of the row's new key/value
+    write_slot: torch.Tensor    # int64 [rows]: its slot in that block
 
 
-GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64)   # batch sizes recorded as CUDA graphs (Step 57)
+# Row counts recorded as CUDA graphs: decode batches (Step 57) and, since Step 67, prompt chunks and mixed batches.
+GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+MAX_LOGIT_ROWS = 64   # sequences per graph: lm_head runs on one row per sequence, never on a whole chunk
 
 
 class DecodeGraphs:
-    """Decode steps on static buffers, replayed as CUDA graphs (BUILD_LOG Step 57).
+    """Steps on static buffers, replayed as CUDA graphs (BUILD_LOG Step 57; any rows since Step 67).
 
     A graph replays the exact kernels it recorded, on the exact memory it recorded, so every input
-    lives in one fixed int32 device buffer per batch size n, laid out as
-        tokens[n] | positions[n] | write block[n] | write slot[n] | lengths[n] | block tables[n, W]
-    and is refreshed with one copy before each replay. A batch of B users runs the smallest recorded
-    size n >= B; rows B..n-1 are padding that writes and reads only `spare`, one KV block reserved
-    from the pool for good. W covers the model's longest context; the kernel reads only as many
-    blocks as each length needs. On a CPU (tests) the same buffers run eagerly, without recording.
+    lives in one fixed int32 device buffer per row count n, laid out as
+        tokens[n] | positions[n] | write block[n] | write slot[n] | lengths[n] | block tables[n, W] | logit rows[L]
+    and is refreshed with one copy before each replay. A row is one new token: a decode step has one
+    per user, a prompt chunk of T tokens T rows of one sequence (lengths start+1..start+T: the causal
+    mask). A step of R rows runs the smallest recorded size n >= R; rows R..n-1 are padding that writes
+    and reads only `spare`, one KV block reserved from the pool for good. W covers the model's longest
+    context; the kernel reads only as many blocks as each length needs. L = min(n, MAX_LOGIT_ROWS) slots
+    say which row's logits each sequence returns (its last). On a CPU (tests) the same buffers run
+    eagerly, without recording.
     """
 
     def __init__(self, model: "Transformer"):
@@ -359,28 +365,36 @@ class DecodeGraphs:
         return self._variants.setdefault(self.model._step_variant(), {})
 
     @staticmethod
-    def size_for(B: int) -> int | None:
-        return next((n for n in GRAPH_SIZES if n >= B), None)
+    def logit_rows(n: int) -> int:
+        return min(n, MAX_LOGIT_ROWS)
+
+    @staticmethod
+    def size_for(rows: int, seqs: int | None = None) -> int | None:
+        """The recorded row count for `rows` rows of `seqs` sequences (default: one row each), or None."""
+        n = next((n for n in GRAPH_SIZES if n >= rows), None)
+        return n if n is not None and (seqs or rows) <= DecodeGraphs.logit_rows(n) else None
 
     def _fill(self, host: np.ndarray, n: int, seqs: list) -> None:
-        W, bs = self.W, BLOCK_SIZE
+        W = self.W
+        L = self.logit_rows(n)
         host[:] = 0
         host[2 * n:3 * n] = self.spare                       # padding rows: the spare block, slot 0,
         host[4 * n:5 * n] = 1                                # length 1
-        tables = host[5 * n:].reshape(n, W)
+        tables = host[5 * n:5 * n + n * W].reshape(n, W)
         tables[:] = self.spare
+        out = host[5 * n + n * W:]
+        assert out.shape[0] == L
+        r = 0
         for i, (tok, cache, start) in enumerate(seqs):
-            used = BlockPool.blocks_for(start + 1)
-            host[i] = int(tok[0])
-            host[n + i] = start
-            host[2 * n + i] = cache.blocks[start // bs]
-            host[3 * n + i] = start % bs
-            host[4 * n + i] = start + 1
-            tables[i, :used] = cache.blocks[:used]
+            T = len(tok)
+            _rows_into(host[:n], host[n:2 * n], host[2 * n:3 * n], host[3 * n:4 * n], host[4 * n:5 * n],
+                       tables, r, tok, cache, start)
+            out[i] = r + T - 1                               # the sequence's last row gives its logits
+            r += T
 
     def _setup(self, n: int) -> tuple:
         m = self.model
-        host_t = torch.zeros(n * (5 + self.W), dtype=torch.int32, pin_memory=self.record)
+        host_t = torch.zeros(n * (5 + self.W) + self.logit_rows(n), dtype=torch.int32, pin_memory=self.record)
         host = host_t.numpy()
         self._fill(host, n, [])                              # all padding: warm-up writes only the spare block
         buf = host_t.to(m.device)
@@ -400,9 +414,10 @@ class DecodeGraphs:
         return host_t, buf, logits, graph
 
     def run(self, seqs: list) -> torch.Tensor:
-        """One decode step for seqs (one new token each, caches prepared); float32 logits [B, V] on the host."""
+        """One step for seqs (any new tokens each, caches prepared); float32 logits of each sequence's last token
+        [len(seqs), V] on the host."""
         B = len(seqs)
-        n = self.size_for(B)
+        n = self.size_for(sum(len(t) for t, _, _ in seqs), B)
         if n not in self.runs:
             self.runs[n] = self._setup(n)
         host_t, buf, logits, graph = self.runs[n]
@@ -413,6 +428,19 @@ class DecodeGraphs:
         else:
             logits = self.model._decode_step(buf, n, self.W)
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
+
+
+def _rows_into(tokens, positions, wblock, wslot, lens, tables, r: int, tok, cache: "KVCache", start: int) -> None:
+    """Write sequence rows r..r+T-1 (its T new tokens at positions start..start+T-1) into the step's arrays."""
+    T = len(tok)
+    pos = np.arange(start, start + T)
+    blocks = np.asarray(cache.blocks[:BlockPool.blocks_for(start + T)], dtype=np.int32)
+    tokens[r:r + T] = tok.numpy() if isinstance(tok, torch.Tensor) else tok
+    positions[r:r + T] = pos
+    wblock[r:r + T] = blocks[pos // BLOCK_SIZE]
+    wslot[r:r + T] = pos % BLOCK_SIZE
+    lens[r:r + T] = pos + 1
+    tables[r:r + T, :len(blocks)] = blocks
 
 
 # ----------------------------------------------------------------------------
@@ -705,8 +733,8 @@ class Transformer:
     # CPU, without recording (the static-buffer path, for tests); "off": the Step 56 path.
     cuda_graphs = "auto"
 
-    def _use_graphs(self, n_seqs: int) -> bool:
-        if self.cuda_graphs == "off" or DecodeGraphs.size_for(n_seqs) is None:
+    def _use_graphs(self, rows: int, n_seqs: int | None = None) -> bool:
+        if self.cuda_graphs == "off" or DecodeGraphs.size_for(rows, n_seqs) is None:
             return False
         return self.cuda_graphs == "on" or self.device.type == "cuda"
 
@@ -775,27 +803,37 @@ class Transformer:
         return (self._use_fused(), gemv, self.gemv_skip if gemv else None)
 
     def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
-        """One decode step for n users whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU
-        work, no reads back to the host, so it can be recorded as a CUDA graph. Returns logits [n, V]."""
+        """One step of n rows whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU work, no reads
+        back to the host, so it can be recorded as a CUDA graph. Returns the logits of the logit rows [L, V]."""
         tokens, positions = buf[:n].long(), buf[n:2 * n].long()
-        meta = DecodeMeta(tables=buf[5 * n:].view(n, W), lens=buf[4 * n:5 * n],
+        meta = DecodeMeta(tables=buf[5 * n:5 * n + n * W].view(n, W), lens=buf[4 * n:5 * n],
                           write_block=buf[2 * n:3 * n].long(), write_slot=buf[3 * n:4 * n].long())
+        out_rows = buf[5 * n + n * W:].long()
         cos, sin = self.rope_cos[positions], self.rope_sin[positions]
-        x = self.embed[tokens].to(self.dtype)
+        return self._rows_forward(self.embed[tokens].to(self.dtype), cos, sin, meta, out_rows)
+
+    def _rows_forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, meta: "DecodeMeta",
+                      out_rows: torch.Tensor | None) -> torch.Tensor:
+        """Every layer for the rows in x (one new token each, any mix of sequences: Step 67), attention through
+        the kernel and `meta`; then lm_head on `out_rows` (None: on every row). Graph-safe: no host reads."""
         eps = self.cfg.rms_norm_eps
         if self._use_fused():
-            return self._decode_layers_fused(x, cos, sin, meta)
-        ones = [1] * n
+            h = self._decode_layers_fused(x, cos, sin, meta)          # already through the final norm
+            return linear(h if out_rows is None else h[out_rows], self.lm_head)
+        ones = [1] * x.shape[0]
         for i, L in enumerate(self.layers):
             x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        if out_rows is not None:
+            x = x[out_rows]
         return linear(rms_norm(x, self.final_norm, eps), self.lm_head)
 
     def _decode_layers_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                              meta: "DecodeMeta") -> torch.Tensor:
         """The layers of `_decode_step` with fused small ops (Step 59): per layer 4 matmuls, the attention
         kernel and 4 fused kernels. The residual add after attention is done by the MLP's norm kernel, the
-        one after the MLP by the next layer's attention norm (or the final norm)."""
+        one after the MLP by the next layer's attention norm (or the final norm). Returns the final norm's
+        output for every row (the caller picks rows for lm_head)."""
         from .gpu_attention import paged_decode_attention
         from .gpu_fused import add_rms_norm, rope_kv_write, silu_mul
         cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
@@ -819,31 +857,37 @@ class Transformer:
             m = mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
             nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
             x, h = add_rms_norm(x, m, nxt, eps)
-        return mm(h, self.lm_head)
+        return h
+
+    # Step 67: prompt chunks, mixed batches and speculative checks (more than one new token per sequence) as rows
+    # through the attention kernel and the fused step, like decode rows. "auto": with the kernel; "off": such
+    # batches take the Step 55 path (per-sequence PyTorch attention), as before Step 67.
+    fused_prompts = "auto"
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
-        if any(T != 1 for T in lens) or self.attention_kernel == "off":
+        if self.attention_kernel == "off" or (self.fused_prompts == "off" and any(T != 1 for T in lens)):
             return False
         return self.attention_kernel == "on" or self.device.type == "cuda"
 
-    def _decode_meta(self, seqs: list) -> "DecodeMeta":
-        """What the kernel needs for one decode step, built once per step on the host and copied
-        to the device in one go; all layers reuse it: padded block tables, each user's length
-        (including the new token), and the block and slot its new key/value goes to."""
-        B, bs = len(seqs), BLOCK_SIZE
-        used = [BlockPool.blocks_for(start + 1) for _, _, start in seqs]
-        W = max(used)
-        buf = np.zeros(B * W + 3 * B, dtype=np.int32)
-        tables = buf[:B * W].reshape(B, W)
-        for i, ((_, cache, start), n) in enumerate(zip(seqs, used)):
-            tables[i, :n] = cache.blocks[:n]
-            buf[B * W + i] = start + 1
-            buf[B * W + B + i] = cache.blocks[start // bs]
-            buf[B * W + 2 * B + i] = start % bs
+    def _decode_meta(self, seqs: list, lens: list[int] | None = None) -> "DecodeMeta":
+        """What the kernel needs for one step, built once per step on the host and copied to the device in one
+        go; all layers reuse it. One row per new token (Step 67): its sequence's block table (padded), its length
+        (position + 1) and the block and slot its key/value goes to."""
+        lens = lens or [len(t) for t, _, _ in seqs]
+        R = sum(lens)
+        W = max(BlockPool.blocks_for(start + T) for (_, _, start), T in zip(seqs, lens))
+        buf = np.zeros(R * W + 3 * R, dtype=np.int32)
+        tables = buf[:R * W].reshape(R, W)
+        scratch = np.zeros((2, R), dtype=np.int32)       # tokens and positions: not needed here
+        r = 0
+        for (tok, cache, start), T in zip(seqs, lens):
+            _rows_into(scratch[0], scratch[1], buf[R * W + R:R * W + 2 * R], buf[R * W + 2 * R:],
+                       buf[R * W:R * W + R], tables, r, np.zeros(T, dtype=np.int32), cache, start)
+            r += T
         t = torch.from_numpy(buf).to(self.device)
-        return DecodeMeta(tables=t[:B * W].view(B, W), lens=t[B * W:B * W + B],
-                          write_block=t[B * W + B:B * W + 2 * B].long(),
-                          write_slot=t[B * W + 2 * B:].long())
+        return DecodeMeta(tables=t[:R * W].view(R, W), lens=t[R * W:R * W + R],
+                          write_block=t[R * W + R:R * W + 2 * R].long(),
+                          write_slot=t[R * W + 2 * R:].long())
 
     def _attention(self, x: torch.Tensor, L: LayerWeights, layer_idx: int,
                    seqs: list, lens: list[int], cos: torch.Tensor,
@@ -976,8 +1020,9 @@ class Transformer:
         for (_, cache, start), T in zip(seqs, lens):
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
-        if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(len(seqs)):
-            # Step 57: a decode step as one CUDA graph replay (inputs copied in, logits copied out).
+        if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(sum(lens), len(seqs)):
+            # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
+            # prompt chunks and mixed batches (rows, not users).
             logits = self._decode_graphs().run(seqs)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
@@ -1004,8 +1049,18 @@ class Transformer:
             xn, cn, sn = x.numpy(), cos.contiguous().numpy(), sin.contiguous().numpy()
             self._rust_stack().forward_paged(xn, pool.k.numpy(), pool.v.numpy(), [c.table() for _, c, _ in seqs],
                                              [s for _, _, s in seqs], lens, cn, sn, eps)
+        elif self._use_attention_kernel(lens):
+            # Step 67: any rows through the kernel (and the fused ops), eagerly: more rows or sequences than a graph.
+            meta = self._decode_meta(seqs, lens)
+            out_rows = None if all_logits else torch.tensor(lens, device=self.device).cumsum(0) - 1
+            logits = self._rows_forward(x, cos, sin, meta, out_rows)
+            for (_, cache, start), T in zip(seqs, lens):
+                cache.length = start + T
+            if all_logits:
+                assert len(seqs) == 1, "all_logits is only supported for a single sequence"
+            return logits.float().cpu()
         else:
-            meta = self._decode_meta(seqs) if self._use_attention_kernel(lens) else None
+            meta = None
             for i, L in enumerate(self.layers):
                 x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin, meta)
                 x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
