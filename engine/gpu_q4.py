@@ -301,6 +301,10 @@ def _mm2_configs(size: str, group: int):
                 for bm, bn, w in ((64, 64, 4), (64, 128, 4), (64, 128, 8), (128, 64, 4), (128, 64, 8),
                                   (128, 128, 8), (64, 256, 8), (128, 256, 8))
                 for bk in (32, 64) for st in (2, 3, 4)]
+        # ... and the "large" ones: at 96-128 rows w_down (K = 8,960) was faster with 32-row tiles (Step 72's sweep)
+        cfgs += [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
+                 for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
+        cfgs = list({(tuple(c.kwargs.items()), c.num_warps, c.num_stages): c for c in cfgs}.values())
     else:
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
                 for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
@@ -360,18 +364,35 @@ def _choices() -> dict:
 
 
 def _time(fn, reps: int = 10) -> float:
-    """Milliseconds per call (median of `reps`), after one untimed call (it may autotune or compile)."""
+    """GPU milliseconds per call, after one untimed call (it may autotune or compile). The calls are recorded as one
+    CUDA graph and its replays timed, as they run when serving: timing calls launched one by one from Python also
+    counts the launches (~100 µs through Triton's autotuner, more than a small matrix takes; Step 72's first sweep)."""
     fn()
     torch.cuda.synchronize()
+    try:
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            fn()
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(reps):
+                fn()
+        run = graph.replay
+        per = reps
+    except RuntimeError:            # cannot record here: time eager calls (launches included)
+        run, per = fn, 1
+    run()
     times = []
-    for _ in range(reps):
+    for _ in range(5 if per > 1 else reps):
         a, z = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         a.record()
-        fn()
+        run()
         z.record()
         z.synchronize()
-        times.append(a.elapsed_time(z))
-    return sorted(times)[reps // 2]
+        times.append(a.elapsed_time(z) / per)
+    return sorted(times)[len(times) // 2]
 l2_bytes = 32 * 2**20       # the L4's L2 is 48 MB; leave room for the activations and the 4-bit matrix itself
 
 

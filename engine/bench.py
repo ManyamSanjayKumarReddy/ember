@@ -66,8 +66,10 @@ def _decode_batch(model: Transformer, batch: int, n_steps: int, context: int):
     _sync(model)
     t = time.perf_counter()
     for _ in range(n_steps):
-        logits = model.forward_batch([(tok, c, c.length) for tok, c in zip(toks, caches)])
-        toks = [torch.tensor([int(i)]) for i in logits.argmax(-1)]
+        # The next tokens are picked where the logits are, as the server does since Step 71 (until Step 74 the bench
+        # copied all of them to the host: 39 MB per step at 64 users, and took the argmax on the CPU).
+        logits = model.forward_batch([(tok, c, c.length) for tok, c in zip(toks, caches)], on_device=True)
+        toks = [[i] for i in logits.argmax(-1).tolist()]
     _sync(model)
     return time.perf_counter() - t
 
