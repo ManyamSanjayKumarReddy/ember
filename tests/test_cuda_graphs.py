@@ -67,7 +67,9 @@ def test_graph_path_matches():
               f"vs kernel {worst['kernel']:.2e}, vs PyTorch {worst['torch']:.2e} (bar 1e-3), same tokens")
         assert max(worst.values()) < 1e-3
     g = m._decode_graphs()
-    assert sorted(g.runs) == [1, 4, 8], sorted(g.runs)
+    # decode steps of 1, 3, 5 users ran the 1-, 4- and 8-row graphs; since Step 67 the prompts (5-31 tokens) run as
+    # row graphs too, so other sizes may be recorded as well
+    assert {1, 4, 8} <= set(g.runs), sorted(g.runs)
     assert all(r[3] is not None for r in g.runs.values()) == (DEV == "cuda")
     # The spare block is held by the graphs for good and by nobody else.
     assert m.kv_pool().refs[g.spare] == 1
