@@ -192,8 +192,9 @@ def test_prefill_tiled():
     dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
     cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1)], 12, 2, 128),
              ([(5, 19)], 14, 2, 64), ([(0, 17)], 16, 16, 64)]
-    # Step 68b: tile rows and positions per step of the loop (16 = one pool block, Step 68)
-    shapes = [(8, 16), (8, 64), (16, 64), (16, 128)] if DEV == "cuda" else [(8, 16), (16, 64)]
+    # Step 68b: tile rows and positions per step of the loop: Step 68's (16 = one pool block), the L4 sweep's two
+    # winners (16, 64 is the default) and 8 x 64. (16 x 128 needs 128 KB of shared memory in float32: over the L4's 99.)
+    shapes = [(8, 16), (8, 64), (16, 32), (16, 64)] if DEV == "cuda" else [(8, 16), (16, 64)]
     saved = ga.PREFILL_TM, ga.PREFILL_BN
     for (ga.PREFILL_TM, ga.PREFILL_BN), dtype, (seqs, H, KVH, D) in (
             (sh, dt, c) for sh in shapes for dt in dtypes for c in cases):

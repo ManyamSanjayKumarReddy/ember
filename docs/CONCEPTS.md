@@ -1044,3 +1044,10 @@ better than. The scoreboard's S3 counts total tokens/s only while each user's p9
 vLLM runs 4-bit checkpoints (AWQ, GPTQ) through Marlin, a hand-tuned CUDA kernel that keeps the 4-bit weights packed
 in a layout made for the tensor cores and unpacks them in registers, so 4-bit weights stay fast with many users at
 once. It is the yardstick for our own 4-bit kernels (Steps 61–66), which unpack with Triton and then use cuBLAS.
+
+### Batched sampling on the GPU
+Sampling picks each sequence's next token from its logits row (151,936 scores for Qwen). Done one sequence at a time on
+the CPU, every row must first be copied from the GPU (600 KB each) and scanned alone: with 128 users that was most of
+each step (Step 70). Batched, the penalties, temperature, top-k/top-p/min-p and the draw run as a few operations over
+all rows at once where the logits already are, and only the chosen token ids (a few bytes each) go to the CPU. The
+math per row is unchanged; only where and how many at a time.
