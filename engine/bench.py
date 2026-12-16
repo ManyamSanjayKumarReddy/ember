@@ -2,6 +2,10 @@
 
 We call the model directly (not Engine.generate) so that stop tokens can't end
 a run early, and use fixed random token IDs so every run does identical work.
+
+On a GPU (2026-12-16) every timing waits for the GPU to finish (`_sync`), and decode
+goes through forward_batch, the CUDA graph path the server uses, so the numbers
+match gpu/check_*.py.
 """
 
 from __future__ import annotations
@@ -14,22 +18,41 @@ import torch
 from .model import Transformer
 
 
+def _sync(model: Transformer):
+    """GPU work runs asynchronously: wait for it before reading the clock."""
+    if model.device.type == "cuda":
+        torch.cuda.synchronize()
+
+
 def _prefill(model: Transformer, tokens: torch.Tensor, chunk: int):
     cache = model.new_cache(len(tokens) + 1)
+    _sync(model)
     t = time.perf_counter()
     for s in range(0, len(tokens), chunk):
         model.forward(tokens[s:s + chunk], cache, start=s)
+    _sync(model)
     return time.perf_counter() - t
 
 
-def _decode(model: Transformer, n_tokens: int, context: int):
+def _decode(model: Transformer, n_tokens: int, context: int, batched: bool | None = None):
+    """batched (default: on a GPU): one-user forward_batch steps, as the server decodes (CUDA graphs)."""
+    if batched is None:
+        batched = model.device.type == "cuda"
     cache = model.new_cache(context + n_tokens + 1)
     model.forward(torch.randint(0, model.cfg.vocab_size, (context,)), cache, start=0)
     tok = torch.tensor([0])
+    if batched:                                       # warm-up: records this batch size's graph
+        model.forward_batch([(tok, cache, cache.length)])
+    _sync(model)
     t = time.perf_counter()
     for _ in range(n_tokens):
-        logits = model.forward(tok, cache, start=cache.length)
-        tok = logits[-1].argmax().view(1)
+        if batched:
+            logits = model.forward_batch([(tok, cache, cache.length)])
+            tok = torch.tensor([int(logits[0].argmax())])
+        else:
+            logits = model.forward(tok, cache, start=cache.length)
+            tok = logits[-1].argmax().view(1)
+    _sync(model)
     return time.perf_counter() - t
 
 
@@ -40,10 +63,12 @@ def _decode_batch(model: Transformer, batch: int, n_steps: int, context: int):
     for c in caches:
         model.forward(torch.randint(0, model.cfg.vocab_size, (context,), generator=g), c, start=0)
     toks = [torch.tensor([i]) for i in range(batch)]
+    _sync(model)
     t = time.perf_counter()
     for _ in range(n_steps):
         logits = model.forward_batch([(tok, c, c.length) for tok, c in zip(toks, caches)])
-        toks = [row.argmax().view(1) for row in logits]
+        toks = [torch.tensor([int(i)]) for i in logits.argmax(-1)]
+    _sync(model)
     return time.perf_counter() - t
 
 

@@ -4,6 +4,7 @@
     python -m engine run   "prompt" [--raw]         one-shot generation
     python -m engine serve [--port 8000]            OpenAI-compatible API server
     python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
+    python -m engine bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
     python -m engine ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
     python -m engine quantize --device cuda [--lm-head]  4-bit weights for --quant q4 (GPU)
 """
@@ -167,11 +168,13 @@ def cmd_bench(args):
             for threads in (args.threads or str(DEFAULT_THREADS)).split(","):
                 torch.set_num_threads(int(threads))
                 model = Transformer.load(args.model, dtype=DTYPES[dtype], max_seq=args.max_seq,
-                                         quant=quant)
+                                         quant=quant, device=args.device)
                 for prefill in args.prefill.split(","):
                     prefill = model.set_prefill(prefill)
+                    where = (f"threads={threads}" if args.device == "cpu"
+                             else f"device={args.device} ({torch.cuda.get_device_name()})")
                     print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
-                          f"dtype={dtype} quant={quant} prefill={prefill} threads={threads}")
+                          f"dtype={dtype} quant={quant} prefill={prefill} {where}")
                     if args.batch:
                         bench.run_batch(model, [int(b) for b in args.batch.split(",")],
                                         n_steps=args.gen_tokens, repeats=args.repeats)
@@ -259,6 +262,8 @@ def main(argv=None):
     p.add_argument("--prefill", default="auto", help="comma list, e.g. w8a16,w8a8 (int8 only)")
     p.add_argument("--batch", default=None,
                    help="comma list of user counts, e.g. 1,2,4,8: decode throughput when batched")
+    p.add_argument("--device", default="cpu",
+                   help="cpu or cuda; on cuda use --dtype bfloat16 and --quant none or q4")
     p.set_defaults(func=cmd_bench)
 
     p = sub.add_parser("quantize", help="make 4-bit weights for --quant q4 (Step 66)")
