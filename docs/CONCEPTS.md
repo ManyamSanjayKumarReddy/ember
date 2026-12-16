@@ -1051,3 +1051,30 @@ the CPU, every row must first be copied from the GPU (600 KB each) and scanned a
 each step (Step 70). Batched, the penalties, temperature, top-k/top-p/min-p and the draw run as a few operations over
 all rows at once where the logits already are, and only the chosen token ids (a few bytes each) go to the CPU. The
 math per row is unchanged; only where and how many at a time.
+
+### The GIL (one Python thread at a time)
+CPython's Global Interpreter Lock lets only one thread run Python code at any moment; the others wait, and a waiting
+thread gets its turn when the running one blocks (e.g. waits for the GPU or the network) or after a switch interval
+(5 ms by default). Ember's server has two threads: one runs the engine's steps, the other the HTTP server. They don't
+truly run in parallel, so HTTP work done *during* a step makes the step longer (Step 73). Handing work over in one
+batch at the end of the step keeps it out of the step's way.
+
+### cgroup CPU quota (containers)
+Linux containers limit CPU with *cgroups*. A quota (`cpu.max`, e.g. "400000 100000" = 400 ms of CPU every 100 ms =
+4 CPUs) caps how much CPU time the container gets, while the machine may still show all its cores. A program that
+starts one thread per visible core then runs more threads than it has CPUs; they take turns, and work split evenly
+between them waits for the slowest (oversubscription). Ember reads the quota and the CPU affinity (Step 74). Some
+platforms (Modal) reserve CPUs without setting a quota.
+
+### Choosing a kernel by timing it
+When two ways to compute the same thing win at different sizes on different GPUs (our 4-bit kernel vs unpacking to
+16 bits + cuBLAS, Step 72), a fixed threshold fits only the GPU it was measured on. Instead: time both on the real
+input the first time a shape appears, keep the faster, and save the choice (like autotuning, which does the same
+for a kernel's tile sizes). Time them as they will run: inside a CUDA graph, without Python's launch overhead.
+
+### Triton specialisation (why new shapes compile)
+Triton compiles a kernel the first time it is called with a new combination of compile-time constants
+(`tl.constexpr`) and also of *kinds* of integer arguments: an integer equal to 1, a multiple of 16, or anything else
+gets its own version (it can then use aligned memory loads). Compiling takes ~0.5–2 s. A server must run every kind
+of shape it will meet before taking requests (its warm-up), or keep such integers fixed (Step 75: the block-table width
+rounded up to a multiple of 16).
