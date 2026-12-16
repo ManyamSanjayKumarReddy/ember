@@ -682,6 +682,14 @@ sleeping. A new job starts in well under a microsecond and the cores look busy, 
 power while waiting, so they sleep after a few ms without work. llama.cpp's threads work this way; ours do for decode
 since Step 44 (`rust/src/spin.rs`).
 
+### Oversubscription (more busy threads than free cores)
+When the threads that want to run outnumber the free cores, the operating system takes turns: each thread runs
+for a few milliseconds, then waits. A spin-waiting pool is hit hardest, because a job ends only when its *last*
+task ends, and a worker that has been switched out holds everyone up while the others spin uselessly. Found
+2026-12-16 (loose end L2): on a busy laptop (load average ~8 on 12 logical CPUs), the Rust decode path with its
+default 10 threads ran at 10.8 tok/s; with 2–4 threads it ran at 21–23. On an idle machine all 10 cores help,
+because work stealing gives the slow E-cores fewer tasks.
+
 ### Per-call overhead (crossing from Python to Rust)
 Each call from Python into Rust converts its arguments (checking numpy arrays' types, shapes and borrows), releases and
 re-takes Python's lock, and wakes the thread pool: microseconds each, but a decode step made 36 such calls with ~10
