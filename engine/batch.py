@@ -77,7 +77,7 @@ class Sequence:
         self.prompt = list(prompt_ids)
         self.params = params
         self.max_new = min(params.max_tokens, max_seq - len(prompt_ids))
-        self.stop_ids = stop_ids
+        self.stop_ids = set() if params.ignore_eos else stop_ids
         self.sampler = Sampler(params)
         self.decoder = StreamDecoder(tokenizer)
         self.stats = GenerationStats(prompt_tokens=len(prompt_ids))

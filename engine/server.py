@@ -119,6 +119,7 @@ class _Common(BaseModel):
     max_completion_tokens: int | None = None
     stop: str | list[str] | None = None
     seed: int | None = None
+    ignore_eos: bool = False          # vLLM's extension, for fixed-length benchmark replies
     stream: bool = False
     stream_options: dict | None = None
 
@@ -145,6 +146,7 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
 
     def params_from(body: _Common) -> SamplingParams:
         p = SamplingParams(**{**defaults.__dict__, "stop": []})
+        p.ignore_eos = body.ignore_eos
         for key in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "seed"):
             val = getattr(body, key)
             if val is not None:

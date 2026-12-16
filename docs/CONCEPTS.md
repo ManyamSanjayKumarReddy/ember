@@ -1033,3 +1033,14 @@ math for the whole tile as one small matrix multiply (`tl.dot`, which uses the t
 vector products. Causality still comes from each row's own length: later rows in the tile simply see more positions.
 Tiles never cross from one sequence into the next. The tile must be at least 16 queries tall for `tl.dot`, so small
 head groups are padded.
+
+### Time per output token (TPOT) and p95
+TPOT is how long a user waits for each token after the first: (time of the last token − time of the first) / (tokens
+− 1). It is what a user feels as reading speed; 100 ms per token is 10 tokens/s, faster than people read. With many
+users at once, the average hides the unlucky ones, so serving benchmarks report the **p95**: the value 95% of users do
+better than. The scoreboard's S3 counts total tokens/s only while each user's p95 TPOT stays under the limit.
+
+### vLLM's 4-bit kernels (Marlin)
+vLLM runs 4-bit checkpoints (AWQ, GPTQ) through Marlin, a hand-tuned CUDA kernel that keeps the 4-bit weights packed
+in a layout made for the tensor cores and unpacks them in registers, so 4-bit weights stay fast with many users at
+once. It is the yardstick for our own 4-bit kernels (Steps 61–66), which unpack with Triton and then use cuBLAS.
