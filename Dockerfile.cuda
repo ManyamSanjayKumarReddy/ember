@@ -1,0 +1,52 @@
+# Ember, NVIDIA GPU image (BUILD_LOG Step 69, VISION F29).
+#
+#   docker build -f Dockerfile.cuda -t ember:cuda .
+#   docker run --rm --gpus all -p 8000:8000 -v ~/models:/models ember:cuda \
+#       serve --model /models/Qwen2.5-1.5B-Instruct
+#
+# 4-bit weights (Steps 62-66): make them once, then serve them:
+#   docker run --rm --gpus all -v ~/models:/models ember:cuda quantize --model /models/Qwen2.5-1.5B-Instruct --device cuda
+#   docker run ... ember:cuda serve --model /models/Qwen2.5-1.5B-Instruct --quant q4
+#
+# Needs an NVIDIA driver for CUDA 12.6 or newer on the host (driver 560+) and the NVIDIA Container Toolkit
+# (that is what makes --gpus work). The CUDA libraries themselves come inside the PyTorch wheel, so the image does not
+# need an nvidia/cuda base image. The same image also runs on the CPU with --device cpu --dtype float32.
+
+# ---------------------------------------------------------------- builder
+# The Rust CPU kernels, exactly as in the CPU image (Dockerfile), so --device cpu is as fast here as in ember:cpu.
+FROM python:3.12-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends curl build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH=/root/.cargo/bin:$PATH
+RUN pip install --no-cache-dir "maturin>=1.5,<2"
+COPY rust /src/rust
+WORKDIR /src/rust
+ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
+RUN maturin build --release --locked --out /wheels
+
+# ---------------------------------------------------------------- runtime
+FROM python:3.12-slim-bookworm
+# gcc: Triton compiles a small C launcher for each of our GPU kernels on first use (and the int8 C++ CPU kernel
+# uses g++). The compiled kernels are cached in /home/ember/.triton; mount a volume there to keep them.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+# The CUDA build of PyTorch (the version the GPU steps were measured with); it brings Triton and the CUDA libraries.
+RUN pip install --no-cache-dir torch==2.7.1
+# tokenizers pinned: a newer release dropped Tokenizer.token_to_id, which engine/tokenizer.py uses (Step 69).
+RUN pip install --no-cache-dir numpy safetensors "tokenizers>=0.21,<0.22" jinja2 fastapi uvicorn ninja
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
+
+RUN useradd --create-home ember
+WORKDIR /app
+COPY engine /app/engine
+COPY tests /app/tests
+# quantize calibrates on the repo's own docs (Step 62), so 4-bit weights made here match the measured ones.
+COPY docs/CONCEPTS.md docs/BUILD_LOG.md /app/docs/
+USER ember
+# Defaults for every command (flags still win), so `serve --model …` replacing CMD keeps them (Step 69).
+ENV PYTHONUNBUFFERED=1 EMBER_HOST=0.0.0.0 EMBER_DEVICE=cuda EMBER_DTYPE=bfloat16
+EXPOSE 8000
+ENTRYPOINT ["python", "-m", "engine"]
+CMD ["serve", "--port", "8000"]

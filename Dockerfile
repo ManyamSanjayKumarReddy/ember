@@ -31,7 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 # CPU-only PyTorch: ~200 MB instead of the ~2.5 GB CUDA build.
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-RUN pip install --no-cache-dir numpy safetensors tokenizers jinja2 fastapi uvicorn ninja
+# tokenizers pinned: a newer release dropped Tokenizer.token_to_id, which engine/tokenizer.py uses (Step 69).
+RUN pip install --no-cache-dir numpy safetensors "tokenizers>=0.21,<0.22" jinja2 fastapi uvicorn ninja
 COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
 
@@ -40,7 +41,8 @@ WORKDIR /app
 COPY engine /app/engine
 COPY tests /app/tests
 USER ember
-ENV PYTHONUNBUFFERED=1 ENGINE_MODEL=/models/model.gguf
+# EMBER_HOST: listen beyond the container even when `serve --model …` replaces the command below (Step 69).
+ENV PYTHONUNBUFFERED=1 ENGINE_MODEL=/models/model.gguf EMBER_HOST=0.0.0.0
 EXPOSE 8000
 ENTRYPOINT ["python", "-m", "engine"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]

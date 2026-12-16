@@ -79,8 +79,22 @@ docker run --rm -v $PWD/models/gguf:/models:ro ember:cpu \
     run --model /models/qwen2.5-1.5b-instruct-q4_k_m.gguf "Why is the sky blue?"
 ```
 The image runs on any x86-64 CPU with AVX2 (Intel 2013+, AMD 2015+) and switches on the AVX-VNNI kernels where the
-CPU has them. It is as fast as a native build (BUILD_LOG Step 46). Models are mounted, not built in. A GPU image
-comes with Stage 9.
+CPU has them. It is as fast as a native build (BUILD_LOG Step 46). Models are mounted, not built in.
+
+### Docker (NVIDIA GPU)
+
+```bash
+docker build -f Dockerfile.cuda -t ember:cuda .   # image 5.9 GB (CUDA PyTorch)
+docker run --rm --gpus all -p 8000:8000 -v $PWD/models:/models ember:cuda \
+    serve --model /models/Qwen2.5-1.5B-Instruct            # bf16 on the GPU by default
+# 4-bit weights (2.4x faster for one user): make them once, then serve them
+docker run --rm --gpus all -v $PWD/models:/models ember:cuda \
+    quantize --model /models/Qwen2.5-1.5B-Instruct --device cuda
+docker run --rm --gpus all -p 8000:8000 -v $PWD/models:/models ember:cuda \
+    serve --model /models/Qwen2.5-1.5B-Instruct --quant q4
+```
+Needs an NVIDIA driver 560+ and the NVIDIA Container Toolkit on the host. The first request takes ~45 s while the
+GPU kernels compile and the CUDA graphs are recorded; after that, replies start at once (BUILD_LOG Step 69).
 
 ### Using the API
 
@@ -136,6 +150,7 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
 | `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
 | `Dockerfile` | **The `ember:cpu` image**: multi-stage build, portable CPU baseline with runtime-selected AVX-VNNI kernels |
+| `Dockerfile.cuda` | **The `ember:cuda` image**: the same, plus CUDA PyTorch and Triton; GPU by default |
 | `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path; `w4a8_prefill_speed.py`: 4-bit vs int8 prompt matmuls) |
 
 ## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)

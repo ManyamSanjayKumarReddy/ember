@@ -19,6 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = os.environ.get("ENGINE_MODEL", str(ROOT / "models/Qwen2.5-0.5B-Instruct"))
+# Defaults a Docker image can set (Step 69), so `docker run … serve --model X` keeps them; flags still win.
+DEFAULT_HOST = os.environ.get("EMBER_HOST", "127.0.0.1")
+DEFAULT_DEVICE = os.environ.get("EMBER_DEVICE", "cpu")
+DEFAULT_DTYPE = os.environ.get("EMBER_DTYPE", "float32")
 
 
 def model_default_params(model_dir: str):
@@ -36,7 +40,7 @@ def model_default_params(model_dir: str):
 
 def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
-    ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"])
+    ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
                          "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember-q4.safetensors "
@@ -45,7 +49,7 @@ def add_common(ap: argparse.ArgumentParser):
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
                          "w8a16 = exact; auto = w8a8 when the Rust module is installed")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
-    ap.add_argument("--device", default="cpu",
+    ap.add_argument("--device", default=DEFAULT_DEVICE,
                     help="cpu, or cuda: the GPU path (Steps 55-66; float weights or --quant q4)")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
@@ -246,7 +250,7 @@ def main(argv=None):
 
     p = sub.add_parser("serve", help="OpenAI-compatible HTTP server")
     add_common(p)
-    p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices")
+    p.add_argument("--host", default=DEFAULT_HOST, help="use 0.0.0.0 to allow other devices")
     p.add_argument("--port", type=int, default=8000)
     p.set_defaults(func=cmd_serve)
 

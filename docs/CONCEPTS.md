@@ -939,7 +939,13 @@ next to the model (Step 66).
 
 ### Docker image
 A packaged copy of a program with everything it needs (Python, libraries, compiled kernels). `docker run` starts it the
-same way on any machine, which is how vLLM and most servers are deployed. Ember will ship `ember:cpu` and `ember:cuda`.
+same way on any machine, which is how vLLM and most servers are deployed. Ember ships `ember:cpu` and `ember:cuda`.
+
+### NVIDIA Container Toolkit and `--gpus`
+Docker on its own can't see a GPU. The NVIDIA Container Toolkit, installed on the host, passes the host's GPU and its
+driver into a container started with `docker run --gpus all`. The CUDA *libraries* travel inside the image (here,
+inside the PyTorch wheel); only the *driver* comes from the host, so the host's driver must be new enough for the
+image's CUDA version (12.6 needs driver 560 or newer).
 
 ### Wheel (pip package)
 A pre-built Python package file. A wheel with the Rust parts already compiled means `pip install ember-llm` works

@@ -6,7 +6,7 @@ requires-python = ">=3.10"
 dependencies = [
     "torch>=2.2",
     "safetensors",
-    "tokenizers",
+    "tokenizers>=0.21,<0.22",  # a newer release dropped Tokenizer.token_to_id (Step 69)
     "jinja2",
     "fastapi",
     "uvicorn",
