@@ -248,6 +248,14 @@ class Engine:
             n *= 2
         jobs = [[[(i * 7 + j) % 1000 + 10 for j in range(8)] for i in range(n)] for n in sizes]
         jobs.append([[(j % 1000) + 10 for j in range(min(self.prefill_chunk + 1, self.max_seq - 4))]])
+        # Step 75: steps without a graph (more than 512 rows) compile Triton kernels per kind of shape: one or several
+        # sequences, and row counts that are or aren't multiples of 16 (Triton specialises integer arguments). The
+        # first such step while serving took ~2.6 s. So: several prompts in one step, 750 rows (6 x 125); several
+        # filling a whole chunk (17 x 125 > 2,048); one odd-length prompt (1,001).
+        def prompts(k, n):
+            return [[(i * 31 + j) % 1000 + 10 for j in range(n)] for i in range(min(k, self.max_batch))]
+        if self.max_seq > 1100:
+            jobs += [prompts(6, 125), prompts(17, 125), prompts(1, 1001)]
         for prompts in jobs:
             seqs = [self.new_sequence(p, params) for p in prompts]
             for s in seqs:

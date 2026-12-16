@@ -936,6 +936,10 @@ class Transformer:
         lens = lens or [len(t) for t, _, _ in seqs]
         R = sum(lens)
         W = max(BlockPool.blocks_for(start + T) for (_, _, start), T in zip(seqs, lens))
+        # A multiple of 16 (Step 75): the kernels take the width as an integer, and Triton compiles one version for
+        # multiples of 16 and another for the rest; a width that changes with the prompt's length then compiled
+        # new kernels while serving (~1.8 s, e.g. 63 then 64 blocks).
+        W = -(-W // 16) * 16
         buf = np.zeros(R * W + 3 * R, dtype=np.int32)
         tables = buf[:R * W].reshape(R, W)
         scratch = np.zeros((2, R), dtype=np.int32)       # tokens and positions: not needed here
