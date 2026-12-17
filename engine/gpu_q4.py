@@ -284,39 +284,175 @@ def _q4_mm2(x_ptr, q_ptr, s_ptr, m_ptr, b_ptr, y_ptr, M, N, MB, K: tl.constexpr,
              mask=m_ok[:, None] & n_ok[None, :])
 
 
-matmul_version = 2          # Step 64; 1: Step 63's kernel (for comparisons)
+@triton.jit
+def _q4_mm4(x_ptr, q_ptr, s_ptr, m_ptr, b_ptr, y_ptr, part_ptr, M, N, MB, K: tl.constexpr, G: tl.constexpr,
+            HAS_BIAS: tl.constexpr, IEEE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+            BLOCK_KP: tl.constexpr, SPLIT: tl.constexpr):
+    """Step 76, second try: Step 64's kernel (`_q4_mm2`) with (1) nibbles turned into floats by the bit trick
+    (0x4B000000 | q is the float 2^23 + q; no int-to-float instruction) and (2) split-K: with SPLIT > 1, program
+    (i, j, s) does the s-th of SPLIT equal pieces of each row and writes a float32 partial result to
+    part[s, M, N]; the caller adds the pieces (and the bias). For matrices with few output columns (wqkv, wo,
+    w_down: 1,536-2,048), whose 16-48 column tiles leave most of the L4's 58 SMs idle."""
+    KP: tl.constexpr = K // 2
+    NG: tl.constexpr = K // G
+    GP: tl.constexpr = G // 2
+    TG: tl.constexpr = BLOCK_KP // GP
+    PIECE: tl.constexpr = (KP + SPLIT * BLOCK_KP - 1) // (SPLIT * BLOCK_KP) * BLOCK_KP     # bytes per split
+    rm = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    sp = tl.program_id(2)
+    m_ok, n_ok = rm < M, rn < N
+    rm64, rn64 = rm.to(tl.int64), rn.to(tl.int64)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for i in range(0, PIECE // BLOCK_KP):      # constant bounds: pipelined on the GPU (and the interpreter can run it)
+        p0 = sp * PIECE + i * BLOCK_KP
+        p = p0 + tl.arange(0, BLOCK_KP)
+        p_ok = p < KP
+        packed = tl.load(q_ptr + rn64[:, None] * KP + p[None, :], mask=n_ok[:, None] & p_ok[None, :], other=0)
+        gi = p0 // GP + tl.arange(0, TG)
+        g_ok = n_ok[:, None] & (gi < NG)[None, :]
+        s = tl.load(s_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+        mn = tl.load(m_ptr + rn64[:, None] * NG + gi[None, :], mask=g_ok, other=0.0).to(tl.float32)[:, :, None]
+        lo_f = ((packed & 15).to(tl.int32) | 0x4B000000).to(tl.float32, bitcast=True) - 8388608.0
+        hi_f = ((packed >> 4).to(tl.int32) | 0x4B000000).to(tl.float32, bitcast=True) - 8388608.0
+        lo = tl.reshape(tl.reshape(lo_f, (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+        hi = tl.reshape(tl.reshape(hi_f, (BLOCK_N, TG, GP)) * s + mn, (BLOCK_N, BLOCK_KP))
+        x_row = x_ptr + rm64[:, None] * K + 2 * p[None, :]
+        xm = m_ok[:, None] & p_ok[None, :]
+        xe = tl.load(x_row, mask=xm, other=0.0)
+        xo = tl.load(x_row + 1, mask=xm, other=0.0)
+        lo = lo.to(x_ptr.dtype.element_ty)
+        hi = hi.to(x_ptr.dtype.element_ty)
+        if IEEE:
+            acc += tl.dot(xe, tl.trans(lo), input_precision="ieee")
+            acc += tl.dot(xo, tl.trans(hi), input_precision="ieee")
+        else:
+            acc += tl.dot(xe, tl.trans(lo))
+            acc += tl.dot(xo, tl.trans(hi))
+    out_mask = m_ok[:, None] & n_ok[None, :]
+    if SPLIT == 1:
+        if HAS_BIAS:
+            acc += tl.load(b_ptr + rn, mask=n_ok, other=0.0).to(tl.float32)[None, :]
+        tl.store(y_ptr + rm64[:, None] * N + rn[None, :], acc.to(y_ptr.dtype.element_ty), mask=out_mask)
+    else:
+        tl.store(part_ptr + sp * M * N + rm64[:, None] * N + rn[None, :], acc, mask=out_mask)
+
+
+def _mm4_configs(size: str, group: int, split: bool):
+    """Step 76's split-K kernel: Step 64/72's tile settings per row bucket, and for matrices with few output columns
+    tiles x SPLIT. Step 77: SPLIT 8 won almost every shape in Step 76's sweep (with BN 64-128, KP 32-64), so the
+    pruned list is SPLIT 4/8/16 there (8 at most from 65 rows: the partial sums grow with the rows)."""
+    if not split:
+        return [triton.Config({**c.kwargs, "SPLIT": 1}, num_warps=c.num_warps, num_stages=c.num_stages)
+                for c in _mm2_configs(size, group)]
+    gp = group // 2
+    if TUNE_ALL:
+        bms = {"small": (16,), "medium": (32, 64), "batch": (64, 128), "large": (64, 128)}[size]
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk, "SPLIT": sp},
+                              num_warps=8 if bm == 128 else 4, num_stages=3)
+                for bm in bms for bn in (32, 64, 128) for bk in (32, 64) for sp in (1, 2, 4, 8)]
+    else:
+        bm = {"small": 16, "medium": 32, "batch": 64, "large": 64}[size]
+        splits = (4, 8, 16) if size in ("small", "medium") else (2, 4, 8) if size == "batch" else (1, 2)
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk, "SPLIT": sp}, num_warps=4, num_stages=3)
+                for bn in ((64, 128) if size == "small" else (128,)) for bk in (32, 64) for sp in splits]
+    return [c for c in cfgs if c.kwargs["BLOCK_KP"] % gp == 0] or \
+        [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:8]]
+
+
+SPLIT_MAX_N = 4096          # matrices with at most this many output columns may split K (Step 76)
+
+
+def _q4_matmul4(x, w, bias, b, y, M, N, MB, args):
+    K = w.shape[1]
+    split = N <= SPLIT_MAX_N
+    size = "small" if MB <= 16 else "medium" if MB <= 64 else "batch" if M <= 256 and large_batch else "large"
+    max_split = (16 if size in ("small", "medium") else 8 if size == "batch" else 2) if split else 1
+    if TUNE_ALL and split:
+        max_split = max(max_split, 8)
+    part = torch.empty(max_split, M, N, dtype=torch.float32, device=x.device)
+    if INTERPRET or x.device.type != "cuda" or not AUTOTUNE:
+        sp = 2 if split else 1        # the tests exercise both ways
+        bkp = max(32, w.group // 2)
+        _q4_mm4[(triton.cdiv(M, 16), triton.cdiv(N, 32), sp)](x, w.q, w.scale, w.min, bias, y, part, M, N, MB,
+                                                              **args, BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp, SPLIT=sp)
+    else:
+        key = (4, size, w.group, split)
+        if key not in _mm_tuned:
+            _mm_tuned[key] = triton.autotune(configs=_mm4_configs(size, w.group, split),
+                                             key=["MB", "N", "K", "G"])(_q4_mm4)
+            autotune_cache.attach("q4_mm/" + "/".join(map(str, key)), _mm_tuned[key])
+        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]),  # noqa: E731
+                             meta["SPLIT"])
+        tuner = _mm_tuned[key]
+        tuner[grid](x, w.q, w.scale, w.min, bias, y, part, M, N, MB, **args)
+        sp = tuner.best_config.kwargs["SPLIT"]     # set by every call (also when recorded into a CUDA graph)
+    if sp > 1:
+        out = part[:sp].sum(0)
+        if b is not None:
+            out += b.float()
+        y.copy_(out)
+    return y
+
+
+split_k = True              # Step 76: matrices with <= SPLIT_MAX_N output columns use `_q4_mm4` (False: as Step 72)
+matmul_version = 2          # Step 64; 1: Step 63's kernel; 4: Step 76's split-K kernel (see split_k)
+# (Step 76's first try, `_q4_mm3` with nibbles as bit tricks and the scale after the dot, was slower at every size
+#  and was removed; its numbers are in BUILD_LOG.)
+
+
+TUNE_ALL = os.environ.get("EMBER_TUNE_ALL") == "1"     # Step 77: the full settings lists (for sweeps)
 
 
 def _mm2_configs(size: str, group: int):
-    """size: "small" (<= 16 rows: decode), "medium" (17-64 rows: big decode batches, Step 64b), "large" (prompts)."""
+    """size: "small" (<= 16 rows: decode), "medium" (17-64 rows: big decode batches, Step 64b), "batch" (65-256 rows,
+    Step 72), "large" (prompts). Step 77: by default only the settings that won in Steps 63-76's sweeps on the L4
+    and their neighbours (EMBER_TUNE_ALL=1: the full lists those sweeps searched)."""
     gp = group // 2
-    if size == "small":
-        cfgs = [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
-                for bn in (32, 64, 128) for bk in (32, 64, 128) for w, st in ((4, 3), (4, 4), (8, 3))]
-    elif size == "medium":
+    if TUNE_ALL:
+        cfgs = _mm2_configs_all(size)
+    elif size == "small":     # won: 16x{32,64,128} x KP {64,128}, warps 4 or 8, stages 3 (27 searched)
+        cfgs = [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
+                for bn in (32, 64, 128) for bk in (64, 128) for w in (4, 8)]
+    elif size == "medium":    # won: BM 32/64, BN 32-128, KP 64 always, stages 3-4 (24 searched)
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": 64}, num_warps=4, num_stages=st)
+                for bm in (32, 64) for bn in (32, 64, 128) for st in (3, 4)]
+    elif size == "batch":     # won: 32x128 (small matrices), 64x256 / 128x256 with 8 warps (big ones) (52 searched)
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
+                for bm, bn, w in ((32, 128, 4), (64, 128, 4), (64, 256, 8), (128, 256, 8))
+                for bk in (32, 64) for st in (2, 3)]
+    else:                     # won: BM 32/64, BN 128, KP 32/64, 4 warps (12 searched)
+        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": 128, "BLOCK_KP": bk}, num_warps=4, num_stages=3)
+                for bm in (32, 64) for bk in (32, 64)]
+    return [c for c in cfgs if c.kwargs["BLOCK_KP"] % gp == 0] or \
+        [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:4]]
+
+
+def _mm2_configs_all(size: str):
+    """The full lists of Steps 64-72 (before Step 77's pruning)."""
+    if size == "small":
+        return [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
+                for bn in (32, 64, 128) for bk in (32, 64, 128) for w, st in ((4, 3), (4, 4), (8, 3))]
+    if size == "medium":
+        return [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
                 for bm in (32, 64) for bn in (32, 64, 128) for bk in (32, 64) for w, st in ((4, 3), (4, 4))]
-    elif size == "batch":    # Step 72: 65-256 rows (64-128 users decoding together), more shapes to try
+    large = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
+             for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
+    if size == "batch":
         cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=st)
                 for bm, bn, w in ((64, 64, 4), (64, 128, 4), (64, 128, 8), (128, 64, 4), (128, 64, 8),
                                   (128, 128, 8), (64, 256, 8), (128, 256, 8))
-                for bk in (32, 64) for st in (2, 3, 4)]
-        # ... and the "large" ones: at 96-128 rows w_down (K = 8,960) was faster with 32-row tiles (Step 72's sweep)
-        cfgs += [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
-                 for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
-        cfgs = list({(tuple(c.kwargs.items()), c.num_warps, c.num_stages): c for c in cfgs}.values())
-    else:
-        cfgs = [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_KP": bk}, num_warps=w, num_stages=3)
-                for bm, w in ((32, 4), (64, 4), (128, 8)) for bn in (64, 128) for bk in (32, 64)]
-    return [c for c in cfgs if c.kwargs["BLOCK_KP"] % gp == 0] or \
-        [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:4]]
+                for bk in (32, 64) for st in (2, 3, 4)] + large
+        return list({(tuple(c.kwargs.items()), c.num_warps, c.num_stages): c for c in cfgs}.values())
+    return large
 
 
 _mm_tuned: dict = {}      # (version, size, group) -> autotuner, made on first use on a GPU
 large_batch = True        # Step 72: 65-256 rows get the "batch" settings (False: "large", as before)
 
 
-def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> torch.Tensor:
+def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None,
+              version: int | None = None) -> torch.Tensor:
     """x: [M, K] (M >= 1); w: Q4Weight [N, K]; b: [N] or None. Returns x @ W.T (+ b): [M, N] in x's dtype.
     The weights are dequantized tile by tile in registers (to x's dtype, as F.linear on the dequantized matrix
     would see them) and multiplied with tl.dot, accumulating in float32."""
@@ -329,17 +465,23 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None) -> to
     bias = b if b is not None else x
     MB = min(256, triton.next_power_of_2(M))                 # autotuning key: decode batches and prompt sizes
     args = dict(K=K, G=w.group, HAS_BIAS=b is not None, IEEE=x.dtype == torch.float32)
-    kernel = _q4_mm2 if matmul_version == 2 else _q4_mm
+    if version is None:
+        version = matmul_version
+        if split_k and N <= SPLIT_MAX_N:      # Step 76: split-K for matrices with few output columns
+            version = 4
+    if version == 4:
+        return _q4_matmul4(x, w, bias, b, y, M, N, MB, args)
+    kernel = _q4_mm2 if version == 2 else _q4_mm
     if INTERPRET or x.device.type != "cuda" or not AUTOTUNE:
-        bkp = 32 if matmul_version == 1 else max(32, w.group // 2)
+        bkp = 32 if version == 1 else max(32, w.group // 2)
         kernel[(triton.cdiv(M, 16), triton.cdiv(N, 32))](x, w.q, w.scale, w.min, bias, y, M, N, MB, **args,
                                                          BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp)
         return y
-    size = ("small" if MB <= 16 else "medium" if MB <= 64 and matmul_version == 2 else
-            "batch" if M <= 256 and matmul_version == 2 and large_batch else "large")
-    key = (matmul_version, size, w.group)
+    size = ("small" if MB <= 16 else "medium" if MB <= 64 and version == 2 else
+            "batch" if M <= 256 and version == 2 and large_batch else "large")
+    key = (version, size, w.group)
     if key not in _mm_tuned:
-        cfgs = _mm2_configs(size, w.group) if matmul_version == 2 else _mm_configs(size == "small")
+        cfgs = _mm2_configs(size, w.group) if version == 2 else _mm_configs(size == "small")
         _mm_tuned[key] = triton.autotune(configs=cfgs, key=["MB", "N", "K", "G"])(kernel)
         autotune_cache.attach("q4_mm/" + "/".join(map(str, key)), _mm_tuned[key])
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731

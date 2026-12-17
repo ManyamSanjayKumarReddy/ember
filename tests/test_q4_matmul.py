@@ -40,9 +40,9 @@ def test_kernel():
                 w = Q4Weight((torch.randn(N, K, generator=g) / K ** 0.5).to(DEV), group, "rtn")
                 x = torch.randn(M, K, generator=g).to(dtype).to(DEV)
                 b = torch.randn(N, generator=g).to(dtype).to(DEV)
-                for bias in (None, b):
+                for bias, version in ((None, 2), (b, 2), (None, 4), (b, 4)):
                     exact = F.linear(x.double(), w.dequantize(torch.float64), None if bias is None else b.double())
-                    ours = (q4_matmul(x, w, bias).double() - exact).abs().max().item()
+                    ours = (q4_matmul(x, w, bias, version).double() - exact).abs().max().item()
                     scale = exact.abs().max().item()
                     if dtype == torch.float32:
                         ok, bar = ours <= 1e-5 * scale, f"1e-5 x {scale:.2f}"
@@ -50,9 +50,10 @@ def test_kernel():
                         cub = (F.linear(x, w.dequantize(dtype), bias).double() - exact).abs().max().item()
                         ok, bar = ours <= 1.5 * cub + 1e-3 * scale, f"1.5 x cuBLAS {cub:.2e}"
                     if bias is not None and group == 32:
-                        print(f"  M={M} [{N},{K}] G={group} {str(dtype).removeprefix('torch.')}: error {ours:.2e} "
+                        print(f"  M={M} [{N},{K}] G={group} {str(dtype).removeprefix('torch.')} v{version}"
+                              f": error {ours:.2e} "
                               f"(bar {bar})")
-                    assert ok, (M, N, K, group, dtype, ours)
+                    assert ok, (M, N, K, group, dtype, version, ours)
 
 
 def test_model():

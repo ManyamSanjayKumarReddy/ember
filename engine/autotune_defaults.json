@@ -1,0 +1,111 @@
+{
+ "NVIDIA L4": {
+  "gemm_small": {
+   "[151936, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_K=256 | warps 4 | stages 5",
+   "[1536, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_K=128 | warps 4 | stages 4",
+   "[1536, 8960, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_K=256 | warps 4 | stages 5",
+   "[17920, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_K=256 | warps 4 | stages 5",
+   "[2048, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_K=128 | warps 4 | stages 3"
+  },
+  "gemm_small_or_cublas": {
+   "151936x1536/16/bfloat16": "small",
+   "151936x1536/2/bfloat16": "small",
+   "151936x1536/4/bfloat16": "small",
+   "151936x1536/6/bfloat16": "small",
+   "151936x1536/8/bfloat16": "small",
+   "1536x1536/16/bfloat16": "cublas",
+   "1536x1536/2/bfloat16": "cublas",
+   "1536x1536/4/bfloat16": "cublas",
+   "1536x1536/8/bfloat16": "cublas",
+   "1536x8960/16/bfloat16": "cublas",
+   "1536x8960/2/bfloat16": "cublas",
+   "1536x8960/4/bfloat16": "cublas",
+   "1536x8960/8/bfloat16": "cublas",
+   "17920x1536/16/bfloat16": "cublas",
+   "17920x1536/2/bfloat16": "small",
+   "17920x1536/4/bfloat16": "small",
+   "17920x1536/8/bfloat16": "small",
+   "2048x1536/16/bfloat16": "cublas",
+   "2048x1536/2/bfloat16": "cublas",
+   "2048x1536/4/bfloat16": "cublas",
+   "2048x1536/8/bfloat16": "cublas"
+  },
+  "gemv": {
+   "[1536, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=8 BLOCK_K=512 | warps 8 | stages 3",
+   "[1536, 8960, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=8 BLOCK_K=512 | warps 8 | stages 3",
+   "[17920, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=4 BLOCK_K=512 | warps 8 | stages 3",
+   "[2048, 1536, \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=4 BLOCK_K=512 | warps 8 | stages 3"
+  },
+  "q4_gemv": {
+   "[151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=8 BLOCK_KP=256 | warps 8 | stages 3",
+   "[1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=4 BLOCK_KP=256 | warps 4 | stages 3",
+   "[1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=4 BLOCK_KP=256 | warps 4 | stages 3",
+   "[17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=16 BLOCK_KP=256 | warps 4 | stages 3",
+   "[2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_N=4 BLOCK_KP=128 | warps 4 | stages 3"
+  },
+  "q4_mm/2/batch/32": {
+   "[128, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=64 BLOCK_N=256 BLOCK_KP=64 | warps 8 | stages 3",
+   "[128, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=64 BLOCK_N=256 BLOCK_KP=64 | warps 8 | stages 3"
+  },
+  "q4_mm/2/medium/32": {
+   "[32, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3",
+   "[32, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3",
+   "[64, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=64 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3",
+   "[64, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3"
+  },
+  "q4_mm/2/small/32": {
+   "[16, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=128 | warps 4 | stages 3",
+   "[16, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3",
+   "[2, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=128 | warps 4 | stages 3",
+   "[2, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=32 BLOCK_KP=128 | warps 4 | stages 3",
+   "[4, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=128 | warps 4 | stages 3",
+   "[4, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=32 BLOCK_KP=128 | warps 4 | stages 3",
+   "[8, 151936, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=128 | warps 4 | stages 3",
+   "[8, 17920, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 | warps 4 | stages 3"
+  },
+  "q4_mm/4/batch/32/True": {
+   "[128, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=64 BLOCK_N=128 BLOCK_KP=32 SPLIT=4 | warps 4 | stages 3",
+   "[128, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=64 BLOCK_N=128 BLOCK_KP=32 SPLIT=4 | warps 4 | stages 3",
+   "[128, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=64 BLOCK_N=128 BLOCK_KP=32 SPLIT=4 | warps 4 | stages 3"
+  },
+  "q4_mm/4/medium/32/True": {
+   "[32, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[32, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[32, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 SPLIT=8 | warps 4 | stages 3",
+   "[64, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=32 SPLIT=8 | warps 4 | stages 3",
+   "[64, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=32 SPLIT=8 | warps 4 | stages 3",
+   "[64, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=32 BLOCK_N=128 BLOCK_KP=64 SPLIT=4 | warps 4 | stages 3"
+  },
+  "q4_mm/4/small/32/True": {
+   "[16, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[16, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[16, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[2, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[2, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[2, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=8 | warps 4 | stages 3",
+   "[4, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[4, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[4, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 SPLIT=8 | warps 4 | stages 3",
+   "[8, 1536, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[8, 1536, 8960, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=64 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3",
+   "[8, 2048, 1536, 32, \"torch.bfloat16\", \"torch.uint8\", \"torch.float16\", \"torch.float16\", \"torch.bfloat16\", \"torch.bfloat16\", \"torch.float32\"]": "BLOCK_M=16 BLOCK_N=128 BLOCK_KP=64 SPLIT=16 | warps 4 | stages 3"
+  },
+  "q4_unpack_or_kernel": {
+   "151936x1536/g32/128/bfloat16": "kernel",
+   "151936x1536/g32/32/bfloat16": "kernel",
+   "151936x1536/g32/64/bfloat16": "kernel",
+   "1536x1536/g32/128/bfloat16": "unpack",
+   "1536x1536/g32/32/bfloat16": "unpack",
+   "1536x1536/g32/64/bfloat16": "unpack",
+   "1536x8960/g32/128/bfloat16": "unpack",
+   "1536x8960/g32/32/bfloat16": "kernel",
+   "1536x8960/g32/64/bfloat16": "unpack",
+   "17920x1536/g32/128/bfloat16": "kernel",
+   "17920x1536/g32/32/bfloat16": "kernel",
+   "17920x1536/g32/64/bfloat16": "kernel",
+   "2048x1536/g32/128/bfloat16": "unpack",
+   "2048x1536/g32/32/bfloat16": "unpack",
+   "2048x1536/g32/64/bfloat16": "unpack"
+  }
+ }
+}

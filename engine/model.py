@@ -339,6 +339,28 @@ MAX_LOGIT_ROWS = 128  # sequences per graph: lm_head runs on one row per sequenc
 PREFILL_FROM = 128    # steps of this many rows or more use the tiled prompt-attention kernel (Step 68)
 
 
+def _small_mm(v: torch.Tensor, w, b=None) -> torch.Tensor:
+    """Step 78: 2-16 rows times a plain weight matrix with gemm_small where it timed faster than cuBLAS."""
+    if isinstance(w, torch.Tensor) and w.dtype == v.dtype and w.is_contiguous():
+        from .gpu_gemv import gemm_small, small_wins
+        if small_wins(v, w, b):
+            return gemm_small(v, w, b)
+    return linear(v, w, b)
+
+
+def _pad_rows(rows: torch.Tensor) -> torch.Tensor:
+    """Step 79b: lm_head's rows (one per sequence) padded, by repeating the last, to a power of 2 up to 16 and a
+    multiple of 16 above, outside CUDA graphs on a GPU. A step without a graph (prompts mixed with decodes) can have
+    any number of sequences (5, 9, 37, 75, ...); every new count stopped serving for 0.5-1.7 s on the L4 (Steps
+    76-79's scoreboard) to time gemm_small against cuBLAS or compile a 4-bit kernel for a row count that is not a
+    multiple of 16 (Triton specialises on that). The padded counts are the ones the warm-up already met."""
+    n = rows.numel()
+    if rows.device.type != "cuda" or n <= 1 or torch.cuda.is_current_stream_capturing():
+        return rows
+    m = 1 << (n - 1).bit_length() if n <= 16 else (n + 15) // 16 * 16
+    return rows if m == n else torch.cat([rows, rows[-1:].expand(m - n)])
+
+
 class DecodeGraphs:
     """Steps on static buffers, replayed as CUDA graphs (BUILD_LOG Step 57; any rows since Step 67).
 
@@ -843,9 +865,17 @@ class Transformer:
             torch.cuda.empty_cache()
         return self
 
+    # Step 78: 2-16 rows of bf16 / fp16 / fp32 weights: our thin matmul (engine/gpu_gemv.py: gemm_small) where it
+    # timed faster than cuBLAS for that (shape, rows). "auto": on CUDA; "on": also on the CPU (interpreter, tests);
+    # "off": cuBLAS, as before.
+    small_gemm = "auto"
+
+    def _use_small_gemm(self) -> bool:
+        return self.small_gemm != "off" and (self.small_gemm == "on" or self.device.type == "cuda")
+
     def _step_variant(self) -> tuple:
         gemv = self._use_gemv()
-        return (self._use_fused(), gemv, self.gemv_skip if gemv else None)
+        return (self._use_fused(), gemv, self.gemv_skip if gemv else None, self._use_small_gemm())
 
     def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
         """One step of n rows whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU work, no reads
@@ -867,7 +897,15 @@ class Transformer:
         eps = self.cfg.rms_norm_eps
         if self._use_fused():
             h = self._decode_layers_fused(x, cos, sin, meta)          # already through the final norm
-            return linear(h if out_rows is None else h[out_rows], self.lm_head)
+            n = None
+            if out_rows is not None:
+                n, out_rows = out_rows.numel(), _pad_rows(out_rows)
+                h = h[out_rows]
+            if 2 <= h.shape[0] <= 16 and self._use_small_gemm():      # Step 78
+                y = _small_mm(h, self.lm_head)
+            else:
+                y = linear(h, self.lm_head)
+            return y if n is None or n == y.shape[0] else y[:n]
         ones = [1] * x.shape[0]
         for i, L in enumerate(self.layers):
             x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
@@ -895,6 +933,8 @@ class Transformer:
                 if isinstance(w, Q4Weight):
                     return q4_gemv(v, w, b)
                 return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
+        elif 2 <= n <= 16 and self._use_small_gemm():      # Step 78
+            mm = _small_mm
         x, h = add_rms_norm(x, None, self.layers[0].attn_norm, eps)
         for i, L in enumerate(self.layers):
             q = rope_kv_write(mm(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,

@@ -26,10 +26,16 @@ class SeenTokens:
         self.mask = torch.zeros(slots, vocab, dtype=torch.bool, device=device)
         self.free = list(range(slots - 1, -1, -1))
 
-    def take(self) -> int:
+    def take(self, clear: bool = True) -> int:
+        """A free slot. clear=False: the caller clears it later with `clear` (Step 78: one call for many)."""
         slot = self.free.pop()
-        self.mask[slot].zero_()
+        if clear:
+            self.mask[slot].zero_()
         return slot
+
+    def clear(self, slots: list[int]) -> None:
+        if slots:
+            self.mask.index_fill_(0, torch.tensor(slots, device=self.mask.device), False)
 
     def give_back(self, slot: int) -> None:
         self.free.append(slot)

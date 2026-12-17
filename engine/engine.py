@@ -99,6 +99,9 @@ def cpus_allowed(root: str = "/sys/fs/cgroup") -> int:
 DEFAULT_THREADS = detect_threads()
 
 # Step 75: EMBER_STEP_LOG=200 prints every step slower than 200 ms, with what it held, to stderr.
+# EMBER_BATCH_SAMPLING=0: sample as before Step 71 (each sequence's logits row copied to the host and sampled alone),
+# to measure what batched sampling on the device is worth on its own.
+BATCH_SAMPLING = __import__("os").environ.get("EMBER_BATCH_SAMPLING", "1") != "0"
 STEP_LOG_MS = float(__import__("os").environ.get("EMBER_STEP_LOG", "0") or 0)
 
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
@@ -123,7 +126,9 @@ class Engine:
         # Max tokens processed per step (decode tokens + prompt chunks).
         # Prompt tokens per step (with the decode tokens): 256 on a CPU; 2,048 on a GPU, where a step of 2,048 rows
         # costs about as much as one of 256 and 128 users' prompts otherwise queue for ~64 steps (Step 71).
-        self.prefill_chunk = prefill_chunk or (2048 if self.model.device.type == "cuda" else 256)
+        # Prompt tokens per step: 8,192 on a GPU since Step 79 (vLLM's default too; 2,048 in Step 71), so a prompt
+        # of up to 8k tokens is one step and a 4-bit model unpacks its weights once for it, not once per chunk.
+        self.prefill_chunk = prefill_chunk or (8192 if self.model.device.type == "cuda" else 256)
         # Max sequences running at once; more wait in `self.waiting`.
         self.max_batch = max_batch
         # Keeps KV caches of finished requests so a prompt that starts the same
@@ -200,13 +205,19 @@ class Engine:
         # request at its maximum length plus this one, so no step can run out of blocks.
         # (Conservative: blocks this request will share from the prefix cache are counted too.)
         pool = self.model.kv_pool()
+        if not self.waiting or len(self.running) >= self.max_batch:
+            return
+        # Step 78: the running requests' reserved blocks are summed once and kept up to date as requests are
+        # admitted (recomputing the sum per admitted request cost ~50 ms when 128 arrived at once).
+        reserved = self._reserved_blocks()
+        new_slots = []
         while self.waiting and len(self.running) < self.max_batch:
             seq = self.waiting[0]
             if seq.cancelled:
                 self.waiting.pop(0)
                 continue
             need = pool.blocks_for(len(seq.prompt) + seq.max_new)
-            if not self._has_room(pool, self._reserved_blocks() + need):
+            if not self._has_room(pool, reserved + need):
                 if not self.running:   # nothing will ever free blocks: a bug, not a wait
                     raise RuntimeError(f"KV pool: {pool.n_free} of {pool.n_blocks} blocks free with no "
                                        f"request running; a cache is held outside the engine")
@@ -216,8 +227,11 @@ class Engine:
             # prefix of its prompt from an earlier request (Stage 4).
             seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
             seq.computed = seq.stats.cached_tokens = reused
-            seq.slot, seq.seen_done = self.seen.take(), 0
+            seq.slot, seq.seen_done = self.seen.take(clear=False), 0
+            new_slots.append(seq.slot)
             self.running.append(seq)
+            reserved += seq.cache.blocks_needed(len(seq.prompt) + seq.max_new)
+        self.seen.clear(new_slots)          # one call, not one per request (Step 78)
 
     def _retire(self, seq: Sequence) -> None:
         self.running.remove(seq)
@@ -345,6 +359,9 @@ class Engine:
         """One token for each of seqs (their logits: rows of `logits`), all at once (Step 71)."""
         if len(rows) < logits.shape[0]:
             logits = logits[torch.tensor(rows, device=logits.device)]
+        if not BATCH_SAMPLING:      # Step 70's way, for comparisons: every row to the host, one sequence at a time
+            host = logits.float().cpu()
+            return [s.sampler(host[i], s.history) for i, s in enumerate(seqs)]
         params = [s.params for s in seqs]
         seen = None
         if any(p.repetition_penalty != 1.0 for p in params):

@@ -1078,3 +1078,43 @@ Triton compiles a kernel the first time it is called with a new combination of c
 gets its own version (it can then use aligned memory loads). Compiling takes ~0.5–2 s. A server must run every kind
 of shape it will meet before taking requests (its warm-up), or keep such integers fixed (Step 75: the block-table width
 rounded up to a multiple of 16).
+
+### Int-to-float by bit tricks
+Turning a 4-bit integer q into a float normally takes a conversion instruction (`I2F`), which the GPU runs at a
+fraction of the rate of a multiply-add. The trick (used by vLLM's Marlin): write q into the low bits of a float whose
+exponent makes the last bit worth exactly 1. For float32, the bits `0x4B000000 | q` are the number 2²³ + q exactly;
+subtract 2²³ and you have q, with an OR and a subtraction. For bf16, `0x4300 | q` is 128 + q; for fp16, `0x6400 | q`
+is 1024 + q. Step 76 measured it: correct, but not where our 4-bit kernel's time went.
+
+### Scale after the dot (per-group scaling)
+A group-quantized weight is q·s + m. Instead of rebuilding every weight (one multiply-add per weight) and then
+multiplying, one can multiply x by the raw integers q (exact in 16 bits) group by group and scale only the small
+result: Σ x·(q·s + m) = s·Σ x·q + m·Σ x. Fewer operations per weight, but one scaling of the whole [rows × columns]
+result per group, and many tiny products. Step 76: slower than rebuilding the weights, at every size.
+
+### Split-K for matrix multiplies
+A matmul's programs are usually one per tile of output columns. A matrix with few output columns and long rows
+(Qwen's `w_down`: 1,536 columns, rows of 8,960) then has too few programs to keep every SM busy, each walking a long
+row. Split-K cuts each row into S pieces done by S programs, each writing a partial sum; a small second step adds
+the S pieces. More programs, a little extra traffic for the partial sums. (The same idea as FlashDecoding's split over
+positions in attention.) Step 76: w_down at 16 rows in 4 bits 91 → 46 µs.
+
+### A thin matmul (2–16 rows)
+With a few users decoding, each matmul is a few rows of x times a big weight matrix: still limited by reading the
+weights once, like the 1-row matrix-vector product, but libraries pick general matmul kernels for it that reach less
+of the memory bandwidth. A kernel written for it pads the rows to the tensor cores' minimum (16) and streams the
+weights once (Step 78's `gemm_small`).
+
+### Shipping tuned settings per GPU
+Autotuning picks each kernel's tile sizes by timing them on the GPU at hand; doing it for every shape at start-up can
+take minutes. Since the best settings depend only on the GPU model (and roughly on the compiler version), they can be
+measured once per GPU and shipped with the program; a machine with that GPU starts with them, and one with another
+GPU tunes as before. vLLM ships such tables for its fused-MoE kernels. Ember: `engine/autotune_defaults.json`
+(Step 77).
+
+### Async scheduling (overlapping the host and the GPU)
+A serving loop that waits for each step's sampled tokens on the host before it prepares the next step leaves the GPU
+idle while the host works (Ember at 8 users: ~2.4 ms per 13 ms step, Step 78). With async scheduling the sampled
+tokens stay on the GPU and are copied straight into the next step's inputs, so the next step starts at once, while
+the host turns the previous step's tokens into text and streams them. Stop checks then lag by one step. vLLM does
+this by default.

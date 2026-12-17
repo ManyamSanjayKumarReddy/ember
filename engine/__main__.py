@@ -58,7 +58,7 @@ def add_common(ap: argparse.ArgumentParser):
                     help="KV cache pool for running requests and the prefix cache (paged, Step 53); "
                          "memory is only used as it fills")
     ap.add_argument("--prefill-chunk", type=int, default=None,
-                    help="prompt tokens processed per step (default: 2048 on cuda, 256 on cpu)")
+                    help="prompt tokens processed per step (default: 8192 on cuda since Step 79, 256 on cpu)")
     ap.add_argument("--max-batch", type=int, default=None,
                     help="max requests processed together (continuous batching); default 128 on cuda, 8 on cpu")
     ap.add_argument("--draft", default=None,
