@@ -152,6 +152,26 @@ def cmd_run(args):
         print(f"[{last.stats.summary()} | finish: {last.finish_reason}]", file=sys.stderr)
 
 
+def _sync_debug() -> None:
+    """Step 80b: report every operation that makes the host wait for the GPU while serving (PyTorch's sync debug mode),
+    once per distinct call stack, with the stack."""
+    import traceback
+    import warnings
+
+    import torch
+    seen: set = set()
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        stack = traceback.format_stack(limit=14)[:-2]
+        key = "".join(stack)
+        if key not in seen and len(seen) < 40:
+            seen.add(key)
+            print(f"[ember sync] {message}\n" + "".join(stack), file=sys.stderr, flush=True)
+    warnings.showwarning = show
+    warnings.simplefilter("always")
+    torch.cuda.set_sync_debug_mode("warn")
+
+
 def cmd_serve(args):
     import uvicorn
     from .server import create_app
@@ -161,6 +181,14 @@ def cmd_serve(args):
         print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
     print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
           file=sys.stderr)
+    # Step 80b: the engine thread and the HTTP thread share the GIL. PyTorch lets go of it inside most calls, and
+    # getting it back from a busy HTTP thread can take Python's whole switch interval (5 ms by default). A shorter
+    # interval bounds that wait (EMBER_SWITCH_MS; 0 keeps Python's default).
+    if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
+        _sync_debug()
+    switch_ms = float(os.environ.get("EMBER_SWITCH_MS", "0") or 0)
+    if switch_ms > 0:
+        sys.setswitchinterval(switch_ms / 1000)
     uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
 
 

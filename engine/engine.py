@@ -20,6 +20,8 @@ Requests join and leave between steps. Per-request state is in batch.py.
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from pathlib import Path
 from typing import Iterator
@@ -27,8 +29,8 @@ from typing import Iterator
 import torch
 
 from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
-from .batch_sampler import SeenTokens, sample
-from .model import Transformer
+from .batch_sampler import SeenTokens, _dev, sample
+from .model import BLOCK_SIZE, Transformer
 from .prefix_cache import PrefixCache
 from .sampler import Sampler, SamplingParams
 from .speculative import Acceptance, StepCosts, choose_k, ngram_propose, verify
@@ -103,8 +105,82 @@ DEFAULT_THREADS = detect_threads()
 # to measure what batched sampling on the device is worth on its own.
 BATCH_SAMPLING = __import__("os").environ.get("EMBER_BATCH_SAMPLING", "1") != "0"
 STEP_LOG_MS = float(__import__("os").environ.get("EMBER_STEP_LOG", "0") or 0)
+# Step 80a: EMBER_TRACE=1 prints one "[trace]" line per step (times in s since the process started, then what the step
+# held) and every garbage-collector pause over 2 ms, for gpu/diag128.py.
+TRACE = __import__("os").environ.get("EMBER_TRACE") == "1"
+# Step 80b: EMBER_ASYNC=0 turns off launching the next decode step before this one's tokens are handled.
+ASYNC = __import__("os").environ.get("EMBER_ASYNC", "1") != "0"
+
+
+def _install_gc_trace() -> None:
+    import gc
+    import sys
+    start: dict = {}
+
+    def cb(phase, info):
+        if phase == "start":
+            start["t"] = time.perf_counter()
+        elif "t" in start:
+            ms = (time.perf_counter() - start.pop("t")) * 1e3
+            if ms > 2:
+                print(f"[gc] {time.perf_counter():.4f} gen {info['generation']} {ms:.1f} ms "
+                      f"collected {info['collected']}", file=sys.stderr, flush=True)
+    gc.callbacks.append(cb)
+
+
+if TRACE:
+    _install_gc_trace()
 
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
+
+
+
+PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 0 turns the wait off
+
+
+def _common_prefix(a: list[int], b: list[int]) -> int:
+    """Length of the common prefix of two token lists (binary search on slice equality, which runs in C)."""
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _waits_for_prefix(prompt: list[int], filling: list) -> bool:
+    """Step 80e: should this request wait for a running one that is still prefilling a prefix they share? Yes when
+    they share at least PREFIX_WAIT_MIN tokens and at least one more block of it is still to be computed. The prefix
+    cache is looked up at admission, so a request admitted together with others that share its prefix (the same
+    files, the same long system prompt) computes it all again."""
+    if PREFIX_WAIT_MIN <= 0:
+        return False
+    for r in filling:
+        if r.computed + BLOCK_SIZE <= len(r.prompt):
+            common = _common_prefix(prompt, r.prompt)
+            if common >= PREFIX_WAIT_MIN and common - r.computed >= BLOCK_SIZE:
+                return True
+    return False
+
+class _Chain:
+    """Step 80b: a step's sampled tokens, still on the device, and their copy to the host under way."""
+
+    def __init__(self, seqs: list, tokens: torch.Tensor):
+        self.seqs, self.tokens = seqs, tokens
+        cuda = tokens.device.type == "cuda"
+        self.host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=cuda)
+        self.host.copy_(tokens, non_blocking=cuda)
+        self.event = None
+        if cuda:
+            self.event = torch.cuda.Event()
+            self.event.record()
+
+    def host_tokens(self) -> list[int]:
+        if self.event is not None:
+            self.event.synchronize()
+        return self.host.tolist()
 
 
 class Engine:
@@ -148,6 +224,10 @@ class Engine:
 
         self.waiting: list[Sequence] = []   # submitted, no KV cache yet
         self.running: list[Sequence] = []   # prefilling or decoding
+        # Step 80b: a step whose sampled tokens are still on the device, not yet handled (see _chain_step)
+        self._chain: _Chain | None = None
+        self.async_steps = ASYNC
+        self.chained_steps = 0              # steps launched before the last one's tokens were handled
 
         # Speculative decoding (Stage 6): "ngram" (guess by copying earlier text)
         # or a directory with a smaller model that shares this model's tokenizer.
@@ -188,7 +268,7 @@ class Engine:
         self.waiting.append(seq)
 
     def has_work(self) -> bool:
-        return bool(self.running or self.waiting)
+        return bool(self.running or self.waiting or self._chain)
 
     def _reserved_blocks(self) -> int:
         """Pool blocks the running requests may still take, up to their maximum length."""
@@ -211,10 +291,15 @@ class Engine:
         # admitted (recomputing the sum per admitted request cost ~50 ms when 128 arrived at once).
         reserved = self._reserved_blocks()
         new_slots = []
-        while self.waiting and len(self.running) < self.max_batch:
-            seq = self.waiting[0]
+        filling = [s for s in self.running if s.prefilling] if self.prefix_cache.enabled else []
+        i = 0                               # waiting[:i] are held back this step (Step 80e)
+        while i < len(self.waiting) and len(self.running) < self.max_batch:
+            seq = self.waiting[i]
             if seq.cancelled:
-                self.waiting.pop(0)
+                self.waiting.pop(i)
+                continue
+            if filling and _waits_for_prefix(seq.prompt, filling):
+                i += 1
                 continue
             need = pool.blocks_for(len(seq.prompt) + seq.max_new)
             if not self._has_room(pool, reserved + need):
@@ -222,7 +307,7 @@ class Engine:
                     raise RuntimeError(f"KV pool: {pool.n_free} of {pool.n_blocks} blocks free with no "
                                        f"request running; a cache is held outside the engine")
                 break               # wait until running requests finish and return their blocks
-            self.waiting.pop(0)
+            self.waiting.pop(i)
             # A KV cache with room for this request, possibly already holding a
             # prefix of its prompt from an earlier request (Stage 4).
             seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
@@ -231,6 +316,8 @@ class Engine:
             new_slots.append(seq.slot)
             self.running.append(seq)
             reserved += seq.cache.blocks_needed(len(seq.prompt) + seq.max_new)
+            if seq.prefilling and self.prefix_cache.enabled:
+                filling.append(seq)
         self.seen.clear(new_slots)          # one call, not one per request (Step 78)
 
     def _retire(self, seq: Sequence) -> None:
@@ -279,6 +366,16 @@ class Engine:
             for s in seqs:
                 s.drain()
         autotune_cache.save()
+        if STEP_LOG_MS and self.model.device.type == "cuda":     # Step 80c: what the timed 4-bit choices found
+            import sys
+            from . import gpu_q4
+            if gpu_q4.tiny_timings:
+                print(f"[ember tiny] {json.dumps(gpu_q4.tiny_timings)}", file=sys.stderr, flush=True)
+        # Step 80a: everything alive now (the model, kernels, graphs, tables) lives as long as the server; moved out
+        # of the garbage collector's view, a full collection while serving no longer walks it (one took 118 ms).
+        import gc
+        gc.collect()
+        gc.freeze()
         return time.perf_counter() - t0
 
     def _cleanup(self) -> None:
@@ -289,6 +386,7 @@ class Engine:
     def abort_all(self) -> list[Sequence]:
         """Drop every request (used after an error). Returns the dropped sequences."""
         dropped = self.running + self.waiting
+        self._chain = None
         for seq in dropped:
             seq.cancelled = True
         self._cleanup()
@@ -302,6 +400,8 @@ class Engine:
         Returns False if there was nothing to do.
         """
         t0 = time.perf_counter()
+        if self._chain is not None:
+            return self._chain_step(t0)
         self._cleanup()
         n_waiting = len(self.waiting)
         self._admit()
@@ -332,7 +432,12 @@ class Engine:
         logits = self.model.forward_batch(
             [(tokens, seq.cache, seq.computed) for seq, tokens in batch], on_device=True)
         due = [i for i, (seq, tokens) in enumerate(batch) if seq.feed(len(tokens))]
-        if due:
+        if due and len(due) == len(batch) and self._async_ok([seq for seq, _ in batch]):
+            # Step 80b: every sequence got a token; keep them on the device and handle them in the next call, after
+            # launching the step that follows (if it can be launched without them).
+            seqs = [seq for seq, _ in batch]
+            self._chain = _Chain(seqs, self._sample(seqs, logits, due, to_host=False))
+        elif due:
             seqs = [batch[i][0] for i in due]
             for seq, tok in zip(seqs, self._sample(seqs, logits, due)):
                 seq.take(tok)
@@ -343,6 +448,13 @@ class Engine:
         self._cleanup()
         if STEP_LOG_MS and (time.perf_counter() - t0) * 1e3 > STEP_LOG_MS:
             self._log_step(t0, t1, t2, batch, n_waiting)
+        if TRACE:
+            import sys
+            pool = self.model.kv_pool()
+            rows = [len(t) for _, t in batch]
+            print(f"[trace] {t0:.4f} {t1 - t0:.4f} {t2 - t1:.4f} {time.perf_counter() - t2:.4f} {len(batch)} "
+                  f"{sum(rows)} {sum(r for r in rows if r > 1)} {n_waiting} {len(self.waiting)} {len(pool.free)} "
+                  f"{len(pool.idle)}", file=sys.stderr, flush=True)
         return True
 
     def _log_step(self, t0, t1, t2, batch, n_waiting) -> None:
@@ -355,10 +467,11 @@ class Engine:
               f"prompt chunks {prompt}, waiting {n_waiting}->{len(self.waiting)}, "
               f"kv free {self.model.kv_pool().n_free}", file=sys.stderr, flush=True)
 
-    def _sample(self, seqs: list[Sequence], logits: torch.Tensor, rows: list[int]) -> list[int]:
-        """One token for each of seqs (their logits: rows of `logits`), all at once (Step 71)."""
+    def _sample(self, seqs: list[Sequence], logits: torch.Tensor, rows: list[int], to_host: bool = True):
+        """One token for each of seqs (their logits: rows of `logits`), all at once (Step 71). to_host=False
+        (Step 80b): a device tensor, no wait."""
         if len(rows) < logits.shape[0]:
-            logits = logits[torch.tensor(rows, device=logits.device)]
+            logits = logits[_dev(rows, logits.device)]
         if not BATCH_SAMPLING:      # Step 70's way, for comparisons: every row to the host, one sequence at a time
             host = logits.float().cpu()
             return [s.sampler(host[i], s.history) for i, s in enumerate(seqs)]
@@ -369,8 +482,67 @@ class Engine:
             done = self.seen.update(slots, [s.history for s in seqs], [s.seen_done for s in seqs])
             for s, d in zip(seqs, done):
                 s.seen_done = d
-            seen = self.seen.mask[torch.tensor(slots, device=self.seen.mask.device)]
-        return sample(logits, params, seen, self.gen, [s.sampler for s in seqs], [s.history for s in seqs])
+            seen = self.seen.mask[_dev(slots, self.seen.mask.device)]
+        return sample(logits, params, seen, self.gen, [s.sampler for s in seqs], [s.history for s in seqs],
+                      to_host=to_host)
+
+    # ----------------------------------------------- Step 80b: async scheduling
+    def _async_ok(self, seqs: list[Sequence]) -> bool:
+        """May these sequences' sampled tokens stay on the device for a step (no host-side sampling needed)?"""
+        return (self.async_steps and BATCH_SAMPLING and not self.draft
+                and all(s.params.seed is None or s.params.temperature <= 0 for s in seqs))
+
+    def _chainable(self, prev: "_Chain") -> bool:
+        """Can the next step be launched before prev's tokens are known on the host? Only a plain decode step of
+        exactly prev's sequences, none of which can finish by length with prev's token, none cancelled, and nobody
+        waiting who could be admitted instead."""
+        if self.waiting and len(self.running) < self.max_batch:
+            return False
+        if len(prev.seqs) != len(self.running) or any(a is not b for a, b in zip(prev.seqs, self.running)):
+            return False
+        return all(not s.cancelled and not s.done and s.stats.completion_tokens + 1 < s.max_new
+                   for s in prev.seqs)
+
+    def _chain_step(self, t0: float) -> bool:
+        """Launch the next decode step with prev's tokens as its inputs (on the device), then handle prev's tokens
+        on the host while the GPU runs it."""
+        prev, self._chain = self._chain, None
+        n_waiting = len(self.waiting)
+        nxt = None
+        t1 = time.perf_counter()
+        t_fwd = 0.0
+        if self._chainable(prev):
+            seqs = prev.seqs
+            if any(s.params.repetition_penalty != 1.0 for s in seqs):       # prev's tokens count as seen now
+                self.seen.mark(_dev([s.slot for s in seqs], self.seen.mask.device), prev.tokens)
+            logits = self.model.forward_batch([([0], s.cache, s.computed) for s in seqs], on_device=True,
+                                              tokens_dev=prev.tokens)
+            t_fwd = time.perf_counter() - t1       # Step 80b: forward launch alone (the rest is sampling)
+            for s in seqs:
+                s.feed(1)
+            nxt = _Chain(seqs, self._sample(seqs, logits, list(range(len(seqs))), to_host=False))
+            self.chained_steps += 1
+        t2 = time.perf_counter()
+        toks = prev.host_tokens()
+        t_wait = time.perf_counter() - t2         # Step 80b: waiting for the GPU to reach prev's token copy
+        for s, tok in zip(prev.seqs, toks):
+            if not s.done and not s.cancelled:
+                s.take(tok)
+        for s in prev.seqs:
+            # positions past the history (a token that turned out to be a stop) are never registered; a sequence
+            # that finished on prev's predecessor is retired already (its row in prev was wasted)
+            if s.cache is not None:
+                self.prefix_cache.note(s.cache, s.history, min(s.computed, len(s.history)))
+        self._chain = nxt
+        self._cleanup()
+        if TRACE:
+            import sys
+            pool = self.model.kv_pool()
+            B = len(nxt.seqs) if nxt else 0
+            print(f"[trace] {t0:.4f} {t1 - t0:.4f} {t2 - t1:.4f} {time.perf_counter() - t2:.4f} {B} {B} 0 "
+                  f"{n_waiting} {len(self.waiting)} {len(pool.free)} {len(pool.idle)} wait {t_wait:.4f} fwd {t_fwd:.4f}",
+                  file=sys.stderr, flush=True)
+        return True
 
     # ----------------------------------------------- speculative decoding
     def _speculative_step(self, seq: Sequence) -> None:

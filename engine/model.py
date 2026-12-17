@@ -30,9 +30,19 @@ from .config import ModelConfig
 from .quant import SMALL_M, Int8Embedding, Int8Linear, fuse, linear
 
 
+def _to_dev(t: torch.Tensor, device) -> torch.Tensor:
+    """A host tensor on `device` without waiting for queued GPU work (Step 80b): a copy from ordinary (pageable)
+    memory is synchronous, so on a GPU it goes through a fresh pinned copy, non-blocking. The pinned block is kept
+    until the copy has run (PyTorch's host allocator records an event for it)."""
+    if t.device.type != "cpu" or torch.device(device).type != "cuda":
+        return t.to(device)
+    return t.pin_memory().to(device, non_blocking=True)
+
+
 # ----------------------------------------------------------------------------
 # 1. RMSNorm: divide a vector by its root-mean-square, then scale per channel.
 # ----------------------------------------------------------------------------
+
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     # Computed in float32 even if the model runs in a lower precision,
     # because squaring small/large numbers loses accuracy in 16-bit.
@@ -464,7 +474,7 @@ class DecodeGraphs:
             logits = None
         return host_t, buf, logits, graph
 
-    def run(self, seqs: list, on_device: bool = False) -> torch.Tensor:
+    def run(self, seqs: list, on_device: bool = False, tokens_dev: torch.Tensor | None = None) -> torch.Tensor:
         """One step for seqs (any new tokens each, caches prepared); float32 logits of each sequence's last token
         [len(seqs), V] on the host, or on the device (a copy: the graph's output buffer is reused next step)."""
         B = len(seqs)
@@ -481,14 +491,19 @@ class DecodeGraphs:
             self.copied = None
         self._fill(host_t.numpy(), n, seqs)
         buf.copy_(host_t, non_blocking=self.record)
+        if tokens_dev is not None:      # Step 80b: the tokens come from the last step's samples, on the device
+            buf[:B].copy_(tokens_dev)
+        if on_device and self.record:
+            # The next step may refill the host buffer once this copy has left it. Step 80b: recorded here, right after
+            # the copy, not after the replay: the next step's inputs can then be prepared and queued while this step
+            # still runs (its own copy into `buf` waits behind this replay on the same stream).
+            self.copied = torch.cuda.Event()
+            self.copied.record()
         if graph is not None:
             graph.replay()
         else:
             logits = self.model._decode_step(buf, n, self.W)
         if on_device:                # no wait here: the caller samples on the device; the next step waits for the copy
-            if self.record:
-                self.copied = torch.cuda.Event()
-                self.copied.record()
             return logits[:B].to(torch.float32, copy=True)   # a copy even in float32: the buffer is the graph's
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
 
@@ -875,7 +890,8 @@ class Transformer:
 
     def _step_variant(self) -> tuple:
         gemv = self._use_gemv()
-        return (self._use_fused(), gemv, self.gemv_skip if gemv else None, self._use_small_gemm())
+        from . import gpu_q4
+        return (self._use_fused(), gemv, self.gemv_skip if gemv else None, self._use_small_gemm(), gpu_q4.tinygemm)
 
     def _decode_step(self, buf: torch.Tensor, n: int, W: int) -> torch.Tensor:
         """One step of n rows whose inputs are all in `buf` (DecodeGraphs' layout). Only GPU work, no reads
@@ -991,7 +1007,7 @@ class Transformer:
         if R >= PREFILL_FROM:
             from .gpu_attention import prefill_tiles
             buf = np.concatenate([buf, np.asarray(prefill_tiles(lens), dtype=np.int32).reshape(-1)])
-        t = torch.from_numpy(buf).to(self.device)
+        t = _to_dev(torch.from_numpy(buf), self.device)
         e = R * W + 3 * R
         return DecodeMeta(tables=t[:R * W].view(R, W), lens=t[R * W:R * W + R],
                           write_block=t[R * W + R:R * W + 2 * R].long(),
@@ -1104,7 +1120,8 @@ class Transformer:
 
     @torch.inference_mode()
     def forward_batch(self, seqs: list[tuple[torch.Tensor, KVCache, int]],
-                      all_logits: bool = False, on_device: bool = False) -> torch.Tensor:
+                      all_logits: bool = False, on_device: bool = False,
+                      tokens_dev: torch.Tensor | None = None) -> torch.Tensor:
         """Run new tokens of several sequences together (continuous batching).
 
         seqs: (tokens [T_i], that sequence's KV cache, position of its first new token).
@@ -1115,6 +1132,8 @@ class Transformer:
         With all_logits (single sequence only): logits for every token, [T, V].
         on_device (Step 71): leave them on the model's device (the engine samples there, all rows at once);
         otherwise they are copied to the host.
+        tokens_dev (Step 80b): one token per sequence, already on the device (the last step's samples, not yet seen by
+        the host); the token lists in seqs are then placeholders of length 1.
         """
         out = (lambda t: t.float()) if on_device else (lambda t: t.float().cpu())
         lens = [len(t) for t, _, _ in seqs]
@@ -1134,22 +1153,24 @@ class Transformer:
         if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(sum(lens), len(seqs)):
             # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
             # prompt chunks and mixed batches (rows, not users).
-            logits = self._decode_graphs().run(seqs, on_device=on_device)
+            logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
             return logits
 
-        if isinstance(seqs[0][0], torch.Tensor):
+        if tokens_dev is not None:
+            tokens = tokens_dev
+        elif isinstance(seqs[0][0], torch.Tensor):
             tokens = torch.cat([t for t, _, _ in seqs]) if len(seqs) > 1 else seqs[0][0]
         else:                                               # lists of ids (the engine, Step 73)
             tokens = torch.tensor([i for t, _, _ in seqs for i in t])
-        tokens = tokens.to(self.device)
+        tokens = _to_dev(tokens, self.device)
         if len(seqs) == 1:
             s0 = seqs[0][2]
             cos, sin = self.rope_cos[s0:s0 + lens[0]], self.rope_sin[s0:s0 + lens[0]]
         else:
             positions = torch.cat([torch.arange(s, s + T) for (_, _, s), T in zip(seqs, lens)])
-            positions = positions.to(self.device)
+            positions = _to_dev(positions, self.device)
             cos, sin = self.rope_cos[positions], self.rope_sin[positions]
 
         x = self.embed[tokens].to(self.dtype)               # [sum(lens), d]
@@ -1166,7 +1187,7 @@ class Transformer:
         elif self._use_attention_kernel(lens):
             # Step 67: any rows through the kernel (and the fused ops), eagerly: more rows or sequences than a graph.
             meta = self._decode_meta(seqs, lens)
-            out_rows = None if all_logits else torch.tensor(lens, device=self.device).cumsum(0) - 1
+            out_rows = None if all_logits else _to_dev(torch.tensor(lens), self.device).cumsum(0) - 1
             logits = self._rows_forward(x, cos, sin, meta, out_rows)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T

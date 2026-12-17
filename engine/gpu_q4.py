@@ -76,11 +76,14 @@ class Q4Weight:
     def __call__(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
         if self.q.device.type == "cpu" and not INTERPRET:
             return F.linear(x, self.dequantize(x.dtype), b)      # no GPU: the slow reference path
+        rows = x.numel() // x.shape[-1]
+        if tinygemm != "off" and self._tiny_wins(rows, x, b):            # Step 80c: pre-shuffled layout, PyTorch's kernel
+            return self.tiny_mm(x, b)
         if x.dim() == 2 and x.shape[0] == 1:
             return q4_gemv(x, self, b)
         if matmul_kernel == "off" or x.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             return F.linear(x, self.dequantize(x.dtype), b)      # Step 61's way: rebuild the matrix, then cuBLAS
-        if self.unpacks(x.numel() // x.shape[-1], x.dtype, x, b):  # Steps 64b-c, 72: unpack once, then cuBLAS
+        if self.unpacks(rows, x.dtype, x, b):                     # Steps 64b-c, 72: unpack once, then cuBLAS
             return F.linear(x, q4_unpack(self, x.dtype), b)
         y = q4_matmul(x.reshape(-1, x.shape[-1]), self, b)        # Step 63-64
         return y.reshape(*x.shape[:-1], self.shape[0])
@@ -109,6 +112,58 @@ class Q4Weight:
         table[key] = "unpack" if unpack < kernel else "kernel"
         timings[key] = (round(kernel * 1e3, 1), round(unpack * 1e3, 1))     # µs, for the build log
         return table[key] == "unpack"
+
+    # ------------------------------------------------------------------ Step 80c: tinygemm (Marlin's idea)
+    def tiny_ready(self) -> bool:
+        """Can tinygemm take this matrix (group size, shape), and is its layout built (built here if possible)?"""
+        N, K = self.shape
+        if getattr(self, "_tiny", None) is not None:
+            return True
+        inner = next((i for i in (8, 4, 2) if K % (16 * i) == 0), None)   # K tiles per pre-shuffled block
+        if (self.group not in (32, 64, 128, 256) or inner is None or N % 8
+                or self.q.device.type != "cuda" or torch.cuda.is_current_stream_capturing()):
+            return False
+        swapped = ((self.q & 15) << 4) | (self.q >> 4)             # tinygemm: even column in the high nibble
+        packed = torch.ops.aten._convert_weight_to_int4pack(swapped.contiguous(), inner)
+        s32 = self.scale.float()
+        zero = self.min.float() + 8 * s32                            # (q - 8) * s + zero = q * s + m
+        sz = torch.stack([s32, zero], dim=-1).to(torch.bfloat16)    # [N, K/G, 2]
+        self._tiny = (packed, sz.transpose(0, 1).contiguous())      # [K/G, N, 2]
+        return True
+
+    def tiny_mm(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+        packed, sz = self._tiny
+        x2 = x.reshape(-1, x.shape[-1])
+        y = torch.ops.aten._weight_int4pack_mm(x2.contiguous(), packed, self.group, sz)
+        if b is not None:
+            y = y + b
+        return y.reshape(*x.shape[:-1], self.shape[0])
+
+    def _tiny_wins(self, rows: int, x: torch.Tensor, b: torch.Tensor | None) -> bool:
+        """Timed once per (shape, row bucket) against our kernel and unpack + cuBLAS (Step 80c); kept on disk with
+        the other 4-bit choices. bf16 rows only; never decided inside a recording (the layout is built outside)."""
+        if x.dtype != torch.bfloat16 or x.device.type != "cuda" or rows > TINY_MAX_ROWS:
+            return False
+        if tinygemm == "on":
+            return self.tiny_ready()
+        MB = triton.next_power_of_2(rows)
+        key = f"{self.shape[0]}x{self.shape[1]}/g{self.group}/{MB}/tiny"
+        table = autotune_cache.table("q4_tinygemm")
+        if key in table:
+            return table[key] == "tinygemm" and self.tiny_ready()
+        if not AUTOTUNE or torch.cuda.is_current_stream_capturing() or not self.tiny_ready():
+            return False
+        x2 = x.reshape(-1, x.shape[-1])
+        tiny = _time(lambda: self.tiny_mm(x2, b))
+        if rows == 1:
+            other = _time(lambda: q4_gemv(x2, self, b))
+        elif self.unpacks(rows, x.dtype, x, b):
+            other = _time(lambda: F.linear(x2, q4_unpack(self, x.dtype), b))
+        else:
+            other = _time(lambda: q4_matmul(x2, self, b))
+        table[key] = "tinygemm" if tiny < other else "ours"
+        tiny_timings[key] = (round(tiny * 1e3, 1), round(other * 1e3, 1))
+        return table[key] == "tinygemm"
 
     @classmethod
     def from_packed(cls, q: torch.Tensor, scale: torch.Tensor, mn: torch.Tensor, group: int,
@@ -495,6 +550,10 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None,
 # (w_gate_up, lm_head) from 256; below that, q4_matmul.
 unpack_small_from = 32
 unpack_from = 256
+# Step 80c: tinygemm (PyTorch's int4 kernel on a pre-shuffled layout) timed against our choice, up to this many rows
+tinygemm = os.environ.get("EMBER_TINYGEMM", "auto")    # "on": always where it can (tests), "off": never
+TINY_MAX_ROWS = 256
+tiny_timings: dict = {}     # key -> (tinygemm µs, ours µs)
 # Step 72: from this many rows up to unpack_from, choose kernel or unpack by timing both (choose=False: the rule).
 choose = True
 choose_from = 17

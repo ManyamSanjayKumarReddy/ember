@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -20,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Request as HTTPRequest
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from .engine import Chunk, Engine
+from .engine import TRACE, Chunk, Engine
 from .sampler import SamplingParams
 
 
@@ -66,6 +67,8 @@ class Scheduler:
     def submit(self, prompt_ids: list[int], params: SamplingParams) -> GenRequest:
         req = GenRequest(prompt_ids, params, asyncio.get_running_loop())
         self.queue.put(req)
+        if TRACE:
+            print(f"[submit] {time.perf_counter():.4f}", file=sys.stderr, flush=True)
         return req
 
     def _admit(self, req: GenRequest):
@@ -89,13 +92,18 @@ class Scheduler:
     def _worker(self):
         eng = self.engine
         while True:
+            n_new = 0
             if not eng.has_work():
                 self._admit(self.queue.get())        # idle: sleep until a request comes
+                n_new = 1
             while True:                              # admit everything that has arrived
                 try:
                     self._admit(self.queue.get_nowait())
+                    n_new += 1
                 except queue.Empty:
                     break
+            if TRACE and n_new:                      # Step 80a: when requests reach the engine
+                print(f"[arrive] {time.perf_counter():.4f} {n_new}", file=sys.stderr, flush=True)
             for seq in eng.running + eng.waiting:    # clients that went away
                 if seq.owner is not None and seq.owner.cancelled:
                     seq.cancelled = True

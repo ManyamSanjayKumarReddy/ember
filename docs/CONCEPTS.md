@@ -1118,3 +1118,57 @@ idle while the host works (Ember at 8 users: ~2.4 ms per 13 ms step, Step 78). W
 tokens stay on the GPU and are copied straight into the next step's inputs, so the next step starts at once, while
 the host turns the previous step's tokens into text and streams them. Stop checks then lag by one step. vLLM does
 this by default.
+
+### A control in an experiment
+A **control** is the same measurement on something you did not change, to tell your own effect from the setup's.
+Step 80a: Ember's second 128-user run was ~15% slower than its first. Running vLLM the same way showed vLLM slowed
+down just as much, so the cause had to be shared: the test client, not the engine. Without the control it would have
+looked like an Ember bug.
+
+### HTTP keep-alive and connection pools
+Opening a TCP connection costs a round trip, so HTTP clients keep connections open ("keep-alive") and reuse them from
+a pool. A server closes idle ones after a few seconds (uvicorn: 5 s). Two things to know when benchmarking:
+- a request on a connection the server is closing at that moment fails (`ReadError`, Step 79b);
+- how a client hands out pooled connections can itself serialise requests. Step 80a: an httpx client reusing 128
+  connections sent 128 requests over 2.3 s instead of 0.35 s.
+
+A load test must not measure its own client. One way to make sure is a new client per run.
+
+### CUDA streams and events
+A **stream** is a queue of GPU work that runs in order, while the CPU (host) goes on. An **event** is a marker put
+in the queue; the host can ask whether the GPU has reached it, or wait for it. A copy to *pinned* (page-locked) host
+memory can be queued too (`non_blocking=True`). Async scheduling (Step 80b) queues step k+1 behind step k and
+waits only on the event after step k's token copy.
+
+A trap: `torch.tensor(values, device="cuda")` copies with a synchronisation that waits for everything already
+queued. A few such small tensors in the sampler would quietly turn async scheduling back into sync. They go through
+pinned memory with `non_blocking=True` instead (`batch_sampler._dev`).
+
+### Pre-shuffled weight layouts (Marlin, tinygemm)
+Tensor cores read their operands in a fixed per-thread order ("fragments"). A kernel that loads weights in their
+natural row order has to shuffle them in registers or shared memory on every call. Marlin and PyTorch's tinygemm
+(`_convert_weight_to_int4pack`) shuffle the packed 4-bit weights into that order *once*, when the model loads. Each
+call then loads wide contiguous chunks and turns nibbles into half floats with a few bit operations, in place. The
+file format stays the same; only the in-memory copy changes.
+
+### Synthetic vs real workloads
+A synthetic benchmark (S1–S3: random text, fixed 128-token prompts) isolates one thing: the decode step, or prompt
+speed. Real use looks different:
+- a code assistant sends long prompts (several files, thousands of tokens);
+- many requests share most of that prompt (the same repository), so the prefix cache matters;
+- attention over long contexts costs more per token.
+
+S4 (Step 80d) is a workload like that: Ember's own source files as context, several users per repository, a
+different question each.
+
+## Pageable vs pinned memory, and hidden syncs (Step 80b)
+
+- **Pageable memory** is ordinary host memory that the OS may move. The GPU cannot copy from it directly, so a copy
+  from it goes through a staging buffer, and the call returns only when the copy is done. On a busy stream that means
+  waiting for **all work queued before it**.
+- **Pinned (page-locked) memory** stays put, so the GPU can copy from it on its own. `x.pin_memory().to("cuda",
+  non_blocking=True)` queues the copy and returns at once.
+- **Hidden syncs:** innocent-looking lines like `mask[rows, cols] = True` (the Python `True` becomes a CPU tensor
+  copied from pageable memory), `.item()`, `.tolist()`, or `torch.tensor(x, device="cuda")`.
+- **Finding them:** `torch.cuda.set_sync_debug_mode("warn")` warns at every synchronising call. Ember turns it on
+  after warm-up with `EMBER_SYNC_DEBUG=1` and prints each distinct call stack once.

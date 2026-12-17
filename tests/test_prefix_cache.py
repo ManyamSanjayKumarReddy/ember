@@ -154,7 +154,8 @@ def test_running_requests_share_blocks():
     while a.prefilling:
         eng.step()
     eng.submit(b)
-    eng.step()                                   # admits b
+    while b.cache is None:                       # admits b (a chained step, Step 80b, admits on the step after)
+        eng.step()
     shared = b.cache.blocks[:2] == a.cache.blocks[:2]
     while eng.has_work():
         eng.step()
@@ -163,6 +164,41 @@ def test_running_requests_share_blocks():
           f"same text as alone: {text_b == alone_b}")
     assert b.stats.cached_tokens == 32 and shared and text_b == alone_b
 
+
+
+def test_admission_waits_for_shared_prefix():
+    """Step 80e: requests arriving together that share a long start. The second waits while the first prefills it,
+    then reuses it; an unrelated request is not held up. Texts are unchanged."""
+    import engine.engine as ee
+    eng = Engine(MODEL, prefix_cache_mb=256, prefill_chunk=128)
+    start = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 60)[:600]
+    a_ids = start + eng.tokenizer.encode(" Once upon a time", add_special_tokens=False)
+    b_ids = start + eng.tokenizer.encode(" In a galaxy far away", add_special_tokens=False)
+    c_ids = eng.tokenizer.encode("Write a haiku about rain.")
+    params = SamplingParams(temperature=0, max_tokens=8)
+    alone = ["".join(x.text for x in eng.generate(ids, params)) for ids in (a_ids, b_ids, c_ids)]
+    results = {}
+    for wait in (ee.PREFIX_WAIT_MIN, 0):
+        ee.PREFIX_WAIT_MIN = wait
+        eng.prefix_cache.clear()
+        seqs = [eng.new_sequence(ids, params) for ids in (a_ids, b_ids, c_ids)]
+        eng.async_steps = False                  # admission on every step, to look at step 1
+        while eng.has_work():                    # a chained step left over from generate()
+            eng.step()
+        for s in seqs:
+            eng.submit(s)
+        eng.step()
+        admitted_together = [s.cache is not None for s in seqs]
+        while eng.has_work():
+            eng.step()
+        texts = ["".join(x.text for x in s.drain()) for s in seqs]
+        results[wait] = (seqs[1].stats.cached_tokens, admitted_together, texts == alone)
+        print(f"wait {wait}: b reused {seqs[1].stats.cached_tokens}; admitted in step 1 {admitted_together}; "
+              f"texts as alone: {texts == alone}")
+    ee.PREFIX_WAIT_MIN = 256
+    reused, together, same = results[256]
+    assert reused >= 576 and together == [True, False, True] and same
+    assert results[0][0] == 0 and results[0][2]
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
