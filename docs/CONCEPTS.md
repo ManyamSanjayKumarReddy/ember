@@ -1161,7 +1161,7 @@ speed. Real use looks different:
 S4 (Step 80d) is a workload like that: Ember's own source files as context, several users per repository, a
 different question each.
 
-## Pageable vs pinned memory, and hidden syncs (Step 80b)
+### Pageable vs pinned memory, and hidden syncs
 
 - **Pageable memory** is ordinary host memory that the OS may move. The GPU cannot copy from it directly, so a copy
   from it goes through a staging buffer, and the call returns only when the copy is done. On a busy stream that means
