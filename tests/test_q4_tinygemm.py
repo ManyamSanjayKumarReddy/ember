@@ -53,6 +53,7 @@ def test_model():
     out = {}
     for mode in ("off", "on"):
         gpu_q4.tinygemm = mode
+        eng.model._graphs = None          # Step 82: each mode records its own CUDA graph (else "on" replays "off")
         torch.manual_seed(1)
         seqs = [(torch.randint(100, 20000, (8,)), eng.model.new_cache(64), 0) for _ in range(32)]
         out[mode] = eng.model.forward_batch(seqs).float()

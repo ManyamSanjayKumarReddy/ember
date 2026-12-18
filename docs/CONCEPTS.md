@@ -1158,7 +1158,7 @@ speed. Real use looks different:
 - many requests share most of that prompt (the same repository), so the prefix cache matters;
 - attention over long contexts costs more per token.
 
-S4 (Step 80d) is a workload like that: Ember's own source files as context, several users per repository, a
+The code test (Step 80d, called "S4 code" there; renamed in Step 81) is a workload like that: Ember's own source files as context, several users per repository, a
 different question each.
 
 ### Pageable vs pinned memory, and hidden syncs
@@ -1172,3 +1172,17 @@ different question each.
   copied from pageable memory), `.item()`, `.tolist()`, or `torch.tensor(x, device="cuda")`.
 - **Finding them:** `torch.cuda.set_sync_debug_mode("warn")` warns at every synchronising call. Ember turns it on
   after warm-up with `EMBER_SYNC_DEBUG=1` and prints each distinct call stack once.
+
+### Tensor core instructions by hand: mma.sync, ldmatrix, cp.async
+Triton writes these for you; a CUDA kernel can use them directly (inline PTX), which is how Marlin works:
+- **`mma.sync.m16n8k16`**: one warp (32 threads) multiplies a 16×16 tile of A by a 16×8 tile of B and adds into a
+  16×8 tile of C, in bf16 or fp16 with float32 sums. No thread holds a whole tile: each holds a fixed piece of it
+  (a *fragment*), e.g. for B thread t holds the 4 values at column t/4, rows 2·(t%4), +1, +8, +9. The PTX manual
+  gives the map; a layout bug gives wrong numbers, not an error.
+- **`ldmatrix`**: loads 8×8 tiles from shared memory straight into that fragment order, one row address per thread.
+- **`cp.async`**: copies global memory to shared memory without passing through registers, and without waiting.
+  The kernel starts the copy for chunk c+2 and computes chunk c meanwhile (a *pipeline* of 2–4 *stages*);
+  `cp.async.wait_group` waits only for the oldest chunk.
+- **Pre-shuffled + in-register unpacking:** if the 4-bit weights are stored in fragment order, each thread loads its
+  own 16 bytes with one wide load and turns them into B fragments with a few bit operations
+  (`(w >> 4i) & 0x000F000F | 0x43004300` is two bf16 values 128 + q).

@@ -371,6 +371,8 @@ class Engine:
             from . import gpu_q4
             if gpu_q4.tiny_timings:
                 print(f"[ember tiny] {json.dumps(gpu_q4.tiny_timings)}", file=sys.stderr, flush=True)
+            if gpu_q4.marlin_timings:                           # Step 82
+                print(f"[ember marlin] {json.dumps(gpu_q4.marlin_timings)}", file=sys.stderr, flush=True)
         # Step 80a: everything alive now (the model, kernels, graphs, tables) lives as long as the server; moved out
         # of the garbage collector's view, a full collection while serving no longer walks it (one took 118 ms).
         import gc

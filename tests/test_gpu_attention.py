@@ -162,11 +162,12 @@ def test_splits():
         exact = reference(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, acc=torch.float64)
         if dtype != torch.float32:
             exact = exact.to(dtype).double()
-        for S in (1, 2, 4, 16):
-            got = paged_decode_attention(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, splits=S).double()
+        for S, nb in ((1, 1), (2, 1), (4, 1), (16, 1), (1, 4), (4, 2), (16, 4)):     # Step 83: nb blocks per step
+            got = paged_decode_attention(q, kp, vp, layer, tables, lens_t, 128 ** -0.5, splits=S, nb=nb).double()
             err = _err(got, exact, dtype)
-            print(f"  {str(dtype).removeprefix('torch.')} S={S:2d}: max |err| {err:.2e} (bar {_bar(dtype, 8.0):.1e})")
-            assert err <= _bar(dtype, 8.0), (S, err)
+            print(f"  {str(dtype).removeprefix('torch.')} S={S:2d} nb={nb}: max |err| {err:.2e} "
+                  f"(bar {_bar(dtype, 8.0):.1e})")
+            assert err <= _bar(dtype, 8.0), (S, nb, err)
 
 
 def prefill_case(seqs, H, KVH, D, dtype, seed=1):

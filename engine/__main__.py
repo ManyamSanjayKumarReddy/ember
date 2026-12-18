@@ -181,14 +181,8 @@ def cmd_serve(args):
         print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
     print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
           file=sys.stderr)
-    # Step 80b: the engine thread and the HTTP thread share the GIL. PyTorch lets go of it inside most calls, and
-    # getting it back from a busy HTTP thread can take Python's whole switch interval (5 ms by default). A shorter
-    # interval bounds that wait (EMBER_SWITCH_MS; 0 keeps Python's default).
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
         _sync_debug()
-    switch_ms = float(os.environ.get("EMBER_SWITCH_MS", "0") or 0)
-    if switch_ms > 0:
-        sys.setswitchinterval(switch_ms / 1000)
     uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
 
 

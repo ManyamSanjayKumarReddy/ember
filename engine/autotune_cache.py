@@ -145,7 +145,8 @@ atexit.register(save)
 
 def export(src: str, gpu: str | None = None, dst: Path = DEFAULTS) -> dict:
     """Step 77: put the section of `src` (an autotune.json) for `gpu` (default: its only GPU) into the shipped
-    defaults, keyed by the GPU's name alone. Entries saved as indices (before Step 77) are skipped."""
+    defaults, keyed by the GPU's name alone, merged with what is shipped (Step 81). Entries saved as indices (before
+    Step 77) are skipped."""
     whole = json.loads(Path(src).read_text())
     sections = {k: v for k, v in whole.items() if gpu is None or k.split(" | ")[0] == gpu}
     if len(sections) != 1:
@@ -156,9 +157,13 @@ def export(src: str, gpu: str | None = None, dst: Path = DEFAULTS) -> dict:
         shipped = json.loads(dst.read_text())
     except (OSError, ValueError):
         shipped = {}
-    shipped[section_name.split(" | ")[0]] = clean
+    gpu_name = section_name.split(" | ")[0]
+    merged = shipped.get(gpu_name, {})          # Step 81: merge, so tables this run never met are kept
+    for name, entries in clean.items():
+        merged[name] = {**merged.get(name, {}), **entries}
+    shipped[gpu_name] = merged
     dst.write_text(json.dumps(shipped, indent=1, sort_keys=True) + "\n")
-    return {name: len(v) for name, v in clean.items()}
+    return {name: len(v) for name, v in merged.items()}
 
 
 if __name__ == "__main__":

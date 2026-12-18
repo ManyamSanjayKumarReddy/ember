@@ -77,6 +77,15 @@ class Q4Weight:
         if self.q.device.type == "cpu" and not INTERPRET:
             return F.linear(x, self.dequantize(x.dtype), b)      # no GPU: the slow reference path
         rows = x.numel() // x.shape[-1]
+        if marlin != "off":                                       # Step 82: our CUDA kernel, chosen by timing
+            pick = self._marlin_pick(rows, x, b)
+            if pick is not None:
+                marlin_calls[0] += 1
+                return self.marlin_mm(x, b, pick)
+        return self._rest(x, b, rows)
+
+    def _rest(self, x: torch.Tensor, b: torch.Tensor | None, rows: int) -> torch.Tensor:
+        """Every choice before Step 82."""
         if tinygemm != "off" and self._tiny_wins(rows, x, b):            # Step 80c: pre-shuffled layout, PyTorch's kernel
             return self.tiny_mm(x, b)
         if x.dim() == 2 and x.shape[0] == 1:
@@ -164,6 +173,63 @@ class Q4Weight:
         table[key] = "tinygemm" if tiny < other else "ours"
         tiny_timings[key] = (round(tiny * 1e3, 1), round(other * 1e3, 1))
         return table[key] == "tinygemm"
+
+    # ------------------------------------------------------------------ Step 82: our Marlin-style CUDA kernel
+    def marlin_ready(self) -> bool:
+        """Can our CUDA kernel take this matrix, and is its shuffled copy built (built here if possible)?"""
+        if getattr(self, "_marlin", None) is not None:
+            return True
+        from . import q4_marlin
+        if (not q4_marlin.supports(self.shape, self.group) or self.q.device.type != "cuda"
+                or torch.cuda.is_current_stream_capturing() or q4_marlin.available() is not None):
+            return False
+        self._marlin = (q4_marlin.shuffle_q(self.q), q4_marlin.shuffle_scales(self.scale, self.min))
+        return True
+
+    def marlin_mm(self, x: torch.Tensor, b: torch.Tensor | None, pick: tuple[int, int]) -> torch.Tensor:
+        from . import q4_marlin
+        return q4_marlin.mm(x, self._marlin, self.shape[0], b, *pick)
+
+    def _marlin_pick(self, rows: int, x: torch.Tensor, b: torch.Tensor | None) -> tuple[int, int] | None:
+        """(configuration, split) if our CUDA kernel is the fastest for this matrix and row bucket, else None.
+        Timed once per (shape, bucket) against every configuration and the choice Ember made before (Step 82),
+        kept on disk; bf16 only; never decided inside a recording."""
+        if (x.dtype != torch.bfloat16 or x.device.type != "cuda" or not MARLIN_MIN_ROWS <= rows <= MARLIN_MAX_ROWS):
+            return None
+        from . import q4_marlin
+        N, K = self.shape
+        MB = triton.next_power_of_2(rows)
+        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        if marlin == "on":                     # tests: always, a configuration by size
+            if not self.marlin_ready():
+                return None
+            cfg = 0 if MB <= 16 else 1 if MB <= 32 else 2 if MB <= 64 else 4
+            if not q4_marlin.fits(cfg, K):
+                cfg = 4                            # chunks of 64 k
+            return cfg, q4_marlin.default_split(MB, N, K, cfg, sms)
+        key = f"{N}x{K}/g{self.group}/{MB}"
+        table = autotune_cache.table("q4_marlin")
+        if key in table:
+            choice = table[key]
+            if choice == "ours" or not self.marlin_ready():
+                return None
+            cfg, split = (int(v) for v in choice[1:].split("s"))
+            return cfg, split
+        if not AUTOTUNE or torch.cuda.is_current_stream_capturing() or not self.marlin_ready():
+            return None
+        x2 = x.reshape(-1, x.shape[-1])
+        best, best_t = None, _time(lambda: self._rest(x2, b, rows))
+        ours_t = best_t
+        for cfg, (MT, *_rest) in enumerate(q4_marlin.CONFIGS):
+            if 16 * MT > 2 * MB or not q4_marlin.fits(cfg, K):     # blocks mostly empty rows; K not in chunks
+                continue
+            for split in sorted({1, q4_marlin.default_split(rows, N, K, cfg, sms)}):
+                t = _time(lambda: q4_marlin.mm(x2, self._marlin, N, b, cfg, split))
+                if t < best_t:
+                    best, best_t = (cfg, split), t
+        table[key] = "ours" if best is None else f"c{best[0]}s{best[1]}"
+        marlin_timings[key] = (round(best_t * 1e3, 1), round(ours_t * 1e3, 1), table[key])
+        return best
 
     @classmethod
     def from_packed(cls, q: torch.Tensor, scale: torch.Tensor, mn: torch.Tensor, group: int,
@@ -554,6 +620,12 @@ unpack_from = 256
 tinygemm = os.environ.get("EMBER_TINYGEMM", "auto")    # "on": always where it can (tests), "off": never
 TINY_MAX_ROWS = 256
 tiny_timings: dict = {}     # key -> (tinygemm µs, ours µs)
+# Step 82: our Marlin-style CUDA kernel (engine/q4_marlin.py), timed against the choices above for these rows
+marlin = os.environ.get("EMBER_MARLIN", "auto")        # "on": always where it can (tests), "off": never
+MARLIN_MIN_ROWS = 17
+MARLIN_MAX_ROWS = 1024
+marlin_timings: dict = {}   # key -> (best µs, before-Step-82 µs, choice)
+marlin_calls = [0]          # calls that went to our CUDA kernel (tests check it is used)
 # Step 72: from this many rows up to unpack_from, choose kernel or unpack by timing both (choose=False: the rule).
 choose = True
 choose_from = 17

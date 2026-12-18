@@ -1,0 +1,171 @@
+"""Step 82: Ember's Marlin-style 4-bit matmul (CUDA, engine/kernels/q4_marlin.cu).
+
+`shuffle(q, scale, min)` rearranges a Q4Weight's parts once into the kernel's layout (the CUDA file's header gives
+the map); `mm(x, parts, bias, cfg, split)` multiplies. Which configuration and split-K to use is chosen by timing
+(engine/gpu_q4.py, `Q4Weight._marlin_wins`).
+
+Built on first use with PyTorch's JIT loader (nvcc and ninja needed; ~1 min, then cached in
+~/.cache/torch_extensions). nvcc must match the CUDA version PyTorch was built for: if CUDA_HOME is not set, Ember
+uses /usr/local/cuda-<that version> when it exists (the score image also has SGLang's CUDA 13.0 at /usr/local/cuda).
+"""
+from __future__ import annotations
+
+import functools
+import os
+from pathlib import Path
+
+import torch
+
+SRC = Path(__file__).resolve().parent / "kernels" / "q4_marlin.cu"
+
+# (MT, NT, STAGES, GPC) per configuration id, as in the CUDA file's switch: rows per block = 16*MT,
+# columns per block = 32*NT, chunk = 32*GPC k
+CONFIGS = [(1, 4, 4, 4), (2, 4, 4, 4), (4, 4, 3, 4), (4, 2, 4, 4), (8, 2, 3, 2),
+           (4, 4, 2, 2), (8, 2, 2, 2), (2, 4, 2, 4)]          # Step 82b: 2 stages, 2-3 blocks per SM
+GROUP = 32
+
+
+def _cuda_home() -> str | None:
+    if os.environ.get("CUDA_HOME"):
+        return os.environ["CUDA_HOME"]
+    want = Path(f"/usr/local/cuda-{torch.version.cuda}")
+    return str(want) if want.exists() else None
+
+
+@functools.cache
+def ext():
+    """The compiled module (built on first call)."""
+    home = _cuda_home()
+    if home:
+        os.environ["CUDA_HOME"] = home
+        os.environ["PATH"] = f"{home}/bin:" + os.environ.get("PATH", "")
+    import torch.utils.cpp_extension as ce
+    if home:
+        ce.CUDA_HOME = home          # read when the module was imported; may have been imported before
+    major, minor = torch.cuda.get_device_capability()
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
+    return ce.load(name="ember_q4_marlin", sources=[str(SRC)], verbose=os.environ.get("EMBER_BUILD_VERBOSE") == "1",
+                   extra_cuda_cflags=["-O3", "-std=c++17", "--expt-relaxed-constexpr"])
+
+
+@functools.cache
+def available() -> str | None:
+    """None if the kernel can run here, else why not."""
+    if not torch.cuda.is_available():
+        return "no GPU"
+    if torch.cuda.get_device_capability() < (8, 0):
+        return "needs a GPU with bf16 tensor cores (compute capability 8.0+)"
+    try:
+        ext()
+    except Exception as e:          # no nvcc, compile error, ...
+        return f"could not build: {e!r}"[:500]
+    return None
+
+
+def supports(shape: tuple[int, int], group: int) -> bool:
+    N, K = shape
+    return group == GROUP and N % 32 == 0 and K % 64 == 0
+
+
+def fits(cfg: int, K: int) -> bool:
+    """Configuration cfg walks K in chunks of 32*GPC."""
+    return K % (32 * CONFIGS[cfg][3]) == 0
+
+
+# ----------------------------------------------------------------------------- the layout
+def _pair_k() -> torch.Tensor:
+    """[4 (t), 8 (slot)]: the k (within a group of 32) that lane-in-group t keeps in each nibble slot."""
+    out = torch.empty(4, 8, dtype=torch.long)
+    for t in range(4):
+        P = (2 * t, 2 * t + 8, 16 + 2 * t, 24 + 2 * t)
+        for i in range(4):
+            out[t, i], out[t, i + 4] = P[i], P[i] + 1
+    return out
+
+
+def shuffle_q(q: torch.Tensor, rows: int = 2048) -> torch.Tensor:
+    """q: uint8 [N, K/2] (Ember's packing: even k in the low nibble) -> int32 [N/32, K/32, 32 lanes, 4 words].
+    Done `rows` rows at a time: the int64 working copy of lm_head whole is 1.7 GiB, more than is free once the KV
+    pool is set up (Step 83's scoreboard ran out of memory here). Slices of 32 rows are independent."""
+    if q.shape[0] > rows:
+        return torch.cat([_shuffle_q(q[i:i + rows]) for i in range(0, q.shape[0], rows)])
+    return _shuffle_q(q)
+
+
+def _shuffle_q(q: torch.Tensor) -> torch.Tensor:
+    N, KP = q.shape
+    K = 2 * KP
+    qn = torch.stack([q & 15, q >> 4], dim=-1).reshape(N, K).to(torch.int64)
+    NG = K // GROUP
+    # [N/32, 4 (word j), 8 (lane/4), NG, 32 (k in group)]
+    Q = qn.reshape(N // 32, 4, 8, NG, GROUP)
+    Q = Q.permute(0, 3, 2, 1, 4)                         # [N/32, NG, 8 (g), 4 (j), 32]
+    idx = _pair_k().to(q.device).reshape(-1)              # 32 = 4 (t) x 8 (slot)
+    Q = Q.index_select(-1, idx).reshape(N // 32, NG, 8, 4, 4, 8)       # [.., g, j, t, slot]
+    Q = Q.permute(0, 1, 2, 4, 3, 5)                       # [N/32, NG, g, t, j, slot]: lane = 4g + t
+    shifts = (4 * torch.arange(8, device=q.device, dtype=torch.int64))
+    words = (Q << shifts).sum(-1)                         # [N/32, NG, 8, 4, 4] in 0 .. 2^32-1
+    words = torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
+    return words.reshape(N // 32, NG, 32, 4).contiguous()
+
+
+def shuffle_scales(scale: torch.Tensor, mn: torch.Tensor) -> torch.Tensor:
+    """fp16 [N, K/32] each -> fp16 [K/32, N/2, 4]: (s[2p], s[2p+1], m[2p], m[2p+1]) per column pair p."""
+    s, m = scale.T.contiguous(), mn.T.contiguous()       # [NG, N]
+    return torch.stack([s[:, 0::2], s[:, 1::2], m[:, 0::2], m[:, 1::2]], dim=-1).contiguous()
+
+
+def unshuffle_q(words: torch.Tensor) -> torch.Tensor:
+    """The inverse map, written from the PTX manual's B fragment of mma.m16n8k16 (not from shuffle_q), for the
+    layout test: words [N/32, NG, 32, 4] -> nibbles [N, K]. Lane l, word j, register i (pair (lo, hi)):
+    column n = 8j + l/4 of the slice, k = 16*(i/2) + 8*(i%2) + 2*(l%4) + (0 for lo, 1 for hi)."""
+    S, NG = words.shape[:2]
+    w = words.to(torch.int64) & 0xFFFFFFFF
+    out = torch.empty(S * 32, NG * GROUP, dtype=torch.int64, device=words.device)
+    for lane in range(32):
+        for j in range(4):
+            n = torch.arange(S, device=words.device) * 32 + 8 * j + lane // 4
+            word = w[:, :, lane, j]                       # [S, NG]
+            for i in range(4):
+                v = (word >> (4 * i)) & 0x000F000F
+                k = 16 * (i // 2) + 8 * (i % 2) + 2 * (lane % 4)
+                ks = torch.arange(NG, device=words.device) * GROUP
+                out[n[:, None], (ks + k)[None, :]] = v & 15
+                out[n[:, None], (ks + k + 1)[None, :]] = v >> 16
+    return out
+
+
+# ----------------------------------------------------------------------------- the call
+def default_split(M: int, N: int, K: int, cfg: int, sms: int) -> int:
+    """Split-K so that the grid has about two blocks per SM, keeping >= 2 chunks per block."""
+    MT, NT, _, GPC = CONFIGS[cfg]
+    blocks = -(-N // (32 * NT)) * -(-M // (16 * MT))
+    chunks = K // (32 * GPC)
+    split = 1
+    while blocks * split < 2 * sms and chunks // (2 * split) >= 2:
+        split *= 2
+    return split
+
+
+def mm(x: torch.Tensor, parts: tuple, N: int, b: torch.Tensor | None, cfg: int, split: int) -> torch.Tensor:
+    """x bf16 [..., K] times the shuffled weight `parts` = (words, scales): bf16 [..., N]."""
+    words, scales = parts
+    K = x.shape[-1]
+    x2 = x.reshape(-1, K)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    M = x2.shape[0]
+    xsum = x2.view(M, K // GROUP, GROUP).sum(-1, dtype=torch.float32)
+    if split > 1:
+        MT, _, _, GPC = CONFIGS[cfg]
+        chunks = K // (32 * GPC)
+        per = -(-chunks // split)
+        slices = -(-chunks // per)             # as the kernel's grid: every slice is written
+        out = torch.empty(slices, M, N, dtype=torch.float32, device=x.device)
+        ext().mm(x2, xsum, words, scales, None, out, cfg, split)
+        y = out.sum(0)                          # a fixed order: the same result every run
+        y = (y + b.float()).to(torch.bfloat16) if b is not None else y.to(torch.bfloat16)
+    else:
+        y = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+        ext().mm(x2, xsum, words, scales, b, y, cfg, 1)
+    return y.reshape(*x.shape[:-1], N)

@@ -28,13 +28,15 @@ def _paged_decode(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, out_ptr, pm_ptr, pl
                   layer, scale, table_stride,
                   s_blk, s_layer, s_slot, s_kvh,
                   G: tl.constexpr, G_PAD: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
-                  BS: tl.constexpr, IEEE: tl.constexpr, S: tl.constexpr):
+                  BS: tl.constexpr, IEEE: tl.constexpr, S: tl.constexpr, NB: tl.constexpr):
     b = tl.program_id(0)                       # user (row)
     h = tl.program_id(1)                       # KV head
     sp = tl.program_id(2)                      # which share of the positions (Step 68; S = 1: all of them)
     g = tl.arange(0, G_PAD)                    # query heads sharing this KV head (padded)
     d = tl.arange(0, D)
-    s = tl.arange(0, BS)
+    r = tl.arange(0, NB * BS)                  # Step 83: NB pool blocks per loop step
+    rj = r // BS                               # which of the NB blocks
+    rs = r % BS                                # slot in that block
     g_ok = g < G
 
     # q: [B, H, D]; query head h*G + g uses KV head h.
@@ -50,9 +52,11 @@ def _paged_decode(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, out_ptr, pm_ptr, pl
     i = sp * per
     end = tl.minimum(i + per, nblk)
     while i < end:                             # (a while loop: Triton's interpreter can't use a loaded
-        blk = tl.load(tables_ptr + b * table_stride + i).to(tl.int64)   # value as a for-loop bound)
-        offs = blk * s_blk + layer * s_layer + h * s_kvh + s[:, None] * s_slot + d[None, :]
-        s_ok = i * BS + s < n
+        bi = i + rj                            # value as a for-loop bound)
+        b_ok = bi < end
+        blk = tl.load(tables_ptr + b * table_stride + bi, mask=b_ok, other=0).to(tl.int64)
+        offs = blk[:, None] * s_blk + layer * s_layer + h * s_kvh + rs[:, None] * s_slot + d[None, :]
+        s_ok = b_ok & (bi * BS + rs < n)
         k = tl.load(k_ptr + offs, mask=s_ok[:, None], other=0.0)          # [BS, D]
         v = tl.load(v_ptr + offs, mask=s_ok[:, None], other=0.0)
         if IEEE:   # float32 model: true float32 products, not TF32
@@ -70,7 +74,7 @@ def _paged_decode(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, out_ptr, pm_ptr, pl
             pv = tl.dot(p.to(v.dtype), v)
         acc = acc * alpha[:, None] + pv
         m = m_new
-        i += 1
+        i += NB
     if S == 1:
         out = acc / l[:, None]
         tl.store(out_ptr + q_rows[:, None] * D + d[None, :], out.to(out_ptr.dtype.element_ty),
@@ -97,13 +101,53 @@ def _combine(pm_ptr, pl_ptr, pacc_ptr, out_ptr, S: tl.constexpr, D: tl.constexpr
     tl.store(out_ptr + r * D + d, out.to(out_ptr.dtype.element_ty))
 
 
+DECODE_NB = 1           # Step 83: pool blocks (16 positions each) per loop step of the decode kernel
+DECODE_WARPS = None     # warps per program; None: warps_for(rows) (Step 83)
+
+
 def splits_for(rows: int, kv_heads: int) -> int:
-    """Step 68: shares of the positions per (row, KV head), so that ~64 programs run: 16 for one user of a 2-KV-head
-    model, 1 (no split) from 32 rows up. Depends only on the shapes, so a CUDA graph records one choice."""
+    """Shares of the positions per (row, KV head). Depends only on the shapes, so a CUDA graph records one choice.
+    Step 68: ~64 programs (1 from 32 rows up). Step 83 (L4 sweep, `gpu/check_long.py`): ~256 programs, i.e. for a
+    2-KV-head model 16 shares up to 8 rows, 4 at 32, 1 at 128. Users that share a long context (the code test) then
+    read the same blocks at about the same time from the L2: 32 users x 6,200 positions 352 -> 128 µs per layer;
+    short contexts and unshared long ones unchanged (an empty share exits at once)."""
     s = 1
-    while s < 16 and rows * kv_heads * s * 2 <= 64:
+    while s < 16 and rows * kv_heads * s * 2 <= 256:
         s *= 2
     return s
+
+
+def warps_for(rows: int) -> int:
+    """Step 83: 2 warps per program from 8 rows (128 users x 128 positions 19.3 -> 13.0 µs), 4 below."""
+    return 2 if rows >= 8 else 4
+
+
+@triton.jit
+def _prefill_step(b, q, m, l, acc, n, qlen, tab, k_ptr, v_ptr, layer, scale, s_blk, s_layer, s_slot, s_kvh, h, s, d,
+                  BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr):
+    """One step of the prompt kernel's loop: BN positions from position b * BN."""
+    pos = b * BN + s
+    inside = pos < n
+    blk = tl.load(tab + pos // BS, mask=inside, other=0).to(tl.int64)     # each position's pool block
+    offs = (blk * s_blk + layer * s_layer + h * s_kvh + (pos % BS) * s_slot)[:, None] + d[None, :]
+    k = tl.load(k_ptr + offs, mask=inside[:, None], other=0.0)
+    v = tl.load(v_ptr + offs, mask=inside[:, None], other=0.0)
+    if IEEE:
+        sc = tl.dot(q, tl.trans(k), input_precision="ieee")
+    else:
+        sc = tl.dot(q, tl.trans(k))
+    sc = tl.where(pos[None, :] < qlen[:, None], sc * scale, float("-inf"))
+    m_new = tl.maximum(m, tl.max(sc, axis=1))
+    m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)    # padding queries see nothing at all
+    alpha = tl.exp(m - m_safe)
+    p = tl.exp(sc - m_safe[:, None])
+    l = l * alpha + tl.sum(p, axis=1)
+    if IEEE:
+        pv = tl.dot(p, v, input_precision="ieee")
+    else:
+        pv = tl.dot(p.to(v.dtype), v)
+    acc = acc * alpha[:, None] + pv
+    return m_new, l, acc
 
 
 @triton.jit
@@ -138,28 +182,8 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
         tab = tables_ptr + r0.to(tl.int64) * table_stride
         b = 0
         while b * BN < n:
-            pos = b * BN + s
-            inside = pos < n
-            blk = tl.load(tab + pos // BS, mask=inside, other=0).to(tl.int64)     # each position's pool block
-            offs = (blk * s_blk + layer * s_layer + h * s_kvh + (pos % BS) * s_slot)[:, None] + d[None, :]
-            k = tl.load(k_ptr + offs, mask=inside[:, None], other=0.0)
-            v = tl.load(v_ptr + offs, mask=inside[:, None], other=0.0)
-            if IEEE:
-                sc = tl.dot(q, tl.trans(k), input_precision="ieee")
-            else:
-                sc = tl.dot(q, tl.trans(k))
-            sc = tl.where(pos[None, :] < qlen[:, None], sc * scale, float("-inf"))
-            m_new = tl.maximum(m, tl.max(sc, axis=1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)    # padding queries see nothing at all
-            alpha = tl.exp(m - m_safe)
-            p = tl.exp(sc - m_safe[:, None])
-            l = l * alpha + tl.sum(p, axis=1)
-            if IEEE:
-                pv = tl.dot(p, v, input_precision="ieee")
-            else:
-                pv = tl.dot(p.to(v.dtype), v)
-            acc = acc * alpha[:, None] + pv
-            m = m_new
+            m, l, acc = _prefill_step(b, q, m, l, acc, n, qlen, tab, k_ptr, v_ptr, layer, scale, s_blk, s_layer,
+                                      s_slot, s_kvh, h, s, d, BS, BN, IEEE)
             b += 1
         out = acc / tl.where(l == 0.0, 1.0, l)[:, None]
         tl.store(out_ptr + q_rows[:, None] * D + d[None, :], out.to(out_ptr.dtype.element_ty), mask=ok[:, None])
@@ -167,11 +191,13 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
 
 def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor, layer: int,
                            tables: torch.Tensor, lens: torch.Tensor, scale: float,
-                           splits: int | None = None) -> torch.Tensor:
+                           splits: int | None = None, nb: int | None = None,
+                           warps: int | None = None) -> torch.Tensor:
     """q: [B, H, D] (one new token per user, RoPE applied); k_pool, v_pool: [blocks, layers, 16, KVH, D];
     tables: int32 [B, max_blocks] (rows padded with any valid block id); lens: int32 [B], positions each
     user sees, including the new one (>= 1). Returns [B, H, D] in q's dtype.
-    splits: shares of the positions per (row, KV head) (Step 68); None: splits_for(B, KVH); 1: no split."""
+    splits: shares of the positions per (row, KV head) (Step 68); None: splits_for(B, KVH); 1: no split.
+    nb: pool blocks per loop step (Step 83; None: DECODE_NB); warps: per program (None: DECODE_WARPS)."""
     B, H, D = q.shape
     _, _, BS, KVH, D2 = k_pool.shape
     if D2 != D or H % KVH or k_pool.stride() != v_pool.stride() or not k_pool.is_contiguous():
@@ -191,7 +217,8 @@ def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
         pm = pl = pacc = out                   # unused
     _paged_decode[(B, KVH, S)](q, k_pool, v_pool, tables, lens, out, pm, pl, pacc, layer, scale, tables.stride(0),
                                sb, sl, ss, sk, G=G, G_PAD=max(16, triton.next_power_of_2(G)), KVH=KVH,
-                               D=D, BS=BS, IEEE=q.dtype == torch.float32, S=S)
+                               D=D, BS=BS, IEEE=q.dtype == torch.float32, S=S, NB=nb or DECODE_NB,
+                               num_warps=warps or DECODE_WARPS or warps_for(B))
     if S > 1:
         _combine[(B * H,)](pm, pl, pacc, out, S=S, D=D)
     return out
@@ -203,6 +230,8 @@ def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
 PREFILL_TM = 16         # rows per tile (Step 68: 8)
 PREFILL_BN = 64         # positions per step of its loop (Step 68: 16, one pool block)
 PREFILL_WARPS = 8
+# Step 83 tried a for loop over a loaded count (which Triton pipelines) instead of the while: slower in every setting
+# (4 x 2,048 rows from position 4,096: 8.3 ms while, 8.9-10.4 ms for), and out of shared memory in float32.
 
 
 def prefill_tiles(row_counts: list[int], tm: int | None = None) -> list[tuple[int, int]]:
