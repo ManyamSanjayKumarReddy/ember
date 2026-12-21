@@ -77,7 +77,8 @@ def _dequant(w, i):
 
 def emulate(x, words, scales, bias, N, cfg, split):
     """The CUDA kernel step by step (one thread block at a time, warps and lanes in loops)."""
-    MT, NT, _, GPC = qm.CONFIGS[cfg]
+    MT, NT, _, GPC, WM, WN, FOLD = qm.CONFIGS[cfg]
+    assert (WM, WN, FOLD) == (1, 4, False), "the model covers the Step 82 layout (1 x 4 warps, scale after the mma)"
     WARPS = 4
     BM, BN, KC = 16 * MT, WARPS * NT * 8, 32 * GPC
     SLICES, WPS = BN // 32, 4 // NT
@@ -175,14 +176,15 @@ def test_emulated_kernel():
     x = _bf16(rng.standard_normal((M, K)).astype(np.float32))
     bias = _bf16(rng.standard_normal(N).astype(np.float32) * 0.1)
     ref = x.astype(np.float64) @ w.numpy().T + bias
-    for cfg in range(len(qm.CONFIGS)):
+    old = [c for c in range(len(qm.CONFIGS)) if qm.CONFIGS[c][4:] == (1, 4, False)]
+    for cfg in old:
         for split in (1, 2):
             if not qm.fits(cfg, K):
                 continue
             y = emulate(x, words, scales, bias, N, cfg, split)
             err = np.abs(y - ref).max() / np.abs(ref).max()
             assert err < 1e-5, (cfg, split, err)
-    print(f"  NumPy model of the kernel = dequantised product, {len(qm.CONFIGS)} configurations x split 1, 2")
+    print(f"  NumPy model of the kernel = dequantised product, {len(old)} configurations x split 1, 2")
 
 
 # ----------------------------------------------------------------------------- the real kernel (GPU)
@@ -202,7 +204,7 @@ def test_gpu_matrices():
         parts = (qm.shuffle_q(qw.q), qm.shuffle_scales(qw.scale, qw.min))
         b = torch.randn(N, device="cuda", dtype=torch.bfloat16) * 0.1
         worst = 0.0
-        for M in (1, 17, 64, 100, 128, 257):
+        for M in (1, 17, 64, 100, 128, 257, 1100):
             x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
             for bias in (b, None):
                 ref = x.double() @ ref_w.T + (bias.double() if bias is not None else 0)
@@ -216,7 +218,10 @@ def test_gpu_matrices():
                         y = qm.mm(x, parts, N, bias, cfg, split).double()
                         e = (y - ref).abs().max().item() / scale
                         worst = max(worst, e)
-                        assert e <= max(e_unpack, 1e-3) and e < 5e-3, (N, K, M, cfg, split, e, e_unpack)
+                        # Step 89: folded configurations round s and m to bf16 too, then each weight once (as
+                        # unpack does): up to ~2x unpack's rounding, still ~100x below the 4-bit error itself
+                        lim = max(3 * e_unpack, 2e-3) if qm.folded(cfg) else max(e_unpack, 1e-3)
+                        assert e <= lim and e < (1e-2 if qm.folded(cfg) else 5e-3), (N, K, M, cfg, split, e, e_unpack)
         print(f"  {N}x{K}: worst error {worst:.2e} of max |y| (unpack + cuBLAS on the last case: {e_unpack:.2e})")
 
 

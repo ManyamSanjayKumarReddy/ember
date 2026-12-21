@@ -27,11 +27,31 @@ FLAGS = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"]
 # Step 85: the GPUs the prebuilt file covers (mma.sync bf16 and cp.async need 8.0+); +PTX lets newer GPUs JIT it.
 PREBUILT_ARCHS = "8.0;8.6;8.9;9.0+PTX"
 
-# (MT, NT, STAGES, GPC) per configuration id, as in the CUDA file's switch: rows per block = 16*MT,
-# columns per block = 32*NT, chunk = 32*GPC k
-CONFIGS = [(1, 4, 4, 4), (2, 4, 4, 4), (4, 4, 3, 4), (4, 2, 4, 4), (8, 2, 3, 2),
-           (4, 4, 2, 2), (8, 2, 2, 2), (2, 4, 2, 4)]          # Step 82b: 2 stages, 2-3 blocks per SM
+# (MT, NT, STAGES, GPC, WM, WN, FOLD) per configuration id, as in the CUDA file's switch: a warp holds 16*MT rows x
+# 8*NT columns, a block WM x WN warps (rows per block 16*MT*WM, columns 8*NT*WN); chunk = 32*GPC k; FOLD: scales
+# applied to the weights before the mma (Step 89; no group sums needed).
+CONFIGS = [(1, 4, 4, 4, 1, 4, False), (2, 4, 4, 4, 1, 4, False), (4, 4, 3, 4, 1, 4, False),
+           (4, 2, 4, 4, 1, 4, False), (8, 2, 3, 2, 1, 4, False),
+           (4, 4, 2, 2, 1, 4, False), (8, 2, 2, 2, 1, 4, False), (2, 4, 2, 4, 1, 4, False),   # Step 82b: 2 stages
+           # Step 89: folded scales, 8 warps as 2 x 4 or 4 x 2 (and 4-warp ones like the above)
+           (4, 4, 3, 2, 2, 4, True), (4, 4, 2, 2, 2, 4, True), (2, 4, 3, 4, 2, 4, True), (4, 4, 3, 4, 1, 4, True),
+           (2, 4, 4, 4, 1, 4, True), (4, 2, 4, 4, 1, 4, True), (8, 2, 3, 2, 1, 4, True), (4, 4, 2, 2, 4, 2, True),
+           (4, 4, 2, 4, 2, 4, True), (2, 4, 3, 2, 2, 4, True)]
 GROUP = 32
+
+
+def block_rows(cfg: int) -> int:
+    MT, _, _, _, WM, _, _ = CONFIGS[cfg]
+    return 16 * MT * WM
+
+
+def block_cols(cfg: int) -> int:
+    _, NT, _, _, _, WN, _ = CONFIGS[cfg]
+    return 8 * NT * WN
+
+
+def folded(cfg: int) -> bool:
+    return CONFIGS[cfg][6]
 
 
 def _cuda_home() -> str | None:
@@ -187,13 +207,18 @@ def unshuffle_q(words: torch.Tensor) -> torch.Tensor:
 # ----------------------------------------------------------------------------- the call
 def default_split(M: int, N: int, K: int, cfg: int, sms: int) -> int:
     """Split-K so that the grid has about two blocks per SM, keeping >= 2 chunks per block."""
-    MT, NT, _, GPC = CONFIGS[cfg]
-    blocks = -(-N // (32 * NT)) * -(-M // (16 * MT))
+    GPC = CONFIGS[cfg][3]
+    blocks = -(-N // block_cols(cfg)) * -(-M // block_rows(cfg))
     chunks = K // (32 * GPC)
     split = 1
     while blocks * split < 2 * sms and chunks // (2 * split) >= 2:
         split *= 2
     return split
+
+
+@functools.cache
+def _no_sums(device) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.float32, device=device)
 
 
 def mm(x: torch.Tensor, parts: tuple, N: int, b: torch.Tensor | None, cfg: int, split: int) -> torch.Tensor:
@@ -204,13 +229,15 @@ def mm(x: torch.Tensor, parts: tuple, N: int, b: torch.Tensor | None, cfg: int, 
     if not x2.is_contiguous():
         x2 = x2.contiguous()
     M = x2.shape[0]
-    if x2.is_cuda:                              # Step 88: one small Triton kernel, not PyTorch's generic reduce
+    if folded(cfg):                             # Step 89: the kernel does not read them
+        xsum = _no_sums(x2.device)
+    elif x2.is_cuda:                            # Step 88: one small Triton kernel, not PyTorch's generic reduce
         from .gpu_fused import group_sums
         xsum = group_sums(x2, GROUP)
     else:
         xsum = x2.view(M, K // GROUP, GROUP).sum(-1, dtype=torch.float32)
     if split > 1:
-        MT, _, _, GPC = CONFIGS[cfg]
+        GPC = CONFIGS[cfg][3]
         chunks = K // (32 * GPC)
         per = -(-chunks // split)
         slices = -(-chunks // per)             # as the kernel's grid: every slice is written

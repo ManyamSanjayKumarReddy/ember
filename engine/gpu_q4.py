@@ -220,8 +220,8 @@ class Q4Weight:
         x2 = x.reshape(-1, x.shape[-1])
         best, best_t = None, _time(lambda: self._rest(x2, b, rows))
         ours_t = best_t
-        for cfg, (MT, *_rest) in enumerate(q4_marlin.CONFIGS):
-            if 16 * MT > 2 * MB or not q4_marlin.fits(cfg, K):     # blocks mostly empty rows; K not in chunks
+        for cfg in range(len(q4_marlin.CONFIGS)):
+            if q4_marlin.block_rows(cfg) > 2 * MB or not q4_marlin.fits(cfg, K):   # blocks mostly empty; K not in chunks
                 continue
             for split in sorted({1, q4_marlin.default_split(rows, N, K, cfg, sms)}):
                 t = _time(lambda: q4_marlin.mm(x2, self._marlin, N, b, cfg, split))
@@ -624,7 +624,7 @@ tiny_timings: dict = {}     # key -> (tinygemm µs, ours µs)
 COLD_TIMING = os.environ.get("EMBER_COLD_TIMING", "0") == "1"   # Step 86a: an empty L2 first (a worse proxy)
 marlin = os.environ.get("EMBER_MARLIN", "auto")        # "on": always where it can (tests), "off": never
 MARLIN_MIN_ROWS = 17
-MARLIN_MAX_ROWS = 1024
+MARLIN_MAX_ROWS = 8192      # Step 89: prompt steps too (timed against unpack + cuBLAS; was 1,024)
 marlin_timings: dict = {}   # key -> (best µs, before-Step-82 µs, choice)
 marlin_calls = [0]          # calls that went to our CUDA kernel (tests check it is used)
 # Step 72: from this many rows up to unpack_from, choose kernel or unpack by timing both (choose=False: the rule).

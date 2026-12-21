@@ -136,9 +136,10 @@ DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch
 
 
 PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 0 turns the wait off
-# Step 88: while any running user is decoding, a step takes at most this many prompt rows (0: the full prefill chunk,
-# as before). Smaller prompt steps keep the decoding users' tokens flowing while new users are admitted.
-MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "0") or 0)
+# Step 88: while any running user is decoding, a step takes at most this many prompt rows (0: the full prefill chunk).
+# Smaller prompt steps keep the decoding users' tokens flowing while new users are admitted. Step 89: on by default
+# (128 users: worst gap while admitting ~480 -> ~180 ms, for ~4% throughput).
+MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "2048") or 0)
 
 
 def _common_prefix(a: list[int], b: list[int]) -> int:

@@ -14,6 +14,11 @@
 //   acc += s * tmp + m * xsum        (xsum[row, group] = sum of x over the group, computed by the caller)
 // Split-K (out float32 [splits, M, N]): each split writes its partial sums to its own slice; the caller adds the
 // slices in a fixed order and the bias (deterministic, unlike atomic adds: Step 82b).
+//
+// Step 89: FOLD configurations turn each weight into its bf16 value s*q + m in registers before the mma (Marlin's
+// way: one bf16 rounding per weight, as an unpacked matrix has), so the tensor cores accumulate straight into
+// `acc`: no per-group float32 pass, no `tmp`, no xsum. And a block's warps can tile rows as well as columns
+// (WM x WN warps): each warp then owns MT*16 rows x NT*8 columns of the block's tile.
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
@@ -25,8 +30,6 @@
 
 namespace {
 
-constexpr int WARPS = 4;
-constexpr int THREADS = WARPS * 32;
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -68,24 +71,44 @@ __device__ __forceinline__ uint32_t dequant(uint32_t w, int i) {
   return *reinterpret_cast<uint32_t*>(&h);
 }
 
-// MT: 16-row tiles per block; NT: 8-column tiles per warp (4: a warp owns a 32-column slice, 2: two warps share
-// one); STAGES: cp.async pipeline depth; GPC: groups (32 k) per chunk.
-template <int MT, int NT, int STAGES, int GPC, bool SPLIT>
-__global__ void __launch_bounds__(THREADS) q4m_kernel(
+// Step 89 (FOLD): the bf16 pair (s*q + m, s*q' + m) of the same column; q - 128 is exact, then one fma.
+__device__ __forceinline__ uint32_t dequant_fold(uint32_t w, int i, __nv_bfloat162 s, __nv_bfloat162 m) {
+  uint32_t v = ((w >> (4 * i)) & 0x000F000Fu) | 0x43004300u;
+  __nv_bfloat162 h = *reinterpret_cast<__nv_bfloat162*>(&v);
+  h = __hsub2(h, __nv_bfloat162(__float2bfloat16(128.f), __float2bfloat16(128.f)));
+  h = __hfma2(h, s, m);
+  return *reinterpret_cast<uint32_t*>(&h);
+}
+
+// Shared memory of one configuration (the kernel's layout, and what `launch` asks for).
+template <int MT, int NT, int STAGES, int GPC, int WM, int WN, bool FOLD>
+struct Layout {
+  static constexpr int BM = WM * MT * 16, BN = WN * NT * 8, KC = GPC * 32, APAD = KC + 8;
+  static constexpr int A_BYTES = BM * APAD * 2;
+  static constexpr int W_BYTES = (BN / 32) * GPC * 32 * 16;
+  static constexpr int S_BYTES = GPC * (BN / 2) * 8;
+  static constexpr int X_BYTES = FOLD ? 0 : BM * GPC * 4;
+  static constexpr int STAGE_BYTES = A_BYTES + W_BYTES + S_BYTES + X_BYTES;
+  static constexpr int SMEM = STAGES * STAGE_BYTES;
+};
+
+// MT: 16-row tiles per warp; NT: 8-column tiles per warp (4: a warp owns a 32-column slice, 2: two warps share
+// one); STAGES: cp.async pipeline depth; GPC: groups (32 k) per chunk; WM x WN warps (rows x columns, Step 89;
+// before: 1 x 4); FOLD: scales applied to the weights before the mma (Step 89).
+template <int MT, int NT, int STAGES, int GPC, int WM, int WN, bool FOLD, bool SPLIT>
+__global__ void __launch_bounds__(WM * WN * 32) q4m_kernel(
     const __nv_bfloat16* __restrict__ x, const float* __restrict__ xsum, const uint4* __restrict__ wp,
     const uint2* __restrict__ sp, const __nv_bfloat16* __restrict__ bias, void* __restrict__ out, int M, int N,
     int K, int chunks_per_split) {
-  constexpr int BM = MT * 16;
-  constexpr int BN = WARPS * NT * 8;
+  using L = Layout<MT, NT, STAGES, GPC, WM, WN, FOLD>;
+  constexpr int THREADS = WM * WN * 32;
+  constexpr int BM = L::BM, BN = L::BN, KC = L::KC;
   constexpr int SLICES = BN / 32;
   constexpr int WPS = 4 / NT;  // warps per 32-column slice
-  constexpr int KC = GPC * 32;
-  constexpr int APAD = KC + 8;  // shared row stride in bf16: +16 bytes, conflict-free ldmatrix
-  constexpr int A_BYTES = BM * APAD * 2;
-  constexpr int W_BYTES = SLICES * GPC * 32 * 16;
-  constexpr int S_BYTES = GPC * (BN / 2) * 8;
-  constexpr int X_BYTES = BM * GPC * 4;
-  constexpr int STAGE_BYTES = A_BYTES + W_BYTES + S_BYTES + X_BYTES;
+  constexpr int APAD = L::APAD;  // shared row stride in bf16: +16 bytes, conflict-free ldmatrix
+  constexpr int A_BYTES = L::A_BYTES, W_BYTES = L::W_BYTES, S_BYTES = L::S_BYTES;
+  constexpr int STAGE_BYTES = L::STAGE_BYTES;
+  static_assert(BN % 32 == 0 && WN % WPS == 0, "a block holds whole 32-column slices");
   static_assert(A_BYTES % 16 == 0 && STAGE_BYTES % 16 == 0, "alignment");
   static_assert(GPC == 2 || GPC == 4, "row sums are copied 8 or 16 bytes at a time");
 
@@ -95,7 +118,8 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
   const int NG = K / 32, NCH = NG / GPC;
   const int c_begin = blockIdx.y * chunks_per_split;
   const int c_end = min(NCH, c_begin + chunks_per_split);
-  const int slice_local = warp / WPS, word_off = (warp % WPS) * NT;
+  const int wm = warp / WN, wn = warp % WN, arow = wm * MT * 16;  // this warp's rows within the block
+  const int slice_local = wn / WPS, word_off = (wn % WPS) * NT;
   const int slice = n_block * SLICES + slice_local;
   const bool live = slice * 32 < N;
 
@@ -126,12 +150,14 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
       const bool ok = pair * 2 < N;
       cp_async16(Ss + g * (BN / 2) + j * 2, sp + (size_t)(c * GPC + g) * (N / 2) + (ok ? pair : 0), ok);
     }
-    for (int r = tid; r < BM; r += THREADS) {
-      const int row = m0 + r;
-      const bool ok = row < M;
-      const float* src = xsum + (size_t)(ok ? row : 0) * NG + c * GPC;
-      if constexpr (GPC == 4) cp_async16(Xs + r * GPC, src, ok);
-      else cp_async8(Xs + r * GPC, src, ok);
+    if constexpr (!FOLD) {
+      for (int r = tid; r < BM; r += THREADS) {
+        const int row = m0 + r;
+        const bool ok = row < M;
+        const float* src = xsum + (size_t)(ok ? row : 0) * NG + c * GPC;
+        if constexpr (GPC == 4) cp_async16(Xs + r * GPC, src, ok);
+        else cp_async8(Xs + r * GPC, src, ok);
+      }
     }
   };
 
@@ -165,6 +191,12 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
     const uint32_t* Ww = reinterpret_cast<const uint32_t*>(base + A_BYTES);
     const uint2* Ss = reinterpret_cast<const uint2*>(base + A_BYTES + W_BYTES);
     const float* Xs = reinterpret_cast<const float*>(base + A_BYTES + W_BYTES + S_BYTES);
+    uint32_t afb[2][FOLD ? MT : 1][4];  // FOLD: A fragments, double-buffered across the chunk's k16 steps
+    if constexpr (FOLD) {
+#pragma unroll
+      for (int a = 0; a < MT; ++a)
+        ldmatrix_x4(afb[0][a], As + (arow + a * 16 + (lane & 15)) * APAD + (lane >> 4) * 8);
+    }
 
 #pragma unroll
     for (int gi = 0; gi < GPC; ++gi) {
@@ -176,6 +208,40 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
       } else {
         const uint2 v = *reinterpret_cast<const uint2*>(wsrc);
         w[0] = v.x; w[1] = v.y;
+      }
+      if constexpr (FOLD) {
+        // this lane's B-fragment column in each column tile: 8*(word_off+b) + g of the slice
+        __nv_bfloat162 sc[NT], mn[NT];
+#pragma unroll
+        for (int b = 0; b < NT; ++b) {
+          const uint2 sv = Ss[gi * (BN / 2) + slice_local * 16 + (word_off + b) * 4 + (g >> 1)];
+          const __half2 s2 = *reinterpret_cast<const __half2*>(&sv.x), m2 = *reinterpret_cast<const __half2*>(&sv.y);
+          const float s = (g & 1) ? __high2float(s2) : __low2float(s2);
+          const float m = (g & 1) ? __high2float(m2) : __low2float(m2);
+          sc[b] = __float2bfloat162_rn(s);
+          mn[b] = __float2bfloat162_rn(m);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+          // Step 89b: the A fragments of the next k16 step are loaded before this step's mma (the asm statements
+          // are volatile: the compiler keeps their order, so the overlap has to be written out)
+          const int cur = (gi * 2 + kk) & 1;
+          if (gi * 2 + kk + 1 < 2 * GPC) {
+            const int ng = (gi * 2 + kk + 1) >> 1, nk = (gi * 2 + kk + 1) & 1;
+#pragma unroll
+            for (int a = 0; a < MT; ++a)
+              ldmatrix_x4(afb[cur ^ 1][a],
+                          As + (arow + a * 16 + (lane & 15)) * APAD + ng * 32 + nk * 16 + (lane >> 4) * 8);
+          }
+#pragma unroll
+          for (int b = 0; b < NT; ++b) {
+            const uint32_t b0 = dequant_fold(w[b], 2 * kk, sc[b], mn[b]);
+            const uint32_t b1 = dequant_fold(w[b], 2 * kk + 1, sc[b], mn[b]);
+#pragma unroll
+            for (int a = 0; a < MT; ++a) mma_bf16(acc[a][b], afb[cur][a], b0, b1);
+          }
+        }
+        continue;
       }
       float tmp[MT][NT][4];
 #pragma unroll
@@ -189,7 +255,7 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
         uint32_t af[MT][4];
 #pragma unroll
         for (int a = 0; a < MT; ++a)
-          ldmatrix_x4(af[a], As + (a * 16 + (lane & 15)) * APAD + gi * 32 + kk * 16 + (lane >> 4) * 8);
+          ldmatrix_x4(af[a], As + (arow + a * 16 + (lane & 15)) * APAD + gi * 32 + kk * 16 + (lane >> 4) * 8);
 #pragma unroll
         for (int b = 0; b < NT; ++b) {
           const uint32_t b0 = dequant(w[b], 2 * kk), b1 = dequant(w[b], 2 * kk + 1);
@@ -204,7 +270,7 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
         const float2 m = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
 #pragma unroll
         for (int a = 0; a < MT; ++a) {
-          const float x0 = Xs[(a * 16 + g) * GPC + gi], x1 = Xs[(a * 16 + g + 8) * GPC + gi];
+          const float x0 = Xs[(arow + a * 16 + g) * GPC + gi], x1 = Xs[(arow + a * 16 + g + 8) * GPC + gi];
           acc[a][b][0] += s.x * tmp[a][b][0] + m.x * x0;
           acc[a][b][1] += s.y * tmp[a][b][1] + m.y * x0;
           acc[a][b][2] += s.x * tmp[a][b][2] + m.x * x1;
@@ -218,7 +284,7 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
 
 #pragma unroll
   for (int a = 0; a < MT; ++a) {
-    const int r0 = m0 + a * 16 + g, r1 = r0 + 8;
+    const int r0 = m0 + arow + a * 16 + g, r1 = r0 + 8;
 #pragma unroll
     for (int b = 0; b < NT; ++b) {
       const int col = slice * 32 + (word_off + b) * 8 + 2 * t;
@@ -243,12 +309,12 @@ __global__ void __launch_bounds__(THREADS) q4m_kernel(
   }
 }
 
-template <int MT, int NT, int STAGES, int GPC>
+template <int MT, int NT, int STAGES, int GPC, int WM = 1, int WN = 4, bool FOLD = false>
 void launch(const torch::Tensor& x, const torch::Tensor& xsum, const torch::Tensor& wp, const torch::Tensor& sp,
             const c10::optional<torch::Tensor>& bias, torch::Tensor& out, int split) {
   const int M = x.size(0), K = x.size(1), N = out.size(-1);
-  constexpr int BM = MT * 16, BN = WARPS * NT * 8, KC = GPC * 32;
-  constexpr int smem = STAGES * (BM * (KC + 8) * 2 + (BN / 32) * GPC * 32 * 16 + GPC * (BN / 2) * 8 + BM * GPC * 4);
+  using L = Layout<MT, NT, STAGES, GPC, WM, WN, FOLD>;
+  constexpr int BM = L::BM, BN = L::BN, KC = L::KC, smem = L::SMEM, THREADS = WM * WN * 32;
   TORCH_CHECK(K % KC == 0, "K must be a multiple of the chunk (", KC, ") for this configuration");
   const int NCH = K / KC;
   const int per = (NCH + split - 1) / split;
@@ -256,7 +322,7 @@ void launch(const torch::Tensor& x, const torch::Tensor& xsum, const torch::Tens
   auto stream = c10::cuda::getCurrentCUDAStream();
   const __nv_bfloat16* b = bias.has_value() ? reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr()) : nullptr;
   if (out.scalar_type() == torch::kFloat32) {
-    auto k = q4m_kernel<MT, NT, STAGES, GPC, true>;
+    auto k = q4m_kernel<MT, NT, STAGES, GPC, WM, WN, FOLD, true>;
     static bool set = false;
     if (!set) { cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
     k<<<grid, THREADS, smem, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), xsum.data_ptr<float>(),
@@ -264,7 +330,7 @@ void launch(const torch::Tensor& x, const torch::Tensor& xsum, const torch::Tens
                                        reinterpret_cast<const uint2*>(sp.data_ptr()), nullptr, out.data_ptr(), M, N, K,
                                        per);
   } else {
-    auto k = q4m_kernel<MT, NT, STAGES, GPC, false>;
+    auto k = q4m_kernel<MT, NT, STAGES, GPC, WM, WN, FOLD, false>;
     static bool set = false;
     if (!set) { cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
     k<<<grid, THREADS, smem, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), xsum.data_ptr<float>(),
@@ -294,6 +360,17 @@ void mm(torch::Tensor x, torch::Tensor xsum, torch::Tensor wp, torch::Tensor sp,
     case 5: launch<4, 4, 2, 2>(x, xsum, wp, sp, bias, out, split); break;
     case 6: launch<8, 2, 2, 2>(x, xsum, wp, sp, bias, out, split); break;
     case 7: launch<2, 4, 2, 4>(x, xsum, wp, sp, bias, out, split); break;
+    // Step 89: folded scales; 8 warps as 2 x 4 (rows x columns) or 4 x 2
+    case 8: launch<4, 4, 3, 2, 2, 4, true>(x, xsum, wp, sp, bias, out, split); break;    // 128 x 128
+    case 9: launch<4, 4, 2, 2, 2, 4, true>(x, xsum, wp, sp, bias, out, split); break;    // 128 x 128, 2 stages
+    case 10: launch<2, 4, 3, 4, 2, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 64 x 128
+    case 11: launch<4, 4, 3, 4, 1, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 64 x 128, 4 warps
+    case 12: launch<2, 4, 4, 4, 1, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 32 x 128
+    case 13: launch<4, 2, 4, 4, 1, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 64 x 64
+    case 14: launch<8, 2, 3, 2, 1, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 128 x 64
+    case 15: launch<4, 4, 2, 2, 4, 2, true>(x, xsum, wp, sp, bias, out, split); break;   // 256 x 64
+    case 16: launch<4, 4, 2, 4, 2, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 128 x 128, k 128
+    case 17: launch<2, 4, 3, 2, 2, 4, true>(x, xsum, wp, sp, bias, out, split); break;   // 64 x 128, k 64
     default: TORCH_CHECK(false, "unknown configuration ", cfg);
   }
 }

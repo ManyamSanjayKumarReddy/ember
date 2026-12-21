@@ -1235,3 +1235,13 @@ step, a dedicated one at 1-2 µs ~0.2 ms (Step 88).
 A kernel of a few microseconds, called from Python in a loop, is timed by its launch (the host's work to start it),
 not by its GPU work: Triton's launcher made a 1.3 µs kernel look like 32 µs. Inside a CUDA graph (as Ember serves),
 launches cost almost nothing. Record many calls into one graph and time the replay (Step 88).
+
+### Folding the scale into 4-bit weights, warp tiling, double buffering
+- **Folding:** a 4-bit weight is `scale · q + min`. Either multiply the raw `q` and fix up each group's partial sum
+  afterwards (an extra float32 pass and a second set of accumulators), or rebuild the real bf16 weight in registers
+  first and let the tensor cores accumulate straight into the result (Marlin's way). Step 89: the second is faster
+  at 32-1,024 rows.
+- **Warp tiling:** a block's output tile can be split among its warps by columns only, or by rows and columns; the
+  second gives each warp a squarer piece, so what it loads is reused by more multiplies.
+- **Double buffering in registers:** load the next step's inputs before computing on this step's, so the load's
+  latency hides behind the arithmetic. With `asm volatile` instructions the compiler won't reorder them for you.
