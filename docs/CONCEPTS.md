@@ -1216,3 +1216,22 @@ reads each value once, 0.75 ms (Step 86c).
 - **exp2:** `exp(x) = exp2(x · log2 e)`. Folding log2 e into the score scale lets the softmax use the GPU's native
   base-2 exponential; the base cancels in the final division by the running sum.
 Together: Ember's prompt kernel went from ~31 to ~49 TFLOPS on the L4 (Step 87).
+
+### Python's GIL and work that "lets go" of it
+Only one Python thread runs Python code at a time: it holds the **GIL** (global interpreter lock). Libraries written
+in C or Rust can let go of it while they work, so other Python threads run meanwhile; some don't. Hugging Face's
+tokenizer: `encode` keeps the GIL, `encode_batch` lets go. In a server, the HTTP thread tokenizing a long prompt
+with `encode` also slows the engine's thread, which needs the GIL to launch its GPU kernels. Measuring it: spin a
+counter in a second thread and see how fast it counts while the first works (Step 88: 45% under `encode`, 93% under
+`encode_batch`).
+
+### Group sums in a 4-bit matmul
+With weights stored per group of 32 as `scale · q + min`, a dot product is `scale · Σ q·x + min · Σ x` per group. The
+second part needs `Σ x` for every 32-value group of the input row (`xsum`), computed once per matmul call and shared
+by all output columns. Tiny, but 113 calls per decode step: a generic reduce kernel at 4-16 µs each cost ~1 ms per
+step, a dedicated one at 1-2 µs ~0.2 ms (Step 88).
+
+### Timing small kernels where they run
+A kernel of a few microseconds, called from Python in a loop, is timed by its launch (the host's work to start it),
+not by its GPU work: Triton's launcher made a 1.3 µs kernel look like 32 µs. Inside a CUDA graph (as Ember serves),
+launches cost almost nothing. Record many calls into one graph and time the replay (Step 88).

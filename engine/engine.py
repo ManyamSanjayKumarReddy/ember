@@ -136,6 +136,9 @@ DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch
 
 
 PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 0 turns the wait off
+# Step 88: while any running user is decoding, a step takes at most this many prompt rows (0: the full prefill chunk,
+# as before). Smaller prompt steps keep the decoding users' tokens flowing while new users are admitted.
+MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "0") or 0)
 
 
 def _common_prefix(a: list[int], b: list[int]) -> int:
@@ -444,6 +447,8 @@ class Engine:
             if not seq.prefilling:
                 batch.append((seq, seq.next_tokens(1)))
                 budget -= 1
+        if MIXED_CHUNK and batch:           # Step 88: others are decoding: a smaller prompt share
+            budget = min(budget, MIXED_CHUNK)
         budget = max(budget, 16)   # always make some progress on waiting prompts
         for seq in self.running:
             if seq.prefilling and budget > 0:
@@ -454,7 +459,8 @@ class Engine:
         t1 = time.perf_counter()
         self._take_events()                 # Step 86c: drop a stale pair (an eager step records none)
         logits = self.model.forward_batch(
-            [(tokens, seq.cache, seq.computed) for seq, tokens in batch], on_device=True)
+            [(tokens, seq.cache, seq.computed) for seq, tokens in batch], on_device=True,
+            raw=self._raw_ok([seq for seq, _ in batch]))
         due = [i for i, (seq, tokens) in enumerate(batch) if seq.feed(len(tokens))]
         if due and len(due) == len(batch) and self._async_ok([seq for seq, _ in batch]):
             # Step 80b: every sequence got a token; keep them on the device and handle them in the next call, after
@@ -517,6 +523,12 @@ class Engine:
         return (self.async_steps and BATCH_SAMPLING and not self.draft
                 and all(s.params.seed is None or s.params.temperature <= 0 for s in seqs))
 
+    def _raw_ok(self, seqs: list[Sequence]) -> bool:
+        """Step 88: may the forward return the graph's raw logits? Only when this step samples every row greedily on
+        the device right away (batch_sampler's fused path), so nothing reads them after the next replay."""
+        return (BATCH_SAMPLING and self.model.device.type == "cuda" and not self.draft
+                and all(s.params.temperature <= 0 for s in seqs))
+
     def _take_events(self) -> tuple | None:
         """Step 86c: the timing events of the step just launched (EMBER_GPU_TRACE=1, graph steps only)."""
         g = getattr(self.model, "_graphs", None)
@@ -550,7 +562,7 @@ class Engine:
                 self.seen.mark(_dev([s.slot for s in seqs], self.seen.mask.device), prev.tokens)
             self._take_events()
             logits = self.model.forward_batch([([0], s.cache, s.computed) for s in seqs], on_device=True,
-                                              tokens_dev=prev.tokens)
+                                              tokens_dev=prev.tokens, raw=self._raw_ok(seqs))
             t_fwd = time.perf_counter() - t1       # Step 80b: forward launch alone (the rest is sampling)
             for s in seqs:
                 s.feed(1)

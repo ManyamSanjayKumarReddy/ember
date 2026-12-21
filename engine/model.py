@@ -479,7 +479,8 @@ class DecodeGraphs:
             logits = None
         return host_t, buf, logits, graph
 
-    def run(self, seqs: list, on_device: bool = False, tokens_dev: torch.Tensor | None = None) -> torch.Tensor:
+    def run(self, seqs: list, on_device: bool = False, tokens_dev: torch.Tensor | None = None,
+            raw: bool = False) -> torch.Tensor:
         """One step for seqs (any new tokens each, caches prepared); float32 logits of each sequence's last token
         [len(seqs), V] on the host, or on the device (a copy: the graph's output buffer is reused next step)."""
         B = len(seqs)
@@ -516,6 +517,10 @@ class DecodeGraphs:
             ev1 = torch.cuda.Event(enable_timing=True)
             ev1.record()
             self.last_events = (ev0, ev1)
+        if on_device and raw and graph is not None:
+            # Step 88: the graph's own output rows, no copy. Safe only for work queued on this stream before the next
+            # replay (the engine's greedy sampling, queued right after this call), which then overwrites the buffer.
+            return logits[:B]
         if on_device:                # no wait here: the caller samples on the device; the next step waits for the copy
             return logits[:B].to(torch.float32, copy=True)   # a copy even in float32: the buffer is the graph's
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
@@ -1135,7 +1140,7 @@ class Transformer:
     @torch.inference_mode()
     def forward_batch(self, seqs: list[tuple[torch.Tensor, KVCache, int]],
                       all_logits: bool = False, on_device: bool = False,
-                      tokens_dev: torch.Tensor | None = None) -> torch.Tensor:
+                      tokens_dev: torch.Tensor | None = None, raw: bool = False) -> torch.Tensor:
         """Run new tokens of several sequences together (continuous batching).
 
         seqs: (tokens [T_i], that sequence's KV cache, position of its first new token).
@@ -1148,6 +1153,8 @@ class Transformer:
         otherwise they are copied to the host.
         tokens_dev (Step 80b): one token per sequence, already on the device (the last step's samples, not yet seen by
         the host); the token lists in seqs are then placeholders of length 1.
+        raw (Step 88, with on_device): a graph step may return its output buffer's rows as they are (model dtype, no
+        copy); only for a caller that consumes them on the device before the next step is launched.
         """
         out = (lambda t: t.float()) if on_device else (lambda t: t.float().cpu())
         lens = [len(t) for t, _, _ in seqs]
@@ -1167,7 +1174,7 @@ class Transformer:
         if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(sum(lens), len(seqs)):
             # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
             # prompt chunks and mixed batches (rows, not users).
-            logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev)
+            logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev, raw=raw)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
             return logits

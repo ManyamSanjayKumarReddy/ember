@@ -134,6 +134,21 @@ def test_model_fused_step():
     m.attention_kernel, m.cuda_graphs, m.fused_ops = "auto", "auto", "auto"
 
 
+def test_group_sums():
+    """Step 88: the 4-bit matmul's group sums (Triton) against PyTorch's float32 sums."""
+    if not torch.cuda.is_available():
+        print("  (no GPU)")
+        return
+    from engine.gpu_fused import group_sums
+    for M, K in ((1, 1536), (128, 1536), (128, 8960), (37, 256)):
+        x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+        ref = x.view(M, -1, 32).sum(-1, dtype=torch.float32)
+        got = group_sums(x, 32)
+        err = float((got - ref).abs().max())
+        assert err <= 1e-5, (M, K, err)
+    print("  group sums: within 1e-5 of PyTorch's (float32 adds in another order)")
+
+
 if __name__ == "__main__":
     print(f"device: {DEV}{' (Triton interpreter)' if DEV == 'cpu' else ''}")
     for name, fn in list(globals().items()):

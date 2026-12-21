@@ -154,6 +154,35 @@ def test_penalty_kernel_exact():
     print(f"  Triton penalty: bit-identical to torch ({B} rows x {Vr}, float32 and bfloat16, by slot and gathered)")
 
 
+def test_fused_greedy_same_tokens():
+    """Step 88: the fused greedy kernel (bf16 rows of a wider buffer, like the decode graph's output; ties; penalty by
+    slot) gives exactly the tokens of the float32 path: penalize, then argmax."""
+    if DEV != "cuda":
+        print("  (no GPU: the fused greedy kernel is not used on the CPU)")
+        return
+    from engine.gpu_penalty import greedy, penalize
+    g = torch.Generator(device="cuda").manual_seed(5)
+    Vr, B = 151936, 128
+    buf = (torch.randn(160, Vr, device="cuda", generator=g) * 3).to(torch.bfloat16)
+    buf[3, 1000] = buf[3, 70000] = 40.0                 # a tie: the first index wins, as torch.argmax
+    x = buf[:B]                                          # rows strided by the buffer, as the graph's
+    mask = torch.rand(B + 9, Vr, device="cuda", generator=g) < 0.003
+    rows = torch.randperm(B + 9, device="cuda", generator=g)[:B]
+    pen = torch.tensor([[1.0, 1.1, 0.9, 1.3][i % 4] for i in range(B)], device="cuda")
+    for p_, m_, r_ in ((None, None, None), (pen, mask, rows)):
+        f32 = x.float()
+        ref = (f32 if p_ is None else penalize(f32.contiguous(), p_, m_, r_)).argmax(-1)
+        got = greedy(x, p_, m_, r_)
+        assert torch.equal(got, ref), (got != ref).sum()
+        got32 = greedy(f32, p_, m_, r_)
+        assert torch.equal(got32, ref)
+    assert int(greedy(x)[3]) == 1000
+    params = [SamplingParams(temperature=0, repetition_penalty=1.1) for _ in range(B)]
+    assert sample(x, params, mask, to_host=True, seen_rows=rows) == \
+        penalize(x.float().contiguous(), torch.full((B,), 1.1, device="cuda"), mask, rows).argmax(-1).tolist()
+    print(f"  fused greedy: same tokens as penalize + argmax ({B} rows x {Vr}, bf16 strided and float32, ties)")
+
+
 if __name__ == "__main__":
     print(f"device: {DEV}")
     for name, fn in list(globals().items()):

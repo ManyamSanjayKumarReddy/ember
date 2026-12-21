@@ -62,7 +62,10 @@ class Tokenizer:
         return self._tk.token_to_id(text) if text else None
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
-        return self._tk.encode(text, add_special_tokens=add_special_tokens).ids
+        # Step 88: encode_batch, not encode: the same ids, but it lets go of Python's GIL while it works (encode holds
+        # it). The server tokenizes on worker threads, so a long prompt no longer slows the engine's thread, and
+        # several prompts are tokenized at once (32 code-test prompts of ~6,000 tokens: 281 -> 62 ms on the laptop).
+        return self._tk.encode_batch([text], add_special_tokens=add_special_tokens)[0].ids
 
     def decode(self, ids: list[int]) -> str:
         return self._tk.decode(ids, skip_special_tokens=True)

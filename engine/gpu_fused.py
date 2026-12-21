@@ -130,3 +130,26 @@ def supported(cfg) -> bool:
     """The fused step covers models without per-head q/k norms (Qwen3 has them) and with D a power of two."""
     D = cfg.head_dim
     return D >= 16 and D & (D - 1) == 0
+
+
+# ----------------------------------------------------------------------------- Step 88: group sums for 4-bit matmuls
+@triton.jit
+def _group_sums(x_ptr, out_ptr, NG, GROUP: tl.constexpr, BG: tl.constexpr):
+    """Program (row, block of BG groups): float32 sums of each GROUP consecutive inputs."""
+    r = tl.program_id(0).to(tl.int64)
+    g = tl.program_id(1) * BG + tl.arange(0, BG)
+    k = tl.arange(0, GROUP)
+    ok = g < NG
+    x = tl.load(x_ptr + r * NG * GROUP + g[:, None] * GROUP + k[None, :], mask=ok[:, None], other=0.0)
+    tl.store(out_ptr + r * NG + g, tl.sum(x.to(tl.float32), axis=1), mask=ok)
+
+
+def group_sums(x: torch.Tensor, group: int) -> torch.Tensor:
+    """x [M, K] contiguous -> float32 [M, K / group]: what `x.view(M, -1, group).sum(-1, dtype=torch.float32)` gives
+    (Step 88: PyTorch's generic reduce took ~9.6 µs for 128 x 1,536, 113 times per decode step; this ~2-3 µs)."""
+    M, K = x.shape
+    NG = K // group
+    out = torch.empty(M, NG, dtype=torch.float32, device=x.device)
+    BG = 64
+    _group_sums[(M, triton.cdiv(NG, BG))](x, out, NG, GROUP=group, BG=BG, num_warps=4)
+    return out

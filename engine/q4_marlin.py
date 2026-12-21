@@ -204,7 +204,11 @@ def mm(x: torch.Tensor, parts: tuple, N: int, b: torch.Tensor | None, cfg: int, 
     if not x2.is_contiguous():
         x2 = x2.contiguous()
     M = x2.shape[0]
-    xsum = x2.view(M, K // GROUP, GROUP).sum(-1, dtype=torch.float32)
+    if x2.is_cuda:                              # Step 88: one small Triton kernel, not PyTorch's generic reduce
+        from .gpu_fused import group_sums
+        xsum = group_sums(x2, GROUP)
+    else:
+        xsum = x2.view(M, K // GROUP, GROUP).sum(-1, dtype=torch.float32)
     if split > 1:
         MT, _, _, GPC = CONFIGS[cfg]
         chunks = K // (32 * GPC)

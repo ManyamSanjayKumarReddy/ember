@@ -161,6 +161,14 @@ def sample(logits: torch.Tensor, params: list[SamplingParams], seen: torch.Tenso
     no copy to the host and no wait (no seeded rows then). seen_rows (Step 86c): `seen` is the whole SeenTokens mask
     and row i's flags are seen[seen_rows[i]]."""
     B = len(params)
+    if logits.is_cuda and all(p.temperature <= 0 for p in params):
+        # Step 88: every row greedy: one fused kernel over the logits as they are (bf16 from the decode graph, or
+        # float32), penalty included; the same tokens as the path below
+        from .gpu_penalty import greedy
+        pen = None if all(p.repetition_penalty == 1.0 for p in params) else \
+            _dev([p.repetition_penalty for p in params], logits.device, torch.float32)
+        toks = greedy(logits, pen, seen, seen_rows)
+        return toks if not to_host else toks.tolist()
     tokens: list[int | None] = [None] * B
     pen = None if all(p.repetition_penalty == 1.0 for p in params) else \
         _dev([p.repetition_penalty for p in params], logits.device, logits.dtype)

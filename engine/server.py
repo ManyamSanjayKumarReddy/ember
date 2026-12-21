@@ -299,14 +299,14 @@ def create_app(engine: Engine, defaults: SamplingParams) -> FastAPI:
     async def chat_completions(body: ChatBody, http_req: HTTPRequest):
         messages = [{**m, "content": _text_content(m.get("content"))} for m in body.messages]
         try:
-            ids = engine.tokenizer.encode_chat(messages)
+            ids = await asyncio.to_thread(engine.tokenizer.encode_chat, messages)     # Step 88: off the event loop
         except Exception as e:
             raise HTTPException(400, f"Could not format messages: {e}")
         return await run(ids, params_from(body), http_req, True, body)
 
     @app.post("/v1/completions")
     async def completions(body: CompletionBody, http_req: HTTPRequest):
-        ids = engine.tokenizer.encode(body.prompt)
+        ids = await asyncio.to_thread(engine.tokenizer.encode, body.prompt)        # Step 88: off the event loop
         return await run(ids, params_from(body), http_req, False, body)
 
     return app
