@@ -393,7 +393,12 @@ class DecodeGraphs:
         self.spare = self.pool.alloc()                       # never released
         self.W = BlockPool.blocks_for(model.max_seq)
         self.record = model.device.type == "cuda"
+        self.G = model.cfg.n_heads // model.cfg.n_kv_heads    # query heads per KV head: the prompt tiles' rows (Step 87)
         self.copied = None                                   # Step 71: event after the last on-device step's input copy
+        # Step 86c: EMBER_GPU_TRACE=1 records two timing events per replayed step (before its input copy, after its
+        # replay); the engine adds one after sampling and reads all three once the step's tokens are on the host.
+        self.timing = self.record and os.environ.get("EMBER_GPU_TRACE") == "1"
+        self.last_events: tuple | None = None
         self._variants: dict[tuple, dict[int, tuple]] = {}
 
     @property
@@ -424,7 +429,7 @@ class DecodeGraphs:
         out = host[5 * n + n * W:5 * n + n * W + L]
         tiles = host[5 * n + n * W + L:].reshape(n, 2)
         from .gpu_attention import prefill_tiles
-        for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs])):
+        for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs], G=self.G)):
             tiles[t] = tile
         if seqs and n_rows_all_one(seqs):
             return self._fill_decode(host, n, seqs, tables, out)
@@ -490,6 +495,10 @@ class DecodeGraphs:
             self.copied.synchronize()    # the last step's input copy has left the host buffer (on_device steps)
             self.copied = None
         self._fill(host_t.numpy(), n, seqs)
+        ev0 = None
+        if self.timing:
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
         buf.copy_(host_t, non_blocking=self.record)
         if tokens_dev is not None:      # Step 80b: the tokens come from the last step's samples, on the device
             buf[:B].copy_(tokens_dev)
@@ -503,6 +512,10 @@ class DecodeGraphs:
             graph.replay()
         else:
             logits = self.model._decode_step(buf, n, self.W)
+        if ev0 is not None:
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev1.record()
+            self.last_events = (ev0, ev1)
         if on_device:                # no wait here: the caller samples on the device; the next step waits for the copy
             return logits[:B].to(torch.float32, copy=True)   # a copy even in float32: the buffer is the graph's
         return logits[:B].float().cpu()                      # waits for the GPU; the host buffer is free again
@@ -1006,7 +1019,8 @@ class Transformer:
             r += T
         if R >= PREFILL_FROM:
             from .gpu_attention import prefill_tiles
-            buf = np.concatenate([buf, np.asarray(prefill_tiles(lens), dtype=np.int32).reshape(-1)])
+            G = self.cfg.n_heads // self.cfg.n_kv_heads
+            buf = np.concatenate([buf, np.asarray(prefill_tiles(lens, G=G), dtype=np.int32).reshape(-1)])
         t = _to_dev(torch.from_numpy(buf), self.device)
         e = R * W + 3 * R
         return DecodeMeta(tables=t[:R * W].view(R, W), lens=t[R * W:R * W + R],

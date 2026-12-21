@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.batch_sampler import SeenTokens, distributions, sample  # noqa: E402
+from engine.batch_sampler import SeenTokens, _penalized, distributions, sample  # noqa: E402
 from engine.sampler import Sampler, SamplingParams  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -128,6 +128,30 @@ def test_engine_matches_per_sequence_sampler():
         assert sq.history == hist, (sq.history[len(pr):], hist[len(pr):])
     print(f"  4 requests together = model + Sampler alone, token for token "
           f"({sum(len(sq.history) - len(pr) for sq, pr in zip(seqs, prompts))} tokens)")
+
+
+def test_penalty_kernel_exact():
+    """Step 86c: the Triton penalty (GPU) gives bit-identical results to the torch arithmetic, with the mask's rows
+    gathered or named by slot, in float32 and bfloat16, at the real vocabulary size."""
+    if DEV != "cuda":
+        print("  (no GPU: the Triton penalty is not used on the CPU)")
+        return
+    import engine.batch_sampler as bs
+    g = torch.Generator(device="cuda").manual_seed(3)
+    Vr, B, slots_n = 151936, 37, 64
+    mask = torch.rand(slots_n, Vr, device="cuda", generator=g) < 0.003
+    slots = torch.randperm(slots_n, device="cuda", generator=g)[:B]
+    for dt in (torch.float32, torch.bfloat16):
+        x = (torch.randn(B, Vr, device="cuda", generator=g) * 5).to(dt)
+        pen = torch.tensor([[1.0, 1.1, 0.9, 1.3][i % 4] for i in range(B)], device="cuda", dtype=dt)
+        p = pen[:, None]
+        rows = mask[slots]
+        ref = torch.where(rows & (pen != 1.0)[:, None], torch.where(x > 0, x / p, x * p), x)
+        got_rows = bs._penalized_gpu(x, pen, mask, slots)
+        got_gath = bs._penalized_gpu(x, pen, rows.contiguous(), None)
+        assert torch.equal(got_rows, ref) and torch.equal(got_gath, ref), dt
+        assert torch.equal(_penalized(x, pen, mask, slots), ref)
+    print(f"  Triton penalty: bit-identical to torch ({B} rows x {Vr}, float32 and bfloat16, by slot and gathered)")
 
 
 if __name__ == "__main__":

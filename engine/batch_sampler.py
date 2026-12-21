@@ -70,14 +70,26 @@ class SeenTokens:
         return [len(h) for h in histories]
 
 
-def _penalized(logits: torch.Tensor, pen: torch.Tensor | None, seen: torch.Tensor | None) -> torch.Tensor:
+def _penalized(logits: torch.Tensor, pen: torch.Tensor | None, seen: torch.Tensor | None,
+               seen_rows: torch.Tensor | None = None) -> torch.Tensor:
     """As Sampler._penalized for every row: seen tokens' positive scores divided by the row's penalty, negative ones
-    multiplied (rows with penalty 1 unchanged)."""
+    multiplied (rows with penalty 1 unchanged). seen_rows (Step 86c): row i's seen tokens are seen[seen_rows[i]]
+    (the whole SeenTokens mask, not a gathered copy of its rows)."""
     if seen is None or pen is None:
         return logits
+    if logits.is_cuda and logits.is_contiguous() and logits.dim() == 2 and seen.is_contiguous():
+        return _penalized_gpu(logits, pen, seen, seen_rows)
+    if seen_rows is not None:
+        seen = seen[seen_rows]
     p = pen[:, None]
     hit = seen & (pen != 1.0)[:, None]
     return torch.where(hit, torch.where(logits > 0, logits / p, logits * p), logits)
+
+
+def _penalized_gpu(logits, pen, seen, seen_rows):
+    """Step 86c: the same arithmetic as the torch version in one Triton kernel (engine/gpu_penalty.py)."""
+    from .gpu_penalty import penalize
+    return penalize(logits, pen, seen, seen_rows)
 
 
 def _sampled_probs(logits: torch.Tensor, params: list[SamplingParams]) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -141,11 +153,13 @@ def distributions(logits: torch.Tensor, params: list[SamplingParams], seen: torc
 
 def sample(logits: torch.Tensor, params: list[SamplingParams], seen: torch.Tensor | None = None,
            generator: torch.Generator | None = None, samplers: list[Sampler] | None = None,
-           histories: list[list[int]] | None = None, to_host: bool = True):
+           histories: list[list[int]] | None = None, to_host: bool = True,
+           seen_rows: torch.Tensor | None = None):
     """One token per row. logits: float32 [B, V] (any device); seen: [B, V] bool rows for the repetition penalty
     (None when no row has one). Rows whose params have a seed use samplers[i] (their own generator) on a host copy
     of that row and need histories[i]. to_host=False (Step 80b): the tokens as a tensor [B] on the logits' device,
-    no copy to the host and no wait (no seeded rows then)."""
+    no copy to the host and no wait (no seeded rows then). seen_rows (Step 86c): `seen` is the whole SeenTokens mask
+    and row i's flags are seen[seen_rows[i]]."""
     B = len(params)
     tokens: list[int | None] = [None] * B
     pen = None if all(p.repetition_penalty == 1.0 for p in params) else \
@@ -153,7 +167,7 @@ def sample(logits: torch.Tensor, params: list[SamplingParams], seen: torch.Tenso
     seeded = [i for i, p in enumerate(params) if p.seed is not None and p.temperature > 0]
     for i in seeded:                        # own generator: as before, on the host
         tokens[i] = samplers[i](logits[i].cpu(), histories[i])
-    x = _penalized(logits, pen, seen)
+    x = _penalized(logits, pen, seen, seen_rows)
     picks = []                              # (rows, device tensor of their tokens)
     greedy = [i for i, p in enumerate(params) if p.temperature <= 0]
     if greedy:

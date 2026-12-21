@@ -4,19 +4,28 @@
 the map); `mm(x, parts, bias, cfg, split)` multiplies. Which configuration and split-K to use is chosen by timing
 (engine/gpu_q4.py, `Q4Weight._marlin_wins`).
 
-Built on first use with PyTorch's JIT loader (nvcc and ninja needed; ~1 min, then cached in
-~/.cache/torch_extensions). nvcc must match the CUDA version PyTorch was built for: if CUDA_HOME is not set, Ember
-uses /usr/local/cuda-<that version> when it exists (the score image also has SGLang's CUDA 13.0 at /usr/local/cuda).
+Step 85: the images ship it prebuilt (`python -m engine.build_kernels`, in Dockerfile.cuda's `kernels` stage), in
+engine/kernels/prebuilt/ (or $EMBER_KERNELS_DIR), with the torch version it was built against. That file is used when
+the running torch is the same version; otherwise, or when there is none, the kernel is built on first use with PyTorch's
+JIT loader (nvcc and ninja needed; ~1 min, then cached in ~/.cache/torch_extensions). nvcc must match the CUDA version
+PyTorch was built for: if CUDA_HOME is not set, Ember uses /usr/local/cuda-<that version> when it exists (the score
+image also has SGLang's CUDA 13.0 at /usr/local/cuda).
 """
 from __future__ import annotations
 
 import functools
+import importlib.util
+import json
 import os
 from pathlib import Path
 
 import torch
 
 SRC = Path(__file__).resolve().parent / "kernels" / "q4_marlin.cu"
+NAME = "ember_q4_marlin"
+FLAGS = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"]
+# Step 85: the GPUs the prebuilt file covers (mma.sync bf16 and cp.async need 8.0+); +PTX lets newer GPUs JIT it.
+PREBUILT_ARCHS = "8.0;8.6;8.9;9.0+PTX"
 
 # (MT, NT, STAGES, GPC) per configuration id, as in the CUDA file's switch: rows per block = 16*MT,
 # columns per block = 32*NT, chunk = 32*GPC k
@@ -32,9 +41,32 @@ def _cuda_home() -> str | None:
     return str(want) if want.exists() else None
 
 
-@functools.cache
-def ext():
-    """The compiled module (built on first call)."""
+def source_sha256() -> str:
+    import hashlib
+    return hashlib.sha256(SRC.read_bytes()).hexdigest()
+
+
+def prebuilt_dir() -> Path:
+    return Path(os.environ.get("EMBER_KERNELS_DIR") or Path(__file__).resolve().parent / "kernels" / "prebuilt")
+
+
+def _load_prebuilt():
+    """The shipped module, if there is one built against this exact torch (the C++ ABI is per torch version)."""
+    d = prebuilt_dir()
+    so, meta = d / f"{NAME}.so", d / f"{NAME}.json"
+    if not so.exists() or not meta.exists():
+        return None
+    m = json.loads(meta.read_text())
+    if m.get("torch") != torch.__version__ or m.get("source_sha256") != source_sha256():
+        return None                  # another torch (ABI), or the .cu changed since it was built
+    spec = importlib.util.spec_from_file_location(NAME, so)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def build(out: Path | None = None, archs: str | None = None, verbose: bool = False):
+    """Compile with PyTorch's JIT loader; into `out` (the prebuilt directory) when given. No GPU needed with archs."""
     home = _cuda_home()
     if home:
         os.environ["CUDA_HOME"] = home
@@ -42,10 +74,27 @@ def ext():
     import torch.utils.cpp_extension as ce
     if home:
         ce.CUDA_HOME = home          # read when the module was imported; may have been imported before
-    major, minor = torch.cuda.get_device_capability()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
-    return ce.load(name="ember_q4_marlin", sources=[str(SRC)], verbose=os.environ.get("EMBER_BUILD_VERBOSE") == "1",
-                   extra_cuda_cflags=["-O3", "-std=c++17", "--expt-relaxed-constexpr"])
+    if archs:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = archs
+    else:
+        major, minor = torch.cuda.get_device_capability()
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
+    kw = {}
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        kw["build_directory"] = str(out)
+    return ce.load(name=NAME, sources=[str(SRC)], verbose=verbose, extra_cuda_cflags=FLAGS, **kw)
+
+
+@functools.cache
+def ext():
+    """The compiled module: the prebuilt one when it matches this torch, else built now (first call only)."""
+    return _load_prebuilt() or build(verbose=os.environ.get("EMBER_BUILD_VERBOSE") == "1")
+
+
+def source() -> str:
+    """Where ext() came from, for logs and tests: 'prebuilt' or 'jit'."""
+    return "prebuilt" if _load_prebuilt() is not None else "jit"
 
 
 @functools.cache

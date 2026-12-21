@@ -1186,3 +1186,33 @@ Triton writes these for you; a CUDA kernel can use them directly (inline PTX), w
 - **Pre-shuffled + in-register unpacking:** if the 4-bit weights are stored in fragment order, each thread loads its
   own 16 bytes with one wide load and turns them into B fragments with a few bit operations
   (`(w >> 4i) & 0x000F000F | 0x43004300` is two bf16 values 128 + q).
+
+### TPOT vs inter-token latency (ITL), and mean / p50 / p95
+- **TPOT** (time per output token) is one number per request: (time of last token − time of first token) /
+  (tokens − 1). **ITL** is every single gap between two consecutive tokens of a request.
+- **mean / p50 / p95:** the average, the middle value, and the value 95% of the samples are under. If a server is
+  slower only in its tail, its p95 is far off but its p50 is not; if mean, p50 and p95 are all off by the same amount,
+  the cost is paid on every round. A histogram of all ITL gaps shows which one it is at a glance (Step 86c).
+
+### Timing on the GPU's own clock (CUDA event timing)
+A CUDA event put into the GPU's queue gets the GPU's timestamp when the GPU reaches it. Two events around some work
+give the GPU's own time for it; an event at the end of one step and one at the start of the next give the time the
+GPU sat **idle** in between. Read them later (after a sync that happens anyway), and the measuring costs nothing.
+Zero idle means the host keeps the GPU fed and only GPU work can shorten the step (Step 86c).
+
+### Repetition penalty
+Lowers the score of every token the request has already seen (positive scores divided by the penalty, negative ones
+multiplied), so the model repeats itself less. Many models ship a default in `generation_config.json` (Qwen2.5: 1.1),
+and servers apply it unless the request overrides it. On a GPU it touches the whole [users × vocabulary] logits table
+every step, so how it is written matters: 6 separate PyTorch operations took 4.15 ms at 128 users; one kernel that
+reads each value once, 0.75 ms (Step 86c).
+
+### FlashAttention-2's tricks for the prompt kernel
+- **Packed query slots:** a program multiplies M query vectors by each key tile. If the query heads per KV head (6
+  in Qwen2.5-1.5B) are padded to a power of two (8), a quarter of every product is padding; packing (row, head) pairs
+  densely fills 126 of 128 slots.
+- **Unmasked tiles below the diagonal:** in causal attention, key tiles before a tile's first query position are seen
+  whole by every query of the tile: no causal or bounds mask is needed. Only the tiles on the diagonal are masked.
+- **exp2:** `exp(x) = exp2(x · log2 e)`. Folding log2 e into the score scale lets the softmax use the GPU's native
+  base-2 exponential; the base cancels in the final division by the running sum.
+Together: Ember's prompt kernel went from ~31 to ~49 TFLOPS on the L4 (Step 87).

@@ -167,15 +167,25 @@ def _waits_for_prefix(prompt: list[int], filling: list) -> bool:
 class _Chain:
     """Step 80b: a step's sampled tokens, still on the device, and their copy to the host under way."""
 
-    def __init__(self, seqs: list, tokens: torch.Tensor):
+    def __init__(self, seqs: list, tokens: torch.Tensor, events: tuple | None = None):
         self.seqs, self.tokens = seqs, tokens
         cuda = tokens.device.type == "cuda"
         self.host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=cuda)
         self.host.copy_(tokens, non_blocking=cuda)
         self.event = None
+        self.events = events          # Step 86c: (before input copy, after replay) of this step, from DecodeGraphs
         if cuda:
-            self.event = torch.cuda.Event()
+            self.event = torch.cuda.Event(enable_timing=events is not None)
             self.event.record()
+
+    def gpu_times(self, prev_end) -> str:
+        """Step 86c, once host_tokens() returned: ' gpu <copy+replay> <sampling+copy out> <idle before>' in ms, the
+        idle time measured from the previous traced step's end (its token copy) to this step's start."""
+        if self.events is None:
+            return ""
+        e0, e1 = self.events
+        idle = prev_end.elapsed_time(e0) if prev_end is not None else -1.0
+        return f" gpu {e0.elapsed_time(e1):.3f} {e1.elapsed_time(self.event):.3f} {idle:.3f}"
 
     def host_tokens(self) -> list[int]:
         if self.event is not None:
@@ -228,6 +238,7 @@ class Engine:
         self._chain: _Chain | None = None
         self.async_steps = ASYNC
         self.chained_steps = 0              # steps launched before the last one's tokens were handled
+        self._gpu_prev_end = None           # Step 86c: the last traced step's end event (EMBER_GPU_TRACE=1)
 
         # Speculative decoding (Stage 6): "ngram" (guess by copying earlier text)
         # or a directory with a smaller model that shares this model's tokenizer.
@@ -366,6 +377,16 @@ class Engine:
             for s in seqs:
                 s.drain()
         autotune_cache.save()
+        import sys
+        if self.model.device.type == "cuda" and not isinstance(self.model.layers[0].wqkv, torch.Tensor):
+            from . import q4_marlin           # Step 85: a 4-bit model says which kernel serves it, never silently
+            if q4_marlin.available.cache_info().currsize == 0:
+                state = "not asked during warm-up (Triton kernels only)"
+            elif q4_marlin.available() is None:
+                state = f"ours, {q4_marlin.source()}"
+            else:
+                state = f"unavailable: {q4_marlin.available()}"
+            print(f"[ember q4 kernel] {state}", file=sys.stderr, flush=True)
         if STEP_LOG_MS and self.model.device.type == "cuda":     # Step 80c: what the timed 4-bit choices found
             import sys
             from . import gpu_q4
@@ -431,6 +452,7 @@ class Engine:
                 budget -= len(tokens)
 
         t1 = time.perf_counter()
+        self._take_events()                 # Step 86c: drop a stale pair (an eager step records none)
         logits = self.model.forward_batch(
             [(tokens, seq.cache, seq.computed) for seq, tokens in batch], on_device=True)
         due = [i for i, (seq, tokens) in enumerate(batch) if seq.feed(len(tokens))]
@@ -438,7 +460,7 @@ class Engine:
             # Step 80b: every sequence got a token; keep them on the device and handle them in the next call, after
             # launching the step that follows (if it can be launched without them).
             seqs = [seq for seq, _ in batch]
-            self._chain = _Chain(seqs, self._sample(seqs, logits, due, to_host=False))
+            self._chain = _Chain(seqs, self._sample(seqs, logits, due, to_host=False), self._take_events())
         elif due:
             seqs = [batch[i][0] for i in due]
             for seq, tok in zip(seqs, self._sample(seqs, logits, due)):
@@ -478,21 +500,30 @@ class Engine:
             host = logits.float().cpu()
             return [s.sampler(host[i], s.history) for i, s in enumerate(seqs)]
         params = [s.params for s in seqs]
-        seen = None
+        seen = rows = None
         if any(p.repetition_penalty != 1.0 for p in params):
             slots = [s.slot for s in seqs]
             done = self.seen.update(slots, [s.history for s in seqs], [s.seen_done for s in seqs])
             for s, d in zip(seqs, done):
                 s.seen_done = d
-            seen = self.seen.mask[_dev(slots, self.seen.mask.device)]
+            # Step 86c: the whole mask and each row's slot, not a gathered [B, V] copy of the rows
+            seen, rows = self.seen.mask, _dev(slots, self.seen.mask.device)
         return sample(logits, params, seen, self.gen, [s.sampler for s in seqs], [s.history for s in seqs],
-                      to_host=to_host)
+                      to_host=to_host, seen_rows=rows)
 
     # ----------------------------------------------- Step 80b: async scheduling
     def _async_ok(self, seqs: list[Sequence]) -> bool:
         """May these sequences' sampled tokens stay on the device for a step (no host-side sampling needed)?"""
         return (self.async_steps and BATCH_SAMPLING and not self.draft
                 and all(s.params.seed is None or s.params.temperature <= 0 for s in seqs))
+
+    def _take_events(self) -> tuple | None:
+        """Step 86c: the timing events of the step just launched (EMBER_GPU_TRACE=1, graph steps only)."""
+        g = getattr(self.model, "_graphs", None)
+        if g is None or g.last_events is None:
+            return None
+        ev, g.last_events = g.last_events, None
+        return ev
 
     def _chainable(self, prev: "_Chain") -> bool:
         """Can the next step be launched before prev's tokens are known on the host? Only a plain decode step of
@@ -517,16 +548,21 @@ class Engine:
             seqs = prev.seqs
             if any(s.params.repetition_penalty != 1.0 for s in seqs):       # prev's tokens count as seen now
                 self.seen.mark(_dev([s.slot for s in seqs], self.seen.mask.device), prev.tokens)
+            self._take_events()
             logits = self.model.forward_batch([([0], s.cache, s.computed) for s in seqs], on_device=True,
                                               tokens_dev=prev.tokens)
             t_fwd = time.perf_counter() - t1       # Step 80b: forward launch alone (the rest is sampling)
             for s in seqs:
                 s.feed(1)
-            nxt = _Chain(seqs, self._sample(seqs, logits, list(range(len(seqs))), to_host=False))
+            nxt = _Chain(seqs, self._sample(seqs, logits, list(range(len(seqs))), to_host=False), self._take_events())
             self.chained_steps += 1
         t2 = time.perf_counter()
         toks = prev.host_tokens()
         t_wait = time.perf_counter() - t2         # Step 80b: waiting for the GPU to reach prev's token copy
+        gpu = ""
+        if prev.events is not None:               # Step 86c
+            gpu = prev.gpu_times(self._gpu_prev_end)
+            self._gpu_prev_end = prev.event
         for s, tok in zip(prev.seqs, toks):
             if not s.done and not s.cancelled:
                 s.take(tok)
@@ -542,7 +578,7 @@ class Engine:
             pool = self.model.kv_pool()
             B = len(nxt.seqs) if nxt else 0
             print(f"[trace] {t0:.4f} {t1 - t0:.4f} {t2 - t1:.4f} {time.perf_counter() - t2:.4f} {B} {B} 0 "
-                  f"{n_waiting} {len(self.waiting)} {len(pool.free)} {len(pool.idle)} wait {t_wait:.4f} fwd {t_fwd:.4f}",
+                  f"{n_waiting} {len(self.waiting)} {len(pool.free)} {len(pool.idle)} wait {t_wait:.4f} fwd {t_fwd:.4f}{gpu}",
                   file=sys.stderr, flush=True)
         return True
 

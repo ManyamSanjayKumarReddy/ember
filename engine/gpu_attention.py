@@ -124,23 +124,43 @@ def warps_for(rows: int) -> int:
 
 @triton.jit
 def _prefill_step(b, q, m, l, acc, n, qlen, tab, k_ptr, v_ptr, layer, scale, s_blk, s_layer, s_slot, s_kvh, h, s, d,
-                  BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr):
-    """One step of the prompt kernel's loop: BN positions from position b * BN."""
+                  BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr, MASK: tl.constexpr = True,
+                  EXP2: tl.constexpr = False):
+    """One step of the prompt kernel's loop: BN positions from position b * BN.
+    Step 87: MASK=False for steps every query of the tile sees whole (below its shortest row's length): no bounds or
+    causal masks there. EXP2: `scale` already holds log2(e), and exp2 replaces exp (FlashAttention-2's trick: the
+    base cancels in acc / l)."""
     pos = b * BN + s
-    inside = pos < n
-    blk = tl.load(tab + pos // BS, mask=inside, other=0).to(tl.int64)     # each position's pool block
+    if MASK:
+        inside = pos < n
+        blk = tl.load(tab + pos // BS, mask=inside, other=0).to(tl.int64)     # each position's pool block
+    else:
+        blk = tl.load(tab + pos // BS).to(tl.int64)
     offs = (blk * s_blk + layer * s_layer + h * s_kvh + (pos % BS) * s_slot)[:, None] + d[None, :]
-    k = tl.load(k_ptr + offs, mask=inside[:, None], other=0.0)
-    v = tl.load(v_ptr + offs, mask=inside[:, None], other=0.0)
+    if MASK:
+        k = tl.load(k_ptr + offs, mask=inside[:, None], other=0.0)
+        v = tl.load(v_ptr + offs, mask=inside[:, None], other=0.0)
+    else:
+        k = tl.load(k_ptr + offs)
+        v = tl.load(v_ptr + offs)
     if IEEE:
         sc = tl.dot(q, tl.trans(k), input_precision="ieee")
     else:
         sc = tl.dot(q, tl.trans(k))
-    sc = tl.where(pos[None, :] < qlen[:, None], sc * scale, float("-inf"))
-    m_new = tl.maximum(m, tl.max(sc, axis=1))
-    m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)    # padding queries see nothing at all
-    alpha = tl.exp(m - m_safe)
-    p = tl.exp(sc - m_safe[:, None])
+    if MASK:
+        sc = tl.where(pos[None, :] < qlen[:, None], sc * scale, float("-inf"))
+        m_new = tl.maximum(m, tl.max(sc, axis=1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)    # padding queries see nothing at all
+    else:
+        sc = sc * scale
+        m_new = tl.maximum(m, tl.max(sc, axis=1))
+        m_safe = m_new
+    if EXP2:
+        alpha = tl.exp2(m - m_safe)
+        p = tl.exp2(sc - m_safe[:, None])
+    else:
+        alpha = tl.exp(m - m_safe)             # rescales what was summed under the old maximum
+        p = tl.exp(sc - m_safe[:, None])
     l = l * alpha + tl.sum(p, axis=1)
     if IEEE:
         pv = tl.dot(p, v, input_precision="ieee")
@@ -155,20 +175,28 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
                    layer, scale, table_stride,
                    s_blk, s_layer, s_slot, s_kvh,
                    G: tl.constexpr, G_PAD: tl.constexpr, TM: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
-                   BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr):
+                   BS: tl.constexpr, BN: tl.constexpr, IEEE: tl.constexpr,
+                   M: tl.constexpr, PACK: tl.constexpr, SPLIT: tl.constexpr, EXP2: tl.constexpr):
     """One program per (tile, KV head): up to TM consecutive rows of ONE sequence (same block table, lengths
-    increasing by one), all G query heads of this KV head: a [TM * G_PAD, D] query block sharing each key tile.
+    increasing by one), all G query heads of this KV head: an [M, D] query block sharing each key tile.
     Each step of the loop takes BN positions (Step 68b: BN / BS pool blocks, each found through the table; Step 68
-    took one block, 16 positions, too small a product for the tensor cores)."""
-    M: tl.constexpr = TM * G_PAD
+    took one block, 16 positions, too small a product for the tensor cores).
+    Query slot j of the M: Step 68's layout (PACK=False) j = row * G_PAD + head, the heads padded to a power of two
+    (G = 6 -> 8: a quarter of every product wasted); Step 87's (PACK=True) j = row * G + head, TM = M // G rows
+    (G = 6, M = 128: 21 rows, 126 of 128 slots used). SPLIT (Step 87): the steps below the tile's first row's length
+    (every query sees all of them) run without masks; only the last steps, on the diagonal, are masked."""
     t = tl.program_id(0)
     h = tl.program_id(1)
     r0 = tl.load(tiles_ptr + 2 * t)
     nr = tl.load(tiles_ptr + 2 * t + 1)
     if nr > 0:
         j = tl.arange(0, M)
-        i, g = j // G_PAD, j % G_PAD           # query j: row r0 + i, query head h * G + g
-        ok = (i < nr) & (g < G)
+        if PACK:
+            i, g = j // G, j % G               # query j: row r0 + i, query head h * G + g
+            ok = (i < nr) & (j < TM * G)
+        else:
+            i, g = j // G_PAD, j % G_PAD
+            ok = (i < nr) & (g < G)
         row = (r0 + tl.minimum(i, nr - 1)).to(tl.int64)
         q_rows = row * (KVH * G) + h * G + tl.minimum(g, G - 1)
         d = tl.arange(0, D)
@@ -181,9 +209,15 @@ def _paged_prefill(q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, tiles_ptr, out_ptr
         acc = tl.zeros([M, D], tl.float32)
         tab = tables_ptr + r0.to(tl.int64) * table_stride
         b = 0
+        if SPLIT:
+            full = tl.load(lens_ptr + r0) // BN    # steps that every query of the tile sees whole
+            while b < full:
+                m, l, acc = _prefill_step(b, q, m, l, acc, n, qlen, tab, k_ptr, v_ptr, layer, scale, s_blk,
+                                          s_layer, s_slot, s_kvh, h, s, d, BS, BN, IEEE, False, EXP2)
+                b += 1
         while b * BN < n:
             m, l, acc = _prefill_step(b, q, m, l, acc, n, qlen, tab, k_ptr, v_ptr, layer, scale, s_blk, s_layer,
-                                      s_slot, s_kvh, h, s, d, BS, BN, IEEE)
+                                      s_slot, s_kvh, h, s, d, BS, BN, IEEE, True, EXP2)
             b += 1
         out = acc / tl.where(l == 0.0, 1.0, l)[:, None]
         tl.store(out_ptr + q_rows[:, None] * D + d[None, :], out.to(out_ptr.dtype.element_ty), mask=ok[:, None])
@@ -227,17 +261,34 @@ def paged_decode_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
 # The prompt kernel's shape, from the L4 sweep (Step 68b, gpu/check_attention.sweep_prefill; one layer, Qwen2.5-1.5B,
 # bf16): 2,048 rows 0.817 ms with Step 68's (8 rows, 16 positions, 4 warps) -> 0.450 ms; 512 rows 0.109 -> 0.066 ms.
 # The warps matter most: the same tile with 4 warps took 13.1 ms (2,048 rows).
-PREFILL_TM = 16         # rows per tile (Step 68: 8)
+PREFILL_TM = 16         # rows per tile (Step 68: 8), when PREFILL_PACK is off
 PREFILL_BN = 64         # positions per step of its loop (Step 68: 16, one pool block)
 PREFILL_WARPS = 8
 # Step 83 tried a for loop over a loaded count (which Triton pipelines) instead of the while: slower in every setting
 # (4 x 2,048 rows from position 4,096: 8.3 ms while, 8.9-10.4 ms for), and out of shared memory in float32.
+# Step 87 (FlashAttention-2's ideas, see _paged_prefill): query slots per program, packed (row, head) layout,
+# unmasked steps below the diagonal, exp2.
+PREFILL_M = 128         # query slots per program when packed (rows per tile: PREFILL_M // heads per KV head)
+# Step 87 sweep (gpu/prefill87.py, L4, one layer, bf16): all three with M 128, BN 64, 8 warps: the code test's prompt
+# step 4 x 2,048 rows 1.75 -> 1.09 ms from position 0 and 8.19 -> 5.31 ms from 4,096; one 8,192 prompt 6.73 -> 4.29 ms
+# (31 -> 49 TFLOPS). Each helps alone (pack ~20%, split ~7%, exp2 ~10%).
+PREFILL_PACK = True
+PREFILL_SPLIT = True
+PREFILL_EXP2 = True
+LOG2E = 1.4426950408889634
 
 
-def prefill_tiles(row_counts: list[int], tm: int | None = None) -> list[tuple[int, int]]:
-    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm (default: PREFILL_TM as it
-    is now, so the tiles match the kernel); tiles never span two."""
-    tm = tm or PREFILL_TM
+def tile_rows(G: int) -> int:
+    """Rows per prompt tile for G query heads per KV head, as the kernel is set now."""
+    if PREFILL_PACK:
+        return max(1, PREFILL_M // G)
+    return PREFILL_TM
+
+
+def prefill_tiles(row_counts: list[int], tm: int | None = None, G: int | None = None) -> list[tuple[int, int]]:
+    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm (default: tile_rows(G) as the
+    kernel is set now, so the tiles match it; G is needed only when the layout is packed); tiles never span two."""
+    tm = tm or (tile_rows(G) if G else PREFILL_TM)
     tiles, r = [], 0
     for T in row_counts:
         for a in range(0, T, tm):
@@ -249,8 +300,8 @@ def prefill_tiles(row_counts: list[int], tm: int | None = None) -> list[tuple[in
 def paged_prefill_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor, layer: int,
                             tables: torch.Tensor, lens: torch.Tensor, tiles: torch.Tensor, scale: float) -> torch.Tensor:
     """Like paged_decode_attention for many rows (prompt chunks): q [R, H, D], tables [R, W], lens [R] per row as
-    there; tiles: int32 [T, 2] (first row, row count) from prefill_tiles; rows of a tile belong to one sequence and
-    are consecutive positions. Rows with count 0 are skipped (graph padding)."""
+    there; tiles: int32 [T, 2] (first row, row count) from prefill_tiles(..., G=H // KVH); rows of a tile belong to
+    one sequence and are consecutive positions. Rows with count 0 are skipped (graph padding)."""
     R, H, D = q.shape
     _, _, BS, KVH, D2 = k_pool.shape
     if D2 != D or H % KVH or k_pool.stride() != v_pool.stride() or not k_pool.is_contiguous():
@@ -262,11 +313,17 @@ def paged_prefill_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch
     out = torch.empty_like(q)
     sb, sl, ss, sk, _ = k_pool.stride()
     tiles = tiles.reshape(-1, 2).contiguous()
-    _paged_prefill[(tiles.shape[0], KVH)](q, k_pool, v_pool, tables, lens, tiles, out, layer, scale,
-                                          tables.stride(0), sb, sl, ss, sk, G=G,
-                                          G_PAD=max(triton.next_power_of_2(G), 16 // PREFILL_TM), TM=PREFILL_TM,
+    TM = tile_rows(G)
+    G_PAD = max(triton.next_power_of_2(G), 16 // PREFILL_TM)
+    M = PREFILL_M if PREFILL_PACK else PREFILL_TM * G_PAD
+    if PREFILL_PACK and TM * G > M:
+        raise ValueError(f"{G} heads per KV head do not fit {M} query slots")
+    _paged_prefill[(tiles.shape[0], KVH)](q, k_pool, v_pool, tables, lens, tiles, out, layer,
+                                          scale * LOG2E if PREFILL_EXP2 else scale,
+                                          tables.stride(0), sb, sl, ss, sk, G=G, G_PAD=G_PAD, TM=TM,
                                           KVH=KVH, D=D, BS=BS, BN=max(PREFILL_BN, BS),
-                                          IEEE=q.dtype == torch.float32, num_warps=PREFILL_WARPS)
+                                          IEEE=q.dtype == torch.float32, M=M, PACK=PREFILL_PACK,
+                                          SPLIT=PREFILL_SPLIT, EXP2=PREFILL_EXP2, num_warps=PREFILL_WARPS)
     return out
 
 

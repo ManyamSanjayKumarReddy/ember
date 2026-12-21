@@ -621,6 +621,7 @@ tinygemm = os.environ.get("EMBER_TINYGEMM", "auto")    # "on": always where it c
 TINY_MAX_ROWS = 256
 tiny_timings: dict = {}     # key -> (tinygemm µs, ours µs)
 # Step 82: our Marlin-style CUDA kernel (engine/q4_marlin.py), timed against the choices above for these rows
+COLD_TIMING = os.environ.get("EMBER_COLD_TIMING", "0") == "1"   # Step 86a: an empty L2 first (a worse proxy)
 marlin = os.environ.get("EMBER_MARLIN", "auto")        # "on": always where it can (tests), "off": never
 MARLIN_MIN_ROWS = 17
 MARLIN_MAX_ROWS = 1024
@@ -636,29 +637,42 @@ def _choices() -> dict:
     return autotune_cache.table("q4_unpack_or_kernel")
 
 
-def _time(fn, reps: int = 10) -> float:
-    """GPU milliseconds per call, after one untimed call (it may autotune or compile). The calls are recorded as one
-    CUDA graph and its replays timed, as they run when serving: timing calls launched one by one from Python also
-    counts the launches (~100 µs through Triton's autotuner, more than a small matrix takes; Step 72's first sweep)."""
-    fn()
-    torch.cuda.synchronize()
+_flush_buf: torch.Tensor | None = None
+
+
+def _flush() -> None:
+    """Step 86: write twice the L2's size, so the next call finds none of its weights in the cache."""
+    global _flush_buf
+    if _flush_buf is None:
+        l2 = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "L2_cache_size", 48 * 2**20)
+        _flush_buf = torch.empty(2 * max(l2, 8 * 2**20) // 2, dtype=torch.bfloat16, device="cuda")
+    _flush_buf.zero_()
+
+
+def _replays(calls, reps: int):
+    """A function that replays `calls` x reps recorded as one CUDA graph, and how many rounds one replay holds;
+    eager calls (launches included) if this cannot record."""
     try:
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
-            fn()
+            for c in calls:
+                c()
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             for _ in range(reps):
-                fn()
-        run = graph.replay
-        per = reps
+                for c in calls:
+                    c()
+        return graph.replay, reps
     except RuntimeError:            # cannot record here: time eager calls (launches included)
-        run, per = fn, 1
+        return (lambda: [c() for c in calls]), 1
+
+
+def _median_ms(run, per: int, n: int) -> float:
     run()
     times = []
-    for _ in range(5 if per > 1 else reps):
+    for _ in range(n):
         a, z = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         a.record()
         run()
@@ -666,6 +680,28 @@ def _time(fn, reps: int = 10) -> float:
         z.synchronize()
         times.append(a.elapsed_time(z) / per)
     return sorted(times)[len(times) // 2]
+
+
+def _time(fn, reps: int = 10, cold: bool = COLD_TIMING) -> float:
+    """GPU milliseconds per call, after one untimed call (it may autotune or compile). The calls are recorded as one
+    CUDA graph and its replays timed, as they run when serving: timing calls launched one by one from Python also
+    counts the launches (~100 µs through Triton's autotuner, more than a small matrix takes; Step 72's first sweep).
+    Step 86a, cold (EMBER_COLD_TIMING=1): each call follows a write that empties the L2 (that write's own time,
+    measured alone, is taken off). Neither way matches a matrix inside a whole decode step (warm keeps weights in
+    L2; cold pays the flush's dirty lines; in a graph kernels also run slower), so the L4's decode choices are made
+    by timing the real step instead (gpu/tune_step.py, Step 86b); this timing stays for shapes met first when
+    serving."""
+    fn()
+    torch.cuda.synchronize()
+    if not cold:
+        run, per = _replays([fn], reps)
+        return _median_ms(run, per, 5 if per > 1 else reps)
+    both, per = _replays([_flush, fn], reps)
+    flush, per2 = _replays([_flush], reps)
+    n = 7 if per > 1 else reps
+    return max(_median_ms(both, per, n) - _median_ms(flush, per2, n), 1e-6)
+
+
 l2_bytes = 32 * 2**20       # the L4's L2 is 48 MB; leave room for the activations and the 4-bit matrix itself
 
 

@@ -22,6 +22,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from .engine import TRACE, Chunk, Engine
+
+PROFILE = __import__("os").environ.get("EMBER_PROFILE", "")   # Step 86c, e.g. "6:120"
 from .sampler import SamplingParams
 
 
@@ -108,6 +110,8 @@ class Scheduler:
                 if seq.owner is not None and seq.owner.cancelled:
                     seq.cancelled = True
             try:
+                if PROFILE:                          # Step 86c
+                    self._profile_tick()
                 eng.step()
                 self._flush()
             except Exception as e:                   # report to every affected client
@@ -116,6 +120,24 @@ class Scheduler:
                     if seq.owner is not None:
                         seq.owner.emit(e)
                         seq.owner.emit(_DONE)
+
+    def _profile_tick(self):
+        """Step 86c: EMBER_PROFILE=<steps>:<skip>: once `skip` steps have run with at least 120 sequences, profile the
+        next `steps` steps (CPU + GPU, PyTorch profiler) and write a Chrome trace to EMBER_PROFILE_OUT."""
+        n, skip = (int(x) for x in PROFILE.split(":"))
+        if len(self.engine.running) >= 120:
+            self._full_steps = getattr(self, "_full_steps", 0) + 1
+        k = getattr(self, "_full_steps", 0) - skip
+        if k == 1:
+            from torch.profiler import ProfilerActivity, profile
+            self._prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
+            self._prof.__enter__()
+        elif k == n + 1 and getattr(self, "_prof", None) is not None:
+            import os as _os
+            self._prof.__exit__(None, None, None)
+            self._prof.export_chrome_trace(_os.environ.get("EMBER_PROFILE_OUT", "/tmp/ember_profile.json"))
+            print("[ember profile] written", file=sys.stderr, flush=True)
+            self._prof = None
 
     def _flush(self):
         if self.pending:

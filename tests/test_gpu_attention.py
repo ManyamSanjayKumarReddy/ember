@@ -182,7 +182,7 @@ def prefill_case(seqs, H, KVH, D, dtype, seed=1):
         tables[r:r + T] = tables[r]              # one table per sequence
         row_lens += list(range(start + 1, start + T + 1))
         r += T
-    tiles = torch.tensor(prefill_tiles([T for _, T in seqs]) + [(0, 0)] * 3, dtype=torch.int32).to(DEV)
+    tiles = torch.tensor(prefill_tiles([T for _, T in seqs], G=H // KVH) + [(0, 0)] * 3, dtype=torch.int32).to(DEV)
     return q, kp, vp, layer, tables, torch.tensor(row_lens, dtype=torch.int32).to(DEV), tiles
 
 
@@ -196,7 +196,8 @@ def test_prefill_tiled():
     # Step 68b: tile rows and positions per step of the loop: Step 68's (16 = one pool block), the L4 sweep's two
     # winners (16, 64 is the default) and 8 x 64. (16 x 128 needs 128 KB of shared memory in float32: over the L4's 99.)
     shapes = [(8, 16), (8, 64), (16, 32), (16, 64)] if DEV == "cuda" else [(8, 16), (16, 64)]
-    saved = ga.PREFILL_TM, ga.PREFILL_BN
+    saved = ga.PREFILL_TM, ga.PREFILL_BN, ga.PREFILL_PACK
+    ga.PREFILL_PACK = False                      # Step 68's layout (Step 87's packed one: test_prefill_fa2_switches)
     for (ga.PREFILL_TM, ga.PREFILL_BN), dtype, (seqs, H, KVH, D) in (
             (sh, dt, c) for sh in shapes for dt in dtypes for c in cases):
         print(f"  TM {ga.PREFILL_TM:2d} BN {ga.PREFILL_BN:3d}:", end="")
@@ -209,7 +210,35 @@ def test_prefill_tiled():
         print(f" {str(dtype).removeprefix('torch.')} seqs {seqs} H {H}/{KVH} D {D}: max |err| {err:.2e} "
               f"(bar {_bar(dtype, 8.0):.1e})")
         assert err <= _bar(dtype, 8.0), err
-    ga.PREFILL_TM, ga.PREFILL_BN = saved
+    ga.PREFILL_TM, ga.PREFILL_BN, ga.PREFILL_PACK = saved
+
+
+def test_prefill_fa2_switches():
+    """Step 87: the prompt kernel with packed (row, head) slots, unmasked steps below the diagonal and exp2, each
+    alone and together, against float64 (same cases as test_prefill_tiled, prompts long enough for unmasked steps)."""
+    import engine.gpu_attention as ga
+    dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
+    cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1), (200, 70)], 12, 2, 128),
+             ([(5, 19), (150, 33)], 14, 2, 64), ([(0, 17), (64, 40)], 16, 16, 64)]
+    saved = (ga.PREFILL_M, ga.PREFILL_BN, ga.PREFILL_PACK, ga.PREFILL_SPLIT, ga.PREFILL_EXP2)
+    sw = [(True, False, False), (False, True, False), (False, False, True), (True, True, True)]
+    sizes = [(128, 64), (64, 32)] if DEV == "cuda" else [(64, 32)]
+    for (ga.PREFILL_PACK, ga.PREFILL_SPLIT, ga.PREFILL_EXP2), (ga.PREFILL_M, ga.PREFILL_BN), dtype, (seqs, H, KVH, D) \
+            in ((a, b, c, d) for a in sw for b in sizes for c in dtypes for d in cases):
+        if ga.PREFILL_PACK and H // KVH > ga.PREFILL_M:
+            continue
+        if dtype == torch.float32 and ga.PREFILL_M * D > 128 * 64:    # float32 shared memory on the L4
+            continue
+        q, kp, vp, layer, tables, lens_t, tiles = prefill_case(seqs, H, KVH, D, dtype)
+        got = paged_prefill_attention(q, kp, vp, layer, tables, lens_t, tiles, D ** -0.5).double()
+        exact = reference(q, kp, vp, layer, tables, lens_t, D ** -0.5, acc=torch.float64)
+        if dtype != torch.float32:
+            exact = exact.to(dtype).double()
+        err = _err(got, exact, dtype)
+        print(f"  pack {ga.PREFILL_PACK:d} split {ga.PREFILL_SPLIT:d} exp2 {ga.PREFILL_EXP2:d} M {ga.PREFILL_M} "
+              f"BN {ga.PREFILL_BN} {str(dtype).removeprefix('torch.')} H {H}/{KVH} D {D}: max |err| {err:.2e}")
+        assert err <= _bar(dtype, 8.0), err
+    (ga.PREFILL_M, ga.PREFILL_BN, ga.PREFILL_PACK, ga.PREFILL_SPLIT, ga.PREFILL_EXP2) = saved
 
 
 if __name__ == "__main__":

@@ -8,3 +8,4 @@ rust/target/
 **/*.pyc
 .pytest_cache/
 experiments/
+engine/kernels/prebuilt/
