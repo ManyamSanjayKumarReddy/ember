@@ -129,13 +129,15 @@ class BlockPool:
     """
 
     def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype,
-                 device: torch.device | str = "cpu"):
+                 device: torch.device | str = "cpu", arena=None):
+        """arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep)."""
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
         shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
         # On a GPU (Step 55) the whole pool is reserved in GPU memory at once.
-        self.k = torch.empty(shape, dtype=dtype, device=device)
-        self.v = torch.empty(shape, dtype=dtype, device=device)
+        empty = arena.empty if arena is not None else lambda s, d: torch.empty(s, dtype=d, device=device)
+        self.k = empty(shape, dtype)
+        self.v = empty(shape, dtype)
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
@@ -803,9 +805,17 @@ class Transformer:
         if getattr(self, "_kv_pool", None) is None:
             per_block = 2 * self.cfg.n_layers * BLOCK_SIZE * self.cfg.n_kv_heads * self.cfg.head_dim \
                 * torch.tensor([], dtype=self.dtype).element_size()
-            self._kv_pool = BlockPool(self.cfg, max(1, self.kv_cache_mb * 2**20 // per_block), self.dtype,
-                                      self.device)
+            n = max(1, self.kv_cache_mb * 2**20 // per_block)
+            self._kv_pool = BlockPool(self.cfg, n, self.dtype, self.device,
+                                      self.sleeper.kv_arena(n * per_block) if self.sleeper else None)
         return self._kv_pool
+
+    sleeper = None        # Step 91: engine.sleep.Sleeper once make_sleepable was called
+
+    def make_sleepable(self) -> None:
+        """Let this model leave the device and come back at the same addresses. Before its first step."""
+        from .sleep import Sleeper
+        self.sleeper = Sleeper(self)
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         """An empty cache for up to max_seq positions (default: the model's). Takes no memory

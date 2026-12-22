@@ -203,7 +203,9 @@ class Engine:
                  prefill_chunk: int | None = None, quant: str = "auto",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
-                 prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu"):
+                 prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu",
+                 sleepable: bool = False):
+        """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request)."""
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -212,6 +214,10 @@ class Engine:
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
                                        quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
                                        device=device)
+        if sleepable:
+            if draft and draft != "ngram":
+                raise ValueError("a model with a draft model cannot sleep yet")
+            self.model.make_sleepable()
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         # Prompt tokens per step (with the decode tokens): 256 on a CPU; 2,048 on a GPU, where a step of 2,048 rows
@@ -265,6 +271,26 @@ class Engine:
     @property
     def max_seq(self) -> int:
         return self.model.max_seq
+
+    # ------------------------------------------------- sleep and wake (Step 91)
+    @property
+    def asleep(self) -> bool:
+        return self.model.sleeper is not None and self.model.sleeper.asleep
+
+    def sleep(self) -> float:
+        """The model leaves the device; the next request (or `wake`) brings it back. Only between requests. Cached
+        conversations are forgotten. Returns the seconds it took."""
+        if self.model.sleeper is None:
+            raise RuntimeError("this engine was not made sleepable (Engine(sleepable=True))")
+        if self.has_work():
+            raise RuntimeError("requests are running")
+        if self.asleep:
+            return 0.0
+        self.prefix_cache.clear()
+        return self.model.sleeper.sleep()
+
+    def wake(self) -> float:
+        return self.model.sleeper.wake() if self.asleep else 0.0
 
     # ------------------------------------------------- continuous batching
     def new_sequence(self, prompt_ids: list[int], params: SamplingParams,
@@ -427,6 +453,10 @@ class Engine:
         Returns False if there was nothing to do.
         """
         t0 = time.perf_counter()
+        if self.asleep:                     # Step 91: a request wakes the model
+            if not self.waiting:
+                return False
+            self.wake()
         if self._chain is not None:
             return self._chain_step(t0)
         self._cleanup()

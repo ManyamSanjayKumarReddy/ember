@@ -41,6 +41,7 @@ class Q4Weight:
     """A weight matrix in 4 bits. Called like a matrix in `engine.quant.linear`: y = x @ W.T (+ b)."""
 
     takes_bias = True      # engine.quant.linear passes the bias in (fused into the kernel)
+    keep = None            # Step 91: moves a derived layout to where it can sleep (engine/sleep.py)
 
     def __init__(self, w: torch.Tensor, group: int = 32, method: str = "rtn", H: torch.Tensor | None = None,
                  damp: float = 0.1):
@@ -132,13 +133,19 @@ class Q4Weight:
         if (self.group not in (32, 64, 128, 256) or inner is None or N % 8
                 or self.q.device.type != "cuda" or torch.cuda.is_current_stream_capturing()):
             return False
+        self._tiny = self._make_tiny(inner)
+        self._tiny_inner = inner
+        if self.keep is not None:
+            self._tiny = self.keep(self._tiny)
+        return True
+
+    def _make_tiny(self, inner: int) -> tuple[torch.Tensor, torch.Tensor]:
         swapped = ((self.q & 15) << 4) | (self.q >> 4)             # tinygemm: even column in the high nibble
         packed = torch.ops.aten._convert_weight_to_int4pack(swapped.contiguous(), inner)
         s32 = self.scale.float()
         zero = self.min.float() + 8 * s32                            # (q - 8) * s + zero = q * s + m
         sz = torch.stack([s32, zero], dim=-1).to(torch.bfloat16)    # [N, K/G, 2]
-        self._tiny = (packed, sz.transpose(0, 1).contiguous())      # [K/G, N, 2]
-        return True
+        return packed, sz.transpose(0, 1).contiguous()               # [K/G, N, 2]
 
     def tiny_mm(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
         packed, sz = self._tiny
@@ -184,7 +191,20 @@ class Q4Weight:
                 or torch.cuda.is_current_stream_capturing() or q4_marlin.available() is not None):
             return False
         self._marlin = (q4_marlin.shuffle_q(self.q), q4_marlin.shuffle_scales(self.scale, self.min))
+        if self.keep is not None:
+            self._marlin = self.keep(self._marlin)
         return True
+
+    def rebuild(self) -> None:
+        """Step 91: after waking, only q, scale and min hold data: fill the derived layouts again, in place (CUDA graphs
+        keep their addresses)."""
+        if getattr(self, "_tiny", None) is not None:
+            for dst, src in zip(self._tiny, self._make_tiny(self._tiny_inner)):
+                dst.copy_(src)
+        if getattr(self, "_marlin", None) is not None:
+            from . import q4_marlin
+            q4_marlin.shuffle_q(self.q, out=self._marlin[0])
+            self._marlin[1].copy_(q4_marlin.shuffle_scales(self.scale, self.min))
 
     def marlin_mm(self, x: torch.Tensor, b: torch.Tensor | None, pick: tuple[int, int]) -> torch.Tensor:
         from . import q4_marlin
@@ -728,6 +748,28 @@ def _q4_unpack(q_ptr, s_ptr, m_ptr, out_ptr, N, K: tl.constexpr, G: tl.constexpr
     w = tl.reshape(tl.join(lo, hi), (BLOCK_N, 2 * BLOCK_KP)).to(out_ptr.dtype.element_ty)   # back in k order
     k = 2 * p0 + tl.arange(0, 2 * BLOCK_KP)
     tl.store(out_ptr + rn64[:, None] * K + k[None, :], w, mask=n_ok[:, None] & (k < K)[None, :])
+
+
+@triton.jit
+def _shuffle_kernel(q_ptr, out_ptr, NG, KP, BLOCK_G: tl.constexpr):
+    """Step 91: slice pid0 (32 columns), BLOCK_G groups. Word j of lane 4g + t holds column 8j + g; its 4 register pairs
+    are the 4 whole bytes t, t + 4, t + 8, t + 12 of the group, low nibbles in bits 0-15, high ones in bits 16-31."""
+    s = tl.program_id(0)
+    ng = tl.program_id(1) * BLOCK_G + tl.arange(0, BLOCK_G)
+    ok = (ng < NG)[:, None]
+    w = tl.arange(0, 128)
+    j, lane = w & 3, w >> 2
+    t, g = lane & 3, lane >> 2
+    row = (s * 32 + 8 * j + g).to(tl.int64)
+    at = q_ptr + row[None, :] * KP + ng[:, None] * 16 + t[None, :]
+    b0 = tl.load(at, mask=ok, other=0).to(tl.int32)
+    b1 = tl.load(at + 4, mask=ok, other=0).to(tl.int32)
+    b2 = tl.load(at + 8, mask=ok, other=0).to(tl.int32)
+    b3 = tl.load(at + 12, mask=ok, other=0).to(tl.int32)
+    lo = (b0 & 15) | ((b1 & 15) << 4) | ((b2 & 15) << 8) | ((b3 & 15) << 12)
+    hi = (b0 >> 4) | ((b1 >> 4) << 4) | ((b2 >> 4) << 8) | ((b3 >> 4) << 12)
+    out = out_ptr + (s.to(tl.int64) * NG + ng)[:, None] * 128 + w[None, :]
+    tl.store(out, lo | (hi << 16), mask=ok)
 
 
 _scratch: dict = {}         # (N, K, dtype, device) -> buffer; shared by all matrices of that shape, never freed

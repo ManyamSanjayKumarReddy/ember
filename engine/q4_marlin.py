@@ -152,7 +152,22 @@ def _pair_k() -> torch.Tensor:
     return out
 
 
-def shuffle_q(q: torch.Tensor, rows: int = 2048) -> torch.Tensor:
+def shuffle_q(q: torch.Tensor, rows: int = 2048, out: torch.Tensor | None = None) -> torch.Tensor:
+    """The packed 4-bit matrix in our kernel's order (see `_shuffle_torch`), into `out` if given. On a GPU one Triton
+    kernel reads and writes every byte once (Step 91)."""
+    if q.device.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
+        w = _shuffle_torch(q, rows)
+        return w if out is None else out.copy_(w)
+    from .gpu_q4 import _shuffle_kernel          # here: engine.build_kernels imports this module without Triton
+    N, KP = q.shape
+    NG = KP // 16
+    if out is None:
+        out = torch.empty(N // 32, NG, 32, 4, dtype=torch.int32, device=q.device)
+    _shuffle_kernel[(N // 32, -(-NG // 16))](q, out, NG, KP, BLOCK_G=16, num_warps=4)
+    return out
+
+
+def _shuffle_torch(q: torch.Tensor, rows: int = 2048) -> torch.Tensor:
     """q: uint8 [N, K/2] (Ember's packing: even k in the low nibble) -> int32 [N/32, K/32, 32 lanes, 4 words].
     Done `rows` rows at a time: the int64 working copy of lm_head whole is 1.7 GiB, more than is free once the KV
     pool is set up (Step 83's scoreboard ran out of memory here). Slices of 32 rows are independent."""
