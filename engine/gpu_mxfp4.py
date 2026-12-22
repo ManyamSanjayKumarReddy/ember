@@ -27,21 +27,29 @@ MATRIX = dict(BN=64, WORDS=8, num_warps=4)
 
 
 @triton.jit
-def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr, limit, N, NW,
+def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr, limit, N, NW, TOP_K: tl.constexpr,
            GLU: tl.constexpr, IEEE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WORDS: tl.constexpr):
     """Program (tile, block of BN rows of the matrix). Pair i of all pairs reads row from[i] of x and writes row to[i] of y.
     q: int32 words [experts, N, NW], 8 codes each. GLU: rows 2j and 2j + 1 are gate and up of hidden unit j; y gets
-    the gated unit [pairs, N / 2]. Else y = p * (x W^T + b), float32."""
+    the gated unit [pairs, N / 2]. Else y = p * (x W^T + b), float32.
+    BM = 1: tile t is pair t, `tiles` holds each pair's expert only, and `from` and `to` are not used."""
     t = tl.program_id(0)
-    expert = tl.load(tiles_ptr + 3 * t).to(tl.int64)
-    first = tl.load(tiles_ptr + 3 * t + 1)
-    count = tl.load(tiles_ptr + 3 * t + 2)
+    if BM == 1:
+        expert = tl.load(tiles_ptr + t).to(tl.int64)
+        first, count = t, 1
+    else:
+        expert = tl.load(tiles_ptr + 3 * t).to(tl.int64)
+        first = tl.load(tiles_ptr + 3 * t + 1)
+        count = tl.load(tiles_ptr + 3 * t + 2)
     if count > 0:
         K = NW * 8
         rm = tl.arange(0, BM)
         m_ok = rm < count
         pair = first + tl.minimum(rm, count - 1)
-        src = tl.load(from_ptr + pair).to(tl.int64)
+        if BM == 1:
+            src = (pair // TOP_K if GLU else pair).to(tl.int64)     # y = down(...) reads h, a row per pair
+        else:
+            src = tl.load(from_ptr + pair).to(tl.int64)
         rn = tl.program_id(1) * BN + tl.arange(0, BN)
         n_ok = rn < N
         w_rows = q_ptr + (expert * N + rn)[:, None] * NW
@@ -78,7 +86,10 @@ def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr
         if BM == 1:
             acc = tl.sum(acc1, axis=1)[None, :]
         acc += tl.load(b_ptr + expert * N + rn, mask=n_ok, other=0.0).to(tl.float32)[None, :]
-        dst = tl.load(to_ptr + pair).to(tl.int64)
+        if BM == 1:
+            dst = pair.to(tl.int64)
+        else:
+            dst = tl.load(to_ptr + pair).to(tl.int64)
         if GLU:
             gu = tl.reshape(acc, (BM, BN // 2, 2))
             g, u = tl.split(gu)
@@ -91,6 +102,18 @@ def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr
         else:
             p = tl.load(p_ptr + dst)
             tl.store(y_ptr + dst[:, None] * N + rn[None, :], acc * p[:, None], mask=m_ok[:, None] & n_ok[None, :])
+
+
+@triton.jit
+def _sum_pairs(y_ptr, out_ptr, D, TOP_K: tl.constexpr, BLOCK: tl.constexpr):
+    """out[token] = the sum of its TOP_K rows of y."""
+    t = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    ok = cols < D
+    s = tl.zeros([BLOCK], tl.float32)
+    for i in tl.static_range(TOP_K):
+        s += tl.load(y_ptr + (t * TOP_K + i) * D + cols, mask=ok, other=0.0)
+    tl.store(out_ptr + t * D + cols, s.to(out_ptr.dtype.element_ty), mask=ok)
 
 
 def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
@@ -107,8 +130,6 @@ def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torc
     e = which.flatten()
     P, dev = e.numel(), e.device
     ids = torch.arange(P, device=dev)
-    if bm == 1:
-        return torch.stack([e, ids, torch.ones_like(ids)], dim=1).int(), ids.int(), (ids // k).int()
     # A counting sort: a pair's place is the pairs of smaller experts plus the earlier ones of its own.
     seen = torch.zeros(P, experts, dtype=torch.int32, device=dev).scatter_(1, e[:, None], 1).cumsum(0)
     counts = seen[-1]
@@ -131,8 +152,11 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
     T, d = x.shape
     k, E = which.shape[1], moe.gu_q.shape[0]
     bm = rows_per_tile(T, k, E)
-    tiles, order, token = plan(which, E, bm)
-    ids = torch.arange(T * k, dtype=torch.int32, device=x.device)
+    if bm == 1:                                         # the sizes say it all: nothing to sort
+        tiles = order = token = ids = which.contiguous().view(-1)
+    else:
+        tiles, order, token = plan(which, E, bm)
+        ids = torch.arange(T * k, dtype=torch.int32, device=x.device)
     p = p.float().contiguous()                          # by place, like y
     cfg = dict(VECTOR if bm == 1 else MATRIX)
     ieee = x.dtype == torch.float32
@@ -140,9 +164,11 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
     h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(N, cfg["BN"]))](
         x.contiguous(), moe.gu_q.view(torch.int32), moe.gu_e, moe.gu_bias, h, tiles, token, ids, p, moe.limit, N, d // 8,
-        GLU=True, IEEE=ieee, BM=bm, **cfg)
+        GLU=True, IEEE=ieee, BM=bm, TOP_K=k, **cfg)
     y = torch.empty(T * k, d, dtype=torch.float32, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(d, cfg["BN"]))](
         h, moe.down_q.view(torch.int32), moe.down_e, moe.down_bias, y, tiles, ids, order, p, moe.limit, d, N // 16,
-        GLU=False, IEEE=ieee, BM=bm, **cfg)
-    return y.view(T, k, d).sum(1).to(x.dtype)
+        GLU=False, IEEE=ieee, BM=bm, TOP_K=k, **cfg)
+    out = torch.empty_like(x)
+    _sum_pairs[(T, triton.cdiv(d, 1024))](y, out, d, TOP_K=k, BLOCK=1024)
+    return out
