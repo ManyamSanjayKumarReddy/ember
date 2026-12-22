@@ -134,7 +134,7 @@ After 300 s without requests the model leaves the GPU for RAM, cached conversati
 On a CPU it leaves RAM: its weights then lie in a temporary file (as large as the model, in `~/.cache/ember`, or wherever
 `EMBER_SLEEP_DIR` says; it disappears with the server), and conversations stay in RAM.
 When less than a tenth of the RAM is available (`--ram-reserve-mb`), sleeping models move to files on disk entirely
-(deep sleep), the longest unused first.
+(deep sleep), the longest unused first. A model that finds too little RAM while loading sleeps in such a file from the start.
 `--sleep-after 60` changes the time, `--sleep-after off` switches it off. By hand:
 
 ```bash
@@ -186,6 +186,11 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
 | `engine/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
 | `engine/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
+| `engine/gpu_memory.py`, `engine/sleep.py` | **Sleep and wake** (Stage 10): GPU memory exchanged behind addresses that stay, so recorded CUDA graphs survive; weights copied back in layer order |
+| `engine/kv_store.py` | Conversations in RAM: blocks saved when they leave the GPU, brought back per conversation |
+| `engine/host_memory.py` | How much RAM is left; the unnamed file a model sleeps in without it |
+| `engine/lifecycle.py`, `engine/pool.py` | One model's states (active, asleep, deep sleep, unloaded); **several models on one GPU**: who leaves, turns, fair shares |
+| `engine/metrics.py` | Prometheus `/metrics` |
 | `engine/quantize4.py`, `engine/q4file.py` | Choosing the 4-bit values (calibrated weighted search, GPTQ); the `ember-q4.safetensors` file |
 | `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
 | `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
@@ -199,6 +204,8 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `tests/test_rust_kernels.py` | Rust kernels vs C++ and vs a float simulation; W8A8 through the model |
 | `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
 | `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
+| `tests/test_sleep.py`, `test_kv_store.py` | Same text and same bytes after a sleep, through RAM and through files; failing disks and reads |
+| `tests/test_lifecycle.py`, `test_pool.py` | Sleeping by itself, the API; several models taking turns without changing anyone's text |
 | `Dockerfile` | **The `ember:cpu` image**: multi-stage build, portable CPU baseline with runtime-selected AVX-VNNI kernels |
 | `Dockerfile.cuda` | **The `ember:cuda` image**: the same, plus CUDA PyTorch and Triton; GPU by default |
 | `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path; `w4a8_prefill_speed.py`: 4-bit vs int8 prompt matmuls) |
@@ -222,6 +229,24 @@ Medians of interleaved runs (5 for the one-user reply and the prompts, 2 for the
 
 Where Ember is behind: the first token when many long prompts arrive together, the first token of short 4-bit prompts,
 and (by 2%) 4-bit at 128 users.
+
+### Sleeping models, and several on one GPU
+
+Seconds to the first token on the same L4 (36 GB of RAM), over HTTP, BUILD_LOG Step 97, 2026-12-22. Ember's first five rows are medians of three
+runs, everything else is one run.
+
+| | Ember | vLLM 0.35 | Ollama |
+|---|---|---|---|
+| Sleeping 1.5B, 4-bit | **0.15** | 0.23 | 3.4 |
+| Sleeping 7B, 4-bit | **0.54** | 0.73 | 4.5 |
+| Next turn of an 8,000-token chat after its model slept, 1.5B | **0.18** | 0.86 | 4.1 |
+| The same, 7B | **0.61** | 3.27 | 7.1 |
+| Three models that vLLM can keep awake together, busy, p95 | 1.82 | **0.27** (sleep mode: 3.79) | 1.40 |
+| RAM held by three sleeping models | **12.7 GB** | 17.6 GB | none kept |
+| Three bf16 models larger than the GPU, busy, p95 | **3.38** | did not fit in RAM | 102.8 |
+
+Where Ember is behind: **when all models fit, keeping them awake wins**, and Ember's 4-bit 7B takes 18.7 GB awake (three layouts of its weights),
+so models must take turns. The 4-bit 7B with one user makes 39 tok/s, vLLM 53, Ollama 51.
 
 ## Current speed on a CPU (i5-1334U laptop, 2 performance-core threads)
 
@@ -298,7 +323,8 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   (GPU part ✓: ahead of vLLM in bf16 from 1 to 128 users, 98–121% of it in 4-bit. CPU part: prompts 1.6–1.8× faster and
   ahead of llama.cpp ✓, batched 4-bit decode and paged KV built ✓; left: measuring them on the laptop, and a
   comparison with vLLM's CPU backend)
-- [ ] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU
+- [x] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU, on the CPU too
+  (a sleeping 7B answers in 0.54 s, vLLM 0.73; open: a smaller awake 7B)
 - [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
 

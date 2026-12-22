@@ -1266,3 +1266,36 @@ tables. It limits how many sleeping models one GPU can carry.
 Cached conversations can live in two places: GPU memory (fast, small) and pinned RAM (larger, 12 GB/s away on our L4).
 **Spill** copies a block to RAM when the GPU must let it go; **restore** copies it back when a prompt needs it. It pays
 because copying is far cheaper than reading again: an 8,000-token chat is 219 MB, 23 ms to copy, ~570 ms to recompute.
+
+### Least recently used, turns and fair shares (several models)
+Three rules for one GPU and many models. **Least recently used:** when room is needed, the idle model nobody asked for longest leaves
+first. **Turns:** if the others are busy, each holds the GPU for a while (2 s), its unfinished replies paused in between. **Fair share:** of
+the models that do fit together, the one that has used the least GPU time takes the next step.
+
+### Keep-alive and wake on arrival
+*Keep-alive* (`--sleep-after`, 300 s) is how long a model may be idle before it leaves the GPU. *Wake on arrival* starts bringing it back when
+the request comes in, while its text is still being turned into tokens.
+
+### Deep sleep
+A sleeping model whose weights and conversations are in a file, not in RAM. Its process, compiled kernels and addresses stay. Used when
+RAM runs short; waking is then as fast as the disk, or almost as fast as from RAM if Linux still has the file in its page cache.
+
+### Page cache, file pages and anonymous memory
+The *page cache* is RAM Linux fills with files it has read; it takes that RAM back whenever a program needs it. *Anonymous* memory is what
+a program writes itself: it can only leave RAM through swap. Mapping weights from a file turns the second kind into the first.
+
+### Memory pressure and a RAM reserve
+When little RAM is left, Linux swaps or ends the largest process. Ember keeps a reserve (a tenth of the RAM): below it, sleeping models go
+into deep sleep, one at a time.
+
+### Rounding up to a power of two (pinned memory)
+PyTorch rounds each pinned block up to the next power of two and keeps it when it is freed. Good for small buffers that come and go;
+for one block of 14.2 GB it means 16. Ember asks CUDA for its big blocks itself, at their exact size (Step 97).
+
+### Router
+A program in front of several servers that passes each request to the right one. vLLM needs one to share a GPU between models, since each of
+its processes serves one model.
+
+### Poisson arrivals
+Requests that come at random moments with a fixed average rate, as from many independent users. Fairer than a steady beat: some
+moments are crowded, others empty.
