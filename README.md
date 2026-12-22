@@ -243,7 +243,7 @@ runs, everything else is one run.
 | The same, 7B | **0.61** | 3.27 | 7.1 |
 | Three models that vLLM can keep awake together, busy, p95 | 1.82 | **0.27** (sleep mode: 3.79) | 1.40 |
 | RAM held by three sleeping models | **12.7 GB** | 17.6 GB | none kept |
-| Three bf16 models larger than the GPU, busy, p95 | **3.38** | did not fit in RAM | 102.8 |
+| Three bf16 models larger than the GPU, busy, p95 | **3.38** | did not fit in RAM (16.9 on a box with 72 GB, Step 102, where Ember takes 3.19) | 102.8 |
 
 Where Ember is behind: **when all models fit, keeping them awake wins**, and Ember's 4-bit 7B takes 18.7 GB awake (three layouts of its weights),
 so models must take turns. The 4-bit 7B with one user makes 39 tok/s, vLLM 53, Ollama 51.
@@ -325,7 +325,7 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   comparison with vLLM's CPU backend)
 - [x] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU, on the CPU too
   (a sleeping 7B answers in 0.54 s, vLLM 0.73; open: a smaller awake 7B)
-- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b
+- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU; the GPU is next)
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
 
 Details and the reasons for this order are in [docs/VISION.md](docs/VISION.md).
