@@ -42,6 +42,7 @@ class Q4Weight:
 
     takes_bias = True      # engine.quant.linear passes the bias in (fused into the kernel)
     keep = None            # Step 91: moves a derived layout to where it can sleep (engine/sleep.py)
+    single = False         # Step 100: only our CUDA kernel's layout exists (`to_single`)
 
     def __init__(self, w: torch.Tensor, group: int = 32, method: str = "rtn", H: torch.Tensor | None = None,
                  damp: float = 0.1):
@@ -62,19 +63,24 @@ class Q4Weight:
 
     @property
     def nbytes(self) -> int:
-        return self.q.nbytes + self.scale.nbytes + self.min.nbytes
+        return sum(t.nbytes for t in (self._marlin if self.single else (self.q, self.scale, self.min)))
 
     @property
     def device(self) -> torch.device:
-        return self.q.device
+        return (self._marlin[0] if self.single else self.q).device
 
     def dequantize(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """The weights as the format represents them: q*s + m (computed in float32), [N, K]."""
         N, K = self.shape
+        if self.single:
+            from .gpu_q4_slices import slices_unpack
+            return slices_unpack(self._marlin, torch.empty(N, K, dtype=torch.float32, device=self.device)).to(dtype)
         q = torch.stack([self.q & 15, self.q >> 4], dim=-1).reshape(N, K // self.group, self.group).float()
         return (q * self.scale.float()[..., None] + self.min.float()[..., None]).reshape(N, K).to(dtype)
 
     def __call__(self, x: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+        if self.single:
+            return self._single_mm(x, b)
         if self.q.device.type == "cpu" and not INTERPRET:
             return F.linear(x, self.dequantize(x.dtype), b)      # no GPU: the slow reference path
         rows = x.numel() // x.shape[-1]
@@ -122,6 +128,89 @@ class Q4Weight:
         table[key] = "unpack" if unpack < kernel else "kernel"
         timings[key] = (round(kernel * 1e3, 1), round(unpack * 1e3, 1))     # µs, for the build log
         return table[key] == "unpack"
+
+    # ------------------------------------------------------------------ Step 100: one layout for every step
+    def to_single(self) -> "Q4Weight":
+        """Keep only our CUDA kernel's layout. Before, the weights lay on the GPU in three."""
+        from . import q4_marlin
+        self._marlin = (q4_marlin.shuffle_q(self.q), q4_marlin.shuffle_scales(self.scale, self.min))
+        self.q = self.scale = self.min = None
+        self.single = True
+        return self
+
+    def packed(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(q, scale, min) as in the file."""
+        if not self.single:
+            return self.q, self.scale, self.min
+        from . import q4_marlin
+        words, sc = self._marlin
+        qn = q4_marlin.unshuffle_q(words).to(torch.uint8)
+        s = torch.stack([sc[..., 0], sc[..., 1]], dim=-1).flatten(1).T.contiguous()
+        m = torch.stack([sc[..., 2], sc[..., 3]], dim=-1).flatten(1).T.contiguous()
+        return (qn[:, 0::2] | (qn[:, 1::2] << 4)).contiguous(), s, m
+
+    def _single_mm(self, x: torch.Tensor, b: torch.Tensor | None) -> torch.Tensor:
+        from . import q4_marlin
+        from .gpu_q4_slices import slices_mm
+        x2 = x.reshape(-1, x.shape[-1])
+        N = self.shape[0]
+        pick = self._single_pick(x2, b)
+        if pick == "slices":
+            y = slices_mm(x2, self._marlin, N, b)
+        elif pick == "unpack":
+            y = F.linear(x2, self._unpacked(), b)
+        else:
+            marlin_calls[0] += 1
+            y = q4_marlin.mm(x2, self._marlin, N, b, *pick)
+        return y.reshape(*x.shape[:-1], N)
+
+    def _unpacked(self) -> torch.Tensor:
+        """As bf16 in the scratch buffer for this shape: use it right away."""
+        from .gpu_q4_slices import slices_unpack
+        key = (*self.shape, torch.bfloat16, self.device)
+        if key not in _scratch:
+            _scratch[key] = torch.empty(*self.shape, dtype=torch.bfloat16, device=self.device)
+        return slices_unpack(self._marlin, _scratch[key])
+
+    def _single_pick(self, x: torch.Tensor, b: torch.Tensor | None):
+        """"slices", "unpack" or our CUDA kernel's (configuration, split) for this shape and number of rows: from the tables, else
+        timed once (never inside a recording)."""
+        from . import q4_marlin
+        from .gpu_q4_slices import MAX_ROWS, slices_mm
+        N, K = self.shape
+        rows = x.shape[0]
+        MB = triton.next_power_of_2(rows)
+        key = f"{N}x{K}/{MB}"
+        table = autotune_cache.table("q4_single")
+        choice = table.get(key)
+        if choice is None and rows >= MARLIN_MIN_ROWS:              # what Steps 82-95b found, where it still holds
+            old = autotune_cache.table("q4_marlin").get(f"{N}x{K}/g{self.group}/{MB}")
+            choice = "unpack" if old == "ours" and MB >= unpack_from else old if old != "ours" else None
+        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        if choice is None and (not AUTOTUNE or torch.cuda.is_current_stream_capturing()):
+            if rows <= MAX_ROWS:
+                return "slices"
+            if rows > 1024:
+                return "unpack"
+            cfg = 12 if q4_marlin.fits(12, K) else 14
+            return cfg, q4_marlin.default_split(MB, N, K, cfg, sms)
+        if choice is None:
+            times = {}
+            if rows <= MAX_ROWS:
+                times["slices"] = _time(lambda: slices_mm(x, self._marlin, N, b))
+            if rows >= 128:
+                times["unpack"] = _time(lambda: F.linear(x, self._unpacked(), b))
+            for cfg in range(len(q4_marlin.CONFIGS)):
+                if q4_marlin.block_rows(cfg) > max(32, 2 * MB) or not q4_marlin.fits(cfg, K):
+                    continue
+                for split in sorted({1, q4_marlin.default_split(rows, N, K, cfg, sms)}):
+                    times[f"c{cfg}s{split}"] = _time(lambda: q4_marlin.mm(x, self._marlin, N, b, cfg, split))
+            choice = table[key] = min(times, key=times.get)
+            single_timings[key] = {k: round(v * 1e3, 1) for k, v in sorted(times.items(), key=lambda kv: kv[1])[:4]}
+        if choice in ("slices", "unpack"):
+            return choice
+        cfg, split = choice[1:].split("s")
+        return int(cfg), int(split)
 
     # ------------------------------------------------------------------ Step 80c: tinygemm (Marlin's idea)
     def tiny_ready(self) -> bool:
@@ -646,6 +735,7 @@ marlin = os.environ.get("EMBER_MARLIN", "auto")        # "on": always where it c
 MARLIN_MIN_ROWS = 17
 MARLIN_MAX_ROWS = 8192      # Step 89: prompt steps too (timed against unpack + cuBLAS; was 1,024)
 marlin_timings: dict = {}   # key -> (best µs, before-Step-82 µs, choice)
+single_timings: dict = {}   # key -> the fastest four in µs (Step 100)
 marlin_calls = [0]          # calls that went to our CUDA kernel (tests check it is used)
 # Step 72: from this many rows up to unpack_from, choose kernel or unpack by timing both (choose=False: the rule).
 choose = True

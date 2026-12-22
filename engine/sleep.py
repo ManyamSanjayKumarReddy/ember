@@ -2,7 +2,8 @@
 
 Three arenas (engine/gpu_memory.py) hold everything big a model has on the device:
 - base: every plain weight and the packed 4-bit matrices, in the order the layers use them;
-- derived: the other layouts of the 4-bit matrices (tinygemm's, our CUDA kernel's), rebuilt from `base`;
+- derived: the other layouts of the 4-bit matrices (tinygemm's, our CUDA kernel's), rebuilt from `base`. Since Step 100 only
+  where our CUDA kernel is missing: else `base` holds its layout and there is no other;
 - kv: the KV block pool.
 Weights never change, so their copy in pinned RAM is made once, when the model is loaded. Sleeping then copies nothing:
 it unmaps. Waking maps, copies `base` layer by layer on a second stream, and rebuilds the derived layouts of each layer
@@ -44,7 +45,7 @@ def _parts(w) -> list:
     if isinstance(w, torch.Tensor):
         return [w]
     if isinstance(w, Q4Weight):
-        return [w.q, w.scale, w.min]
+        return list(w._marlin) if w.single else [w.q, w.scale, w.min]
     if isinstance(w, (Int8Linear, Int8Embedding)):
         return [w.q, w.scale]
     if isinstance(w, GGUFLinear):
@@ -55,6 +56,10 @@ def _parts(w) -> list:
 
 
 def _put_parts(w, new: list) -> None:
+    from .gpu_q4 import Q4Weight
+    if isinstance(w, Q4Weight) and w.single:
+        w._marlin = tuple(new)
+        return
     from .quant import GGUFEmbedding, GGUFLinear, Int8Linear
     if isinstance(w, GGUFLinear):
         w.parts = [(raw, tid) for raw, (_, tid) in zip(new, w.parts)]
@@ -97,7 +102,7 @@ class Sleeper:
                 w = getattr(o, name)
                 if w is not None and not isinstance(w, torch.Tensor):
                     _put_parts(w, [self._place(t) for t in _parts(w)])
-                    if isinstance(w, Q4Weight):
+                    if isinstance(w, Q4Weight) and not w.single:
                         w.keep = self._keep
                         q4s.append(w)
                 elif w is not None:

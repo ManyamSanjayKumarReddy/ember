@@ -1035,7 +1035,7 @@ class Transformer:
 
             def mm(v, w, b=None):
                 if isinstance(w, Q4Weight):
-                    return q4_gemv(v, w, b)
+                    return w(v, b) if w.single else q4_gemv(v, w, b)
                 return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
         elif 2 <= n <= 16 and self._use_small_gemm():      # Step 78
             mm = _small_mm

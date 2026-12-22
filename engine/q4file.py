@@ -15,6 +15,7 @@ config.json, so the file is never used with another model.
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from pathlib import Path
 
@@ -55,9 +56,8 @@ def save(model, model_dir: str | Path, path: str | Path | None = None, calib_tok
     def put(name: str, w) -> None:
         if not isinstance(w, Q4Weight):
             raise ValueError(f"{name} is not 4-bit: run model.to_4bit() first")
-        tensors[f"{name}.q"] = w.q.cpu().contiguous()
-        tensors[f"{name}.scale"] = w.scale.cpu().contiguous()
-        tensors[f"{name}.min"] = w.min.cpu().contiguous()
+        for part, t in zip(("q", "scale", "min"), w.packed()):
+            tensors[f"{name}.{part}"] = t.cpu().contiguous()
         groups.add(w.group)
         methods.add(w.method)
 
@@ -81,6 +81,14 @@ def read_meta(path: str | Path) -> dict:
         return dict(f.metadata() or {})
 
 
+def one_layout(w) -> bool:
+    """Step 100: on a GPU with our CUDA kernel, the weights lie there once, in its order. EMBER_Q4_LAYOUTS=all: in up to
+    three, as before."""
+    from . import q4_marlin
+    return (os.environ.get("EMBER_Q4_LAYOUTS") != "all" and w.device.type == "cuda" and w.dtype == torch.bfloat16
+            and q4_marlin.supports(w.shape, w.group) and q4_marlin.available() is None)
+
+
 def load(path: str | Path, model_dir: str | Path, device: torch.device | str = "cpu",
          dtype: torch.dtype = torch.bfloat16) -> tuple[dict, dict]:
     """Returns ({name: Q4Weight on `device`}, metadata). Refuses a file made for another model or format."""
@@ -100,5 +108,8 @@ def load(path: str | Path, model_dir: str | Path, device: torch.device | str = "
         for name in names:
             q, s, m = (f.get_tensor(f"{name}.{part}") for part in ("q", "scale", "min"))
             group = 2 * q.shape[1] // s.shape[1]
-            out[name] = Q4Weight.from_packed(q, s, m, group, meta.get("method", "?"), dtype)
+            w = out[name] = Q4Weight.from_packed(q, s, m, group, meta.get("method", "?"), dtype)
+            if one_layout(w):
+                w.to_single()
+            del q, s, m
     return out, meta
