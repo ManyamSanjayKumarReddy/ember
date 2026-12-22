@@ -65,17 +65,23 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 def build_rope_tables(cfg: ModelConfig, max_seq: int) -> tuple[torch.Tensor, torch.Tensor]:
     D = cfg.head_dim
     inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
-    inv_freq = _apply_rope_scaling(inv_freq, cfg.rope_scaling)
+    inv_freq = _apply_rope_scaling(inv_freq, cfg.rope_scaling, cfg.rope_theta)
     positions = torch.arange(max_seq, dtype=torch.float64)
     angles = torch.outer(positions, inv_freq)            # [max_seq, D/2]
-    return angles.cos().float(), angles.sin().float()
+    # YaRN also makes q and k a little longer, so that attention stays sharp over a long text
+    long = 0.1 * math.log(cfg.rope_scaling["factor"]) + 1.0 if _rope_kind(cfg.rope_scaling) == "yarn" else 1.0
+    return (angles.cos() * long).float(), (angles.sin() * long).float()
 
 
-def _apply_rope_scaling(inv_freq: torch.Tensor, scaling: dict | None) -> torch.Tensor:
-    """Llama-3.x stretches the slow frequencies so it can handle longer contexts."""
+def _rope_kind(scaling: dict | None) -> str | None:
+    return scaling.get("rope_type", scaling.get("type")) if scaling else None
+
+
+def _apply_rope_scaling(inv_freq: torch.Tensor, scaling: dict | None, theta: float = 10000.0) -> torch.Tensor:
+    """Llama-3.x and gpt-oss (YaRN) stretch the slow frequencies so they can handle longer contexts."""
     if not scaling:
         return inv_freq
-    kind = scaling.get("rope_type", scaling.get("type"))
+    kind = _rope_kind(scaling)
     if kind == "linear":
         return inv_freq / scaling["factor"]
     if kind == "llama3":
@@ -88,6 +94,20 @@ def _apply_rope_scaling(inv_freq: torch.Tensor, scaling: dict | None) -> torch.T
         smoothed = (1 - smooth) * scaled / factor + smooth * scaled
         medium = (wavelen >= old_ctx / high) & (wavelen <= old_ctx / low)
         return torch.where(medium, smoothed, scaled)
+    if kind == "yarn":
+        # Pair i turns old_ctx / (2 pi theta^(2i/D)) times within the old context. Pairs that turn more than beta_fast times
+        # keep their speed, those below beta_slow are slowed down by `factor`, linearly mixed between.
+        n, old_ctx = len(inv_freq), scaling["original_max_position_embeddings"]
+
+        def pair(turns: float) -> float:
+            return n * math.log(old_ctx / (turns * 2 * math.pi)) / math.log(theta)
+
+        low, high = pair(scaling.get("beta_fast") or 32), pair(scaling.get("beta_slow") or 1)
+        if scaling.get("truncate", True):
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, 2 * n - 1)
+        slow = ((torch.arange(n, dtype=torch.float64) - low) / max(high - low, 1e-3)).clamp(0, 1)
+        return inv_freq / scaling["factor"] * slow + inv_freq * (1 - slow)
     if kind in (None, "default"):
         return inv_freq
     raise ValueError(f"rope_scaling type {kind!r} not supported yet")
@@ -622,7 +642,10 @@ class LayerWeights:
     mlp_norm: torch.Tensor
     w_gate_up: torch.Tensor | None    # [2 * intermediate, d]: gate rows, then up rows
     w_down: torch.Tensor | None
-    moe: moe.Moe | None = None        # Step 103: experts instead of the two above
+    moe: moe.Moe | None = None        # Step 103: experts instead of the two above (or mxfp4.MxExperts, Step 104)
+    bo: torch.Tensor | None = None    # Step 104, gpt-oss: a bias for wo,
+    sinks: torch.Tensor | None = None   # and [H]: one more score per head, that belongs to no token
+    window: int = 0                   # how many positions a token sees, itself included (0: all)
 
 
 class Transformer:
@@ -662,6 +685,9 @@ class Transformer:
                 fused(p + "w_gate_up", [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"]),
                 w_down=None if experts else w(p + "mlp.down_proj.weight"),
                 moe=experts,
+                bo=opt(a + "o_proj.bias"),
+                sinks=opt(a + "sinks"),
+                window=cfg.windows[i] if cfg.windows else 0,
             ))
         self.has_moe = any(L.moe is not None for L in self.layers)
         self.final_norm = w("model.norm.weight")
@@ -726,6 +752,8 @@ class Transformer:
                 weights[name] = Int8Embedding(t)
                 if cfg.tie_word_embeddings:   # output layer shares this matrix
                     weights.setdefault("lm_head.weight", Int8Linear(t))
+            elif t.dtype == torch.uint8:            # MXFP4 (Step 104): packed, not numbers to convert
+                weights[name] = t.to(device).contiguous()
             else:
                 # Each tensor goes to the device as it is read, so the host never holds them all.
                 weights[name] = t.to(device=device, dtype=dtype).contiguous()
@@ -840,7 +868,7 @@ class Transformer:
         mats = [w for L in self.layers for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down)]
         self.rust_layers = (rust() is not None and self.dtype == torch.float32
                             and self.device.type == "cpu"
-                            and all(L.q_norm is None for L in self.layers)
+                            and all(L.q_norm is None and L.sinks is None for L in self.layers)
                             and all(rust_can(w) for w in mats))
         self.rust_chunks = self.rust_layers and (
             mode == "w8a8" or not any(isinstance(w, Int8Linear) for w in mats))
@@ -898,7 +926,7 @@ class Transformer:
         seen, total = set(), 0
         tensors = [self.embed, self.final_norm, self.lm_head]
         for L in self.layers:
-            tensors += [t for t in vars(L).values() if t is not None]
+            tensors += [t for name, t in vars(L).items() if t is not None and name != "window"]
         for t in tensors:
             if id(t) not in seen:
                 seen.add(id(t))
@@ -916,8 +944,8 @@ class Transformer:
     cuda_graphs = "auto"
 
     def _use_graphs(self, rows: int, n_seqs: int | None = None) -> bool:
-        if self.has_moe:                    # which experts run is known only during the step (Step 103)
-            return False
+        if self.has_moe and not all(L.moe is None or L.moe.static for L in self.layers):
+            return False                    # which experts run is known only during the step (Step 103)
         if self.cuda_graphs == "off" or DecodeGraphs.size_for(rows, n_seqs) is None:
             return False
         return self.cuda_graphs == "on" or self.device.type == "cuda"
@@ -933,7 +961,7 @@ class Transformer:
     fused_ops = "auto"
 
     def _use_fused(self) -> bool:
-        if self.fused_ops == "off" or self.layers[0].q_norm is not None or self.has_moe:
+        if self.fused_ops == "off" or self.layers[0].q_norm is not None:
             return False
         from .gpu_fused import supported
         return supported(self.cfg) and (self.fused_ops == "on" or self.device.type == "cuda")
@@ -947,7 +975,7 @@ class Transformer:
     def _use_gemv(self) -> bool:
         from .gpu_q4 import Q4Weight
         ok = (torch.Tensor, Q4Weight)
-        return (self.gemv != "off" and not self.has_moe and isinstance(self.lm_head, ok) and isinstance(self.layers[0].w_down, ok)
+        return (self.gemv != "off" and isinstance(self.lm_head, ok) and isinstance(self.layers[0].wo, ok)
                 and (self.gemv == "on" or self.device.type == "cuda"))
 
     def to_4bit(self, group: int = 32, lm_head: bool = False, method: str = "search_w",
@@ -1060,8 +1088,8 @@ class Transformer:
             q = rope_kv_write(mm(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
                               meta.write_block, meta.write_slot, H, KVH)
             a = self._kernel_attention(q, i, meta)
-            x, h = add_rms_norm(x, mm(a.reshape(n, H * D), L.wo), L.mlp_norm, eps)
-            m = mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
+            x, h = add_rms_norm(x, mm(a.reshape(n, H * D), L.wo, L.bo), L.mlp_norm, eps)
+            m = L.moe(h) if L.moe is not None else mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
             nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
             x, h = add_rms_norm(x, m, nxt, eps)
         return h
@@ -1079,10 +1107,11 @@ class Transformer:
     def _kernel_attention(self, q: torch.Tensor, layer: int, meta: "DecodeMeta") -> torch.Tensor:
         from .gpu_attention import paged_decode_attention, paged_prefill_attention
         pool, scale = self.kv_pool(), self.cfg.head_dim ** -0.5
+        only = {"sinks": self.layers[layer].sinks, "window": self.layers[layer].window}
         if meta.tiles is not None and self.prefill_attention != "off":
-            return paged_prefill_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, meta.tiles, scale)
+            return paged_prefill_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, meta.tiles, scale, **only)
         return paged_decode_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, scale,
-                                      splits=1 if self.attention_splits == "off" else None)
+                                      splits=1 if self.attention_splits == "off" else None, **only)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
         if self.attention_kernel == "off" or (self.fused_prompts == "off" and any(T != 1 for T in lens)):
@@ -1148,7 +1177,7 @@ class Transformer:
             pool.k[meta.write_block, layer_idx, meta.write_slot] = k
             pool.v[meta.write_block, layer_idx, meta.write_slot] = v
             out = self._kernel_attention(q, layer_idx, meta)
-            return linear(out.reshape(N, H * D), L.wo)
+            return linear(out.reshape(N, H * D), L.wo, L.bo)
 
         # Attention itself is per sequence: each has its own cache and length.
         outs, off = [], 0
@@ -1157,7 +1186,7 @@ class Transformer:
                                      layer_idx, cache, start))
             off += T
         out = outs[0] if len(outs) == 1 else torch.cat(outs)
-        return linear(out, L.wo)
+        return linear(out, L.wo, L.bo)
 
     def _attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                 layer_idx: int, cache: KVCache, start: int) -> torch.Tensor:
@@ -1196,12 +1225,18 @@ class Transformer:
         # Causal mask: the token at absolute position (start+i) must not
         # see keys at positions > start+i. When decoding (T == 1) the single
         # new token may see everything, so no mask is needed.
-        if T > 1:
+        L = self.layers[layer_idx]
+        if T > 1 or L.window:
             q_pos = torch.arange(start, S, device=dev).unsqueeze(1)     # [T, 1]
             k_pos = torch.arange(S, device=dev).unsqueeze(0)            # [1, S]
-            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+            hidden = k_pos > q_pos
+            if L.window:
+                hidden = hidden | (k_pos <= q_pos - L.window)
+            scores = scores.masked_fill(hidden, float("-inf"))
+        if L.sinks is not None:     # one more place to look at, with nothing there
+            scores = torch.cat([scores, L.sinks.float().view(KVH, G, 1, 1).expand(-1, -1, T, 1)], dim=-1)
 
-        probs = torch.softmax(scores, dim=-1).to(q.dtype)
+        probs = torch.softmax(scores, dim=-1)[..., :S].to(q.dtype)
         out = probs @ values                                # [KVH, G, T, D]
         return out.permute(2, 0, 1, 3).reshape(T, H * D)   # back to [T, H*D]
 

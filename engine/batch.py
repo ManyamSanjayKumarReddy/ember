@@ -21,7 +21,7 @@ import torch
 
 from .model import KVCache
 from .sampler import Sampler, SamplingParams
-from .tokenizer import StreamDecoder, Tokenizer
+from .tokenizer import Tokenizer
 
 
 @dataclass
@@ -64,6 +64,7 @@ class Chunk:
     token_id: int | None = None
     finish_reason: str | None = None    # set on the final chunk: "stop" or "length"
     stats: GenerationStats | None = None
+    thinking: str = ""                  # new text of the model's thinking, which is not part of the answer (Step 104)
 
 
 class Sequence:
@@ -79,7 +80,8 @@ class Sequence:
         self.max_new = min(params.max_tokens, max_seq - len(prompt_ids))
         self.stop_ids = set() if params.ignore_eos else stop_ids
         self.sampler = Sampler(params)
-        self.decoder = StreamDecoder(tokenizer)
+        self.decoder = tokenizer.decoder_for(prompt_ids)
+        self.thought = 0                   # how much of the decoder's `thinking` was emitted (gpt-oss, Step 104)
         self.stats = GenerationStats(prompt_tokens=len(prompt_ids))
 
         # history[i] is the token at position i. `computed` = positions whose K/V
@@ -161,9 +163,9 @@ class Sequence:
                 self.text = self.text[:min(hits)]
                 return self._finish("stop")
         # Hold back the last few characters: they might be the start of a stop string.
-        safe = len(self.text) - self.hold if self.stops else len(self.text)
-        if safe > self.sent:
-            self._emit(Chunk(self.text[self.sent:safe], token_id=token))
+        safe = max(self.sent, len(self.text) - self.hold) if self.stops else len(self.text)
+        if safe > self.sent or len(getattr(self.decoder, "thinking", "")) > self.thought:
+            self._emit(Chunk(self.text[self.sent:safe], token_id=token, thinking=self._new_thinking()))
             self.sent = safe
         if self.stats.completion_tokens >= self.max_new:
             self._finish("length")
@@ -171,8 +173,13 @@ class Sequence:
     def _finish(self, reason: str) -> None:
         self.finish_reason = reason
         self.stats.decode_seconds = time.perf_counter() - (self.t_first or self.t_arrival)
-        self._emit(Chunk(self.text[self.sent:], finish_reason=reason, stats=self.stats))
+        self._emit(Chunk(self.text[self.sent:], finish_reason=reason, stats=self.stats, thinking=self._new_thinking()))
         self.sent = len(self.text)
+
+    def _new_thinking(self) -> str:
+        text = getattr(self.decoder, "thinking", "")[self.thought:]
+        self.thought += len(text)
+        return text
 
     def _emit(self, chunk: Chunk) -> None:
         if self.on_chunk is not None:

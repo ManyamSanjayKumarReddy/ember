@@ -29,6 +29,14 @@ def ops():
 
 
 @functools.cache
+def mxfp4():
+    """C++ for gpt-oss's 4-bit weights on the CPU (Step 104), compiled on first use like ops()."""
+    from torch.utils.cpp_extension import load
+    return load(name="engine_mxfp4", sources=[str(HERE / "mxfp4.cpp")],
+                extra_cflags=["-O3", "-march=native", "-fopenmp"], extra_ldflags=["-fopenmp"], verbose=False)
+
+
+@functools.cache
 def rust():
     try:
         import engine_rs

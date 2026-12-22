@@ -83,6 +83,13 @@ class Tokenizer:
             eos_token=self.eos_token or "",
         )
 
+    def decoder_for(self, prompt_ids: list[int]) -> "StreamDecoder":
+        """The decoder for a reply to this prompt: gpt-oss answers a chat in channels (Step 104)."""
+        start = self._tk.token_to_id("<|start|>")
+        if start is not None and start in prompt_ids[-2:] and self._tk.token_to_id("<|channel|>") is not None:
+            return HarmonyDecoder(self)
+        return StreamDecoder(self)
+
     def encode_chat(self, messages: list[dict]) -> list[int]:
         # The template already inserts any BOS/special tokens as text, so we
         # must not add them a second time here.
@@ -190,3 +197,37 @@ class StreamDecoder:
         self.prefix_offset = self.read_offset
         self.read_offset = len(self.ids)
         return full[len(prefix):]
+
+
+class HarmonyDecoder(StreamDecoder):
+    """gpt-oss's chat format (Step 104). After the prompt's `<|start|>assistant` a reply looks like
+
+        <|channel|>analysis<|message|>the model thinks<|end|><|start|>assistant<|channel|>final<|message|>the answer<|return|>
+
+    `push` returns text of the final channel only; what the other channels say is added to `thinking`."""
+
+    MARKS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
+
+    def __init__(self, tokenizer: Tokenizer):
+        super().__init__(tokenizer)
+        self.marks = {tokenizer.token_id(m): m for m in self.MARKS}
+        self.header: list[int] | None = []      # the tokens since the last mark, outside a message; None inside one
+        self.channel = ""
+        self.thinking = ""
+
+    def push(self, token_id: int) -> str:
+        mark = self.marks.get(token_id)
+        if mark == "<|message|>":
+            self.channel = self.tk.decode(self.header or []).split(" ")[0]     # "commentary to=..." for tool calls
+            self.header = None
+            self.ids, self.prefix_offset, self.read_offset = [], 0, 0           # a new text begins
+        elif mark is not None:
+            self.header = []
+        elif self.header is not None:
+            self.header.append(token_id)
+        else:
+            text = super().push(token_id)
+            if self.channel == "final":
+                return text
+            self.thinking += text
+        return ""

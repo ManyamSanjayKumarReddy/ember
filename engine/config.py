@@ -24,6 +24,7 @@ SUPPORTED_ARCHITECTURES = {
     "Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM",       # Step 103: mixture of experts (engine/moe.py)
     "GraniteMoeForCausalLM",
+    "GptOssForCausalLM",         # Step 104: gpt-oss-20b (engine/mxfp4.py)
 }
 
 
@@ -49,6 +50,9 @@ class ModelConfig:
     n_experts: int = 0
     experts_per_token: int = 0
     renormalise_experts: bool = True    # weights of the chosen experts add up to 1
+    # gpt-oss (Step 104)
+    windows: list[int] = field(default_factory=list)    # per layer: how many positions a token sees (0: all); empty: all 0
+    swiglu_limit: float = 0.0           # the MLP's gate and up are clamped to this
 
     @classmethod
     def from_dir(cls, model_dir: str | Path) -> "ModelConfig":
@@ -95,6 +99,9 @@ class ModelConfig:
             n_experts=raw.get("num_experts", raw.get("num_local_experts", 0)) or 0,
             experts_per_token=raw.get("num_experts_per_tok") or 0,
             renormalise_experts=raw.get("norm_topk_prob", True),
+            windows=[raw["sliding_window"] if kind == "sliding_attention" else 0 for kind in raw["layer_types"]]
+            if model_type == "gpt_oss" else [],
+            swiglu_limit=raw.get("swiglu_limit", 7.0) if model_type == "gpt_oss" else 0.0,
         )
 
     def param_count(self) -> int:

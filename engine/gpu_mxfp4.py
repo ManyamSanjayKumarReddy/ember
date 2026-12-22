@@ -1,0 +1,148 @@
+"""gpt-oss's experts on a GPU (BUILD_LOG Step 104): which expert a token needs is known only on the GPU, and stays there.
+
+T tokens with k experts each are P = T * k pairs. Sorted by expert they form runs, one per expert, cut into tiles of up to BM
+pairs. A tile is one row of work: (expert, first pair, pairs). There are at most (P + (BM - 1) * experts) / BM tiles, whatever
+the routing, so the kernels start a fixed number of programs and those without a tile return at once. No size and no
+decision depends on the data: a CUDA graph can hold it all.
+
+    route -> plan -> _mx_mm(gate and up, then the gated unit) -> _mx_mm(down, times the pair's weight) -> sum over the k pairs
+
+Up to ONE_BY_ONE tokens a tile is one pair, which needs no sorting: every weight is read once and used once, so memory
+sets the speed. Above, tl.dot multiplies a tile of x with a block of unpacked weights.
+
+A code is unpacked through fp16: sign, two exponent bits and the fraction bit put at the matching places give the value times
+2^-14, 0.5 included (fp16 has numbers without a leading 1 down there, as MXFP4 has).
+
+Debug without a GPU: TRITON_INTERPRET=1 (set before importing).
+"""
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+ONE_BY_ONE = 1                  # tokens in a step up to which every pair is its own tile
+VECTOR = dict(BN=16, WORDS=16, num_warps=4)     # output rows and 32-bit words of 8 weights per loop step
+MATRIX = dict(BN=64, WORDS=8, num_warps=4)
+
+
+@triton.jit
+def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr, limit, N, NW,
+           GLU: tl.constexpr, IEEE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WORDS: tl.constexpr):
+    """Program (tile, block of BN rows of the matrix). Pair i of all pairs reads row from[i] of x and writes row to[i] of y.
+    q: int32 words [experts, N, NW], 8 codes each. GLU: rows 2j and 2j + 1 are gate and up of hidden unit j; y gets
+    the gated unit [pairs, N / 2]. Else y = p * (x W^T + b), float32."""
+    t = tl.program_id(0)
+    expert = tl.load(tiles_ptr + 3 * t).to(tl.int64)
+    first = tl.load(tiles_ptr + 3 * t + 1)
+    count = tl.load(tiles_ptr + 3 * t + 2)
+    if count > 0:
+        K = NW * 8
+        rm = tl.arange(0, BM)
+        m_ok = rm < count
+        pair = first + tl.minimum(rm, count - 1)
+        src = tl.load(from_ptr + pair).to(tl.int64)
+        rn = tl.program_id(1) * BN + tl.arange(0, BN)
+        n_ok = rn < N
+        w_rows = q_ptr + (expert * N + rn)[:, None] * NW
+        e_rows = e_ptr + (expert * N + rn)[:, None] * (NW // 4)
+        ww = tl.arange(0, WORDS)
+        if BM == 1:
+            acc1 = tl.zeros([BN, WORDS], tl.float32)
+        else:
+            acc = tl.zeros([BM, BN], tl.float32)
+        for w0 in range(0, NW, WORDS):
+            kw = w0 + ww
+            ok = n_ok[:, None] & (kw < NW)[None, :]
+            w = tl.load(w_rows + kw[None, :], mask=ok, other=0, eviction_policy="evict_first")
+            e = tl.load(e_rows + (kw >> 2)[None, :], mask=ok, other=0, eviction_policy="evict_first").to(tl.int32)
+            s = ((e + 14) << 23).to(tl.float32, bitcast=True)          # 2^(e - 127), and 2^14 for the way through fp16
+            if BM == 1:
+                dot = tl.zeros([BN, WORDS], tl.float32)
+                for i in tl.static_range(8):
+                    c = w >> (4 * i)
+                    v = (((c & 7) << 9) | ((c & 8) << 12)).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+                    x = tl.load(x_ptr + src * K + (kw * 8 + i), mask=kw < NW, other=0.0).to(tl.float32)
+                    dot += v * x[None, :]
+                acc1 += dot * s
+            else:
+                c = w[:, :, None] >> (4 * tl.arange(0, 8))[None, None, :]
+                v = (((c & 7) << 9) | ((c & 8) << 12)).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+                wd = tl.reshape(v * s[:, :, None], (BN, WORDS * 8))
+                kk = w0 * 8 + tl.arange(0, WORDS * 8)
+                x = tl.load(x_ptr + src[:, None] * K + kk[None, :], mask=m_ok[:, None] & (kk < K)[None, :], other=0.0)
+                if IEEE:
+                    acc += tl.dot(x.to(tl.float32), tl.trans(wd), input_precision="ieee")
+                else:
+                    acc += tl.dot(x, tl.trans(wd.to(x.dtype)))
+        if BM == 1:
+            acc = tl.sum(acc1, axis=1)[None, :]
+        acc += tl.load(b_ptr + expert * N + rn, mask=n_ok, other=0.0).to(tl.float32)[None, :]
+        dst = tl.load(to_ptr + pair).to(tl.int64)
+        if GLU:
+            gu = tl.reshape(acc, (BM, BN // 2, 2))
+            g, u = tl.split(gu)
+            g = tl.minimum(g, limit)
+            u = tl.minimum(tl.maximum(u, -limit), limit)
+            h = g / (1.0 + tl.exp(-1.702 * g)) * (u + 1.0)
+            cols = tl.program_id(1) * (BN // 2) + tl.arange(0, BN // 2)
+            tl.store(y_ptr + dst[:, None] * (N // 2) + cols[None, :], h.to(y_ptr.dtype.element_ty),
+                     mask=m_ok[:, None] & (cols < N // 2)[None, :])
+        else:
+            p = tl.load(p_ptr + dst)
+            tl.store(y_ptr + dst[:, None] * N + rn[None, :], acc * p[:, None], mask=m_ok[:, None] & n_ok[None, :])
+
+
+def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
+    """Pairs per tile: about twice what an expert gets on average, 16 to 64; one pair per tile for very few tokens."""
+    if tokens <= ONE_BY_ONE:
+        return 1
+    return max(16, min(64, triton.next_power_of_2(2 * tokens * top_k // experts)))
+
+
+def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """which: [T, k], the experts of each token. Returns int32 (tiles [n, 3]: expert, first pair, pairs (0: no tile);
+    order [P]: the pairs sorted by expert, as places in the flattened `which`; token [P]: whose they are)."""
+    k = which.shape[1]
+    e = which.flatten()
+    P, dev = e.numel(), e.device
+    ids = torch.arange(P, device=dev)
+    if bm == 1:
+        return torch.stack([e, ids, torch.ones_like(ids)], dim=1).int(), ids.int(), (ids // k).int()
+    # A counting sort: a pair's place is the pairs of smaller experts plus the earlier ones of its own.
+    seen = torch.zeros(P, experts, dtype=torch.int32, device=dev).scatter_(1, e[:, None], 1).cumsum(0)
+    counts = seen[-1]
+    first = counts.cumsum(0) - counts
+    place = first[e] + seen.gather(1, e[:, None])[:, 0] - 1
+    order = torch.empty_like(ids).scatter_(0, place, ids)
+    n_tiles = (counts + bm - 1) // bm
+    ends = n_tiles.cumsum(0)
+    t = torch.arange(min(P, (P + (bm - 1) * experts) // bm), device=dev)
+    of = torch.searchsorted(ends, t, right=True)
+    real = of < experts
+    of = of.clamp(max=experts - 1)
+    before = (t - (ends - n_tiles)[of]) * bm            # pairs of this expert in its earlier tiles
+    count = torch.where(real, (counts[of] - before).clamp(max=bm), 0)
+    return torch.stack([of, first[of] + before, count], dim=1).int(), order.int(), (order // k).int()
+
+
+def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Tensor:
+    """x: [T, d]; p, which: [T, k] from moe.route. The experts' weighted sum [T, d]."""
+    T, d = x.shape
+    k, E = which.shape[1], moe.gu_q.shape[0]
+    bm = rows_per_tile(T, k, E)
+    tiles, order, token = plan(which, E, bm)
+    ids = torch.arange(T * k, dtype=torch.int32, device=x.device)
+    p = p.float().contiguous()                          # by place, like y
+    cfg = dict(VECTOR if bm == 1 else MATRIX)
+    ieee = x.dtype == torch.float32
+    N = moe.gu_q.shape[1]
+    h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
+    _mx_mm[(tiles.shape[0], triton.cdiv(N, cfg["BN"]))](
+        x.contiguous(), moe.gu_q.view(torch.int32), moe.gu_e, moe.gu_bias, h, tiles, token, ids, p, moe.limit, N, d // 8,
+        GLU=True, IEEE=ieee, BM=bm, **cfg)
+    y = torch.empty(T * k, d, dtype=torch.float32, device=x.device)
+    _mx_mm[(tiles.shape[0], triton.cdiv(d, cfg["BN"]))](
+        h, moe.down_q.view(torch.int32), moe.down_e, moe.down_bias, y, tiles, ids, order, p, moe.limit, d, N // 16,
+        GLU=False, IEEE=ieee, BM=bm, **cfg)
+    return y.view(T, k, d).sum(1).to(x.dtype)

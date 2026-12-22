@@ -15,6 +15,7 @@ from typing import Iterator
 import torch
 import torch.nn.functional as F
 
+from . import mxfp4
 from .config import ModelConfig
 from .quant import linear
 
@@ -31,6 +32,9 @@ class Moe:
     experts: list[Expert]
     top_k: int
     renormalise: bool
+    static = False                  # the sizes in a step depend on the experts chosen: no CUDA graph
+
+    ARRAYS = ("router",)            # the experts hold the rest
 
     @property
     def nbytes(self) -> int:
@@ -64,6 +68,9 @@ class Moe:
 
 def take(weights: dict, p: str, cfg: ModelConfig, fused) -> Moe | None:
     """The experts of the layer whose names start with p, taken out of `weights`; None: an ordinary layer."""
+    experts = mxfp4.take(weights, p, cfg)
+    if experts is not None:                         # gpt-oss (Step 104)
+        return experts
     router = weights.pop(p + "mlp.gate.weight", None)
     if router is None:
         return None

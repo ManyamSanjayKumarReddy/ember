@@ -385,15 +385,17 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                     "prompt_tokens_details": {"cached_tokens": stats.cached_tokens}}
 
         if not body.stream:
-            parts, last = [], None
+            parts, thinking, last = [], [], None
             try:
                 async for c in chunks():
                     parts.append(c.text)
+                    thinking.append(c.thinking)
                     last = c
             except GPUMemoryFull as e:
                 raise HTTPException(503, f"No room to wake {name}: {e}")
             text = "".join(parts)
-            choice = ({"index": 0, "message": {"role": "assistant", "content": text},
+            thought = {"reasoning_content": "".join(thinking)} if any(thinking) else {}     # gpt-oss (Step 104)
+            choice = ({"index": 0, "message": {"role": "assistant", "content": text} | thought,
                        "finish_reason": last.finish_reason} if is_chat else
                       {"index": 0, "text": text, "finish_reason": last.finish_reason})
             return JSONResponse({"id": rid, "object": kind, "created": created,
@@ -412,6 +414,8 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         def choice_for(c: Chunk, first: bool = False) -> dict:
             if is_chat:
                 delta = {"content": c.text}
+                if c.thinking:
+                    delta["reasoning_content"] = c.thinking
                 if first:
                     delta["role"] = "assistant"
                 return {"index": 0, "delta": delta, "finish_reason": c.finish_reason}
@@ -438,7 +442,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             first = True
             try:
                 async for c in source:
-                    if c.text or c.finish_reason or first:
+                    if c.text or c.thinking or c.finish_reason or first:
                         yield sse(choice_for(c, first))
                         first = False
                     if c.finish_reason and include_usage:
