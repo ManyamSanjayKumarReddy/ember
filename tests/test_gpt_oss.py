@@ -28,14 +28,14 @@ FILES = Path(os.environ.get("OSS", OSS4 or ROOT / "models/gpt-oss-20b"))    # to
 _made: list = []
 
 
-def _experts(n=8, d=64, inter=96, top_k=4, seed=0) -> mxfp4.MxExperts:
+def _experts(n=8, d=64, inter=96, top_k=4, seed=0, e=(119, 125)) -> mxfp4.MxExperts:
     g = torch.Generator().manual_seed(seed)
 
     def codes(*shape):
         return torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
 
     def scales(*shape):
-        return torch.randint(119, 125, shape, dtype=torch.uint8, generator=g)
+        return torch.randint(*e, shape, dtype=torch.uint8, generator=g)
     return mxfp4.MxExperts(torch.randn(n, d, generator=g), torch.randn(n, generator=g),
                            codes(n, 2 * inter, d // 2), scales(n, 2 * inter, d // 32), torch.randn(n, 2 * inter, generator=g) * 0.1,
                            codes(n, d, inter // 2), scales(n, d, inter // 32), torch.randn(n, d, generator=g) * 0.1, top_k, 7.0)
@@ -102,8 +102,17 @@ def test_plan():
 
 
 def test_expert_kernels():
+    _expert_kernels(_experts())
+    _expert_kernels(_experts(e=(115, 137)))         # gpt-oss-20b's own range: weights above 1 too (Step 105)
+    try:
+        _experts(e=(193, 194)).interleave()
+        raise AssertionError("scales the kernels cannot hold were taken")
+    except ValueError:
+        pass
+
+
+def _expert_kernels(m):
     from engine.gpu_mxfp4 import interleave, run
-    m = _experts()
     xs = [torch.randn(T, 64, generator=torch.Generator().manual_seed(T)) for T in (1, 3, 33, 100)]
     want = [_exact(m, x) for x in xs]
     for dtype, bar in ((torch.float32, 1e-5),) + (((torch.bfloat16, 2e-2),) if GPU else ()):

@@ -58,6 +58,8 @@ class MxExperts:
     def interleave(self) -> "MxExperts":
         from .gpu_mxfp4 import interleave
         if not self.interleaved:
+            if max(int(self.gu_e.max()), int(self.down_e.max())) > 192:
+                raise ValueError("MXFP4 scales above 2^65: the GPU kernels cannot hold them")
             self.gu_q, self.gu_e = interleave(self.gu_q, self.gu_e)
             self.down_q, self.down_e = interleave(self.down_q, self.down_e)
             self.interleaved = True

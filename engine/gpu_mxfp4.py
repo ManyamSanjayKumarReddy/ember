@@ -14,8 +14,11 @@ Order of the weights on the GPU (`interleave`): slices of 32 output rows; in a s
 second of every row, and so on. The words a program reads next then lie next to each other, 128 bytes at a time; in the
 file's order each row's few bytes came from another place (Step 105).
 
-A code is unpacked through fp16: sign, two exponent bits and the fraction bit put at the matching places give the value times
-2^-14, 0.5 included (fp16 has numbers without a leading 1 down there, as MXFP4 has).
+A code is unpacked without any type conversion, which this GPU does at a quarter of its usual speed or less (Step 105): sign, two
+exponent bits and the fraction bit put at the matching places of an fp32 give the value times 2^-126, 0.5 included (fp32 has numbers
+without a leading 1 down there, as MXFP4 has). Times the power of two, the upper half of the result is the weight as bf16, exactly.
+2^126 times a power of two above 1 would not fit in an fp32, so the kernel's weights are 2^64 too small and its sums get that back at
+the end: exact for scale bytes from 65 to 192 (gpt-oss-20b has 115 to 136).
 
 Debug without a GPU: TRITON_INTERPRET=1 (set before importing).
 """
@@ -72,27 +75,29 @@ def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr
             ok = n_ok[:, None] & (kw < NW)[None, :]
             w = tl.load(w_rows + kw[None, :] * SLICE, mask=ok, other=0, eviction_policy="evict_first")
             e = tl.load(e_rows + (kw >> 2)[None, :] * SLICE, mask=ok, other=0, eviction_policy="evict_first").to(tl.int32)
-            s = ((e + 14) << 23).to(tl.float32, bitcast=True)          # 2^(e - 127), and 2^14 for the way through fp16
+            s = ((e + 62) << 23).to(tl.float32, bitcast=True)          # 2^(e - 127), 2^126 for the way through fp32, 2^-64
             if BM == 1:
                 dot = tl.zeros([BN, WORDS], tl.float32)
                 for i in tl.static_range(8):
-                    c = w >> (4 * i)
-                    v = (((c & 7) << 9) | ((c & 8) << 12)).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+                    c = w << (28 - 4 * i)
+                    v = ((c & -2147483648) | ((c >> 6) & 0x01C00000)).to(tl.float32, bitcast=True)
                     x = tl.load(x_ptr + src * K + (kw * 8 + i), mask=kw < NW, other=0.0).to(tl.float32)
                     dot += v * x[None, :]
                 acc1 += dot * s
             else:
-                c = w[:, :, None] >> (4 * tl.arange(0, 8))[None, None, :]
-                v = (((c & 7) << 9) | ((c & 8) << 12)).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+                c = w[:, :, None] << (28 - 4 * tl.arange(0, 8))[None, None, :]
+                v = ((c & -2147483648) | ((c >> 6) & 0x01C00000)).to(tl.float32, bitcast=True)
                 wd = tl.reshape(v * s[:, :, None], (BN, WORDS * 8))
                 kk = w0 * 8 + tl.arange(0, WORDS * 8)
                 x = tl.load(x_ptr + src[:, None] * K + kk[None, :], mask=m_ok[:, None] & (kk < K)[None, :], other=0.0)
                 if IEEE:
                     acc += tl.dot(x.to(tl.float32), tl.trans(wd), input_precision="ieee")
                 else:
-                    acc += tl.dot(x, tl.trans(wd.to(x.dtype)))
+                    wb = (wd.to(tl.int32, bitcast=True) >> 16).to(tl.int16).to(tl.bfloat16, bitcast=True)
+                    acc += tl.dot(x.to(tl.bfloat16), tl.trans(wb))
         if BM == 1:
             acc = tl.sum(acc1, axis=1)[None, :]
+        acc = acc * 18446744073709551616.0                          # 2^64
         acc += tl.load(b_ptr + expert * N + rn, mask=n_ok, other=0.0).to(tl.float32)[None, :]
         if BM == 1:
             dst = pair.to(tl.int64)
