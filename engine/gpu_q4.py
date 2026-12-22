@@ -192,7 +192,7 @@ class Q4Weight:
                 return "slices"
             if rows > 1024:
                 return "unpack"
-            cfg = 12 if q4_marlin.fits(12, K) else 14
+            cfg = 0 if q4_marlin.fits(0, K) else 5
             return cfg, q4_marlin.default_split(MB, N, K, cfg, sms)
         if choice is None:
             times = {}
@@ -202,6 +202,8 @@ class Q4Weight:
                 times["unpack"] = _time(lambda: F.linear(x, self._unpacked(), b))
             for cfg in range(len(q4_marlin.CONFIGS)):
                 if q4_marlin.block_rows(cfg) > max(32, 2 * MB) or not q4_marlin.fits(cfg, K):
+                    continue
+                if rows <= 16 and q4_marlin.folded(cfg):    # 2.7 times the rounding error (Step 100), and here no faster
                     continue
                 for split in sorted({1, q4_marlin.default_split(rows, N, K, cfg, sms)}):
                     times[f"c{cfg}s{split}"] = _time(lambda: q4_marlin.mm(x, self._marlin, N, b, cfg, split))
