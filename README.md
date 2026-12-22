@@ -4,7 +4,7 @@ An LLM inference engine built from scratch, for full control and for performance
 and llama.cpp. It also serves as a step-by-step record of how such an engine works. Its focus: fast decoding **on both CPU and GPU**, models
 that **sleep and wake in a fraction of a second** (on by default, can be switched off; conversations are kept in
 CPU RAM while asleep), and **several models sharing one GPU**. It serves models on the CPU or on an NVIDIA GPU with an
-OpenAI-compatible API. Sleep/wake and several models work on the GPU today; on the CPU they are next (Stage 10).
+OpenAI-compatible API. Sleep/wake and several models work on both.
 
 🎯 **[docs/VISION.md](docs/VISION.md)**: why Ember exists, how "faster" is measured, and the locked feature list
 and stage plan.
@@ -128,14 +128,18 @@ for chunk in client.chat.completions.create(
 
 Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 
-### Sleep and wake (GPU)
+### Sleep and wake
 
 After 300 s without requests the model leaves the GPU for RAM, cached conversations included; the next request wakes it.
+On a CPU it leaves RAM: its weights then lie in a temporary file (as large as the model, in `~/.cache/ember`, or wherever
+`EMBER_SLEEP_DIR` says; it disappears with the server), and conversations stay in RAM.
+When less than a tenth of the RAM is available (`--ram-reserve-mb`), sleeping models move to files on disk entirely
+(deep sleep), the longest unused first.
 `--sleep-after 60` changes the time, `--sleep-after off` switches it off. By hand:
 
 ```bash
 M=http://127.0.0.1:8000/v1/models/Qwen2.5-1.5B-Instruct
-curl -X POST $M/sleep           # also /wake, and /unload (gives all its memory back; the next request loads it again)
+curl -X POST $M/sleep           # ?deep=true: out of RAM too; also /wake, and /unload (gives all its memory back; the next request loads it again)
 curl -X POST $M/sleep_after -H 'content-type: application/json' -d '{"seconds": 60}'    # null: never
 curl http://127.0.0.1:8000/v1/models     # state, memory, last use
 curl http://127.0.0.1:8000/metrics       # Prometheus
@@ -143,7 +147,7 @@ curl http://127.0.0.1:8000/metrics       # Prometheus
 
 There is no access control: anyone who can reach the port can use these.
 
-### Several models on one GPU
+### Several models on one GPU (or CPU)
 
 Repeat `--model`; options after a comma count for that model alone. A request picks one in its `model` field.
 

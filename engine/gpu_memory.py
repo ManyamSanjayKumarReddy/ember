@@ -4,11 +4,13 @@ A CUDA graph replays kernels on the addresses it recorded. An `Arena` reserves a
 memory behind it: unmapping gives the memory back to the GPU (for another model), mapping again puts new memory at the
 same addresses. The contents are lost in between; whoever unmaps must be able to refill them.
 
-On a CPU an Arena is an ordinary buffer whose contents are overwritten when unmapped: enough to test the bookkeeping.
+On a CPU (Step 95) the same with ordinary RAM: unmapping gives the pages back to Linux, and the addresses stay. A file can
+stand behind them (`back_with`): then the contents come back by themselves when they are read.
 """
 from __future__ import annotations
 
 import ctypes as C
+import mmap
 
 import torch
 
@@ -80,7 +82,9 @@ class Arena:
             self.bytes = torch.empty(0, dtype=torch.uint8, device=self.device).set_(storage, 0, (self.capacity,), (1,))
         else:
             self.capacity = max(capacity, 1)
-            self.bytes = torch.empty(self.capacity, dtype=torch.uint8)
+            self._ram = mmap.mmap(-1, self.capacity, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x4000)    # NORESERVE
+            self.bytes = torch.frombuffer(self._ram, dtype=torch.uint8)
+            self.image = None
 
     @property
     def mapped_bytes(self) -> int:
@@ -105,6 +109,12 @@ class Arena:
         return out
 
     # ------------------------------------------------------------------ mapping
+    def back_with(self, image) -> None:
+        """CPU: from now on the file (host_memory.Image, holding exactly these bytes) stands behind the tensors."""
+        from .host_memory import map_over
+        map_over(self.bytes.data_ptr(), self.used, image)
+        self.image = image
+
     def _map_piece(self, off: int, n: int, access: bool = True):
         if self.device.type != "cuda":
             return None
@@ -150,13 +160,16 @@ class Arena:
             return
         self.mapped = False
         if self.device.type != "cuda":
-            self.bytes.fill_(0xFF)                      # as good as gone
+            self._ram.madvise(mmap.MADV_DONTNEED)       # reads as zeros from now on, or as the file
         self._unmap(keep)
 
     def map(self) -> None:
         """Memory behind every address that had some, contents undefined. GPUMemoryFull: nothing was mapped."""
         if self.mapped:
             return
+        if self.device.type != "cuda" and self.image is not None:
+            from .host_memory import read_ahead         # steps may start: they wait for the pages they need
+            read_ahead(self.bytes.data_ptr(), -(-self.used // mmap.PAGESIZE) * mmap.PAGESIZE)
         done = []
         try:
             for off, n, _ in self._pieces:

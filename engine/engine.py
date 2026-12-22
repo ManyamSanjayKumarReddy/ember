@@ -30,6 +30,7 @@ import torch
 
 from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
 from .batch_sampler import SeenTokens, _dev, sample
+from .host_memory import free_ram_mb
 from .model import BLOCK_SIZE, Transformer
 from .prefix_cache import PrefixCache
 from .sampler import Sampler, SamplingParams
@@ -142,12 +143,6 @@ PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 
 MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "2048") or 0)
 
 
-def free_ram_mb() -> int:
-    """RAM a process can still use without swapping."""
-    with open("/proc/meminfo") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable")) // 1024
-
-
 def _common_prefix(a: list[int], b: list[int]) -> int:
     """Length of the common prefix of two token lists (binary search on slice equality, which runs in C)."""
     lo, hi = 0, min(len(a), len(b))
@@ -213,7 +208,8 @@ class Engine:
                  sleepable: bool = False, kv_ram_mb: int | None = None):
         """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request).
         kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default if
-        sleepable: a quarter of the free RAM, at most 4096; else 0: they are forgotten)."""
+        sleepable: a quarter of the free RAM, at most 4096, on a CPU at most prefix_cache_mb; else 0: they are
+        forgotten)."""
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -238,7 +234,8 @@ class Engine:
         # Keeps KV caches of finished requests so a prompt that starts the same
         # way (e.g. the next chat turn) skips recomputing that part. 0 = off.
         if kv_ram_mb is None:
-            kv_ram_mb = min(4096, free_ram_mb() // 4) if sleepable else 0
+            kv_ram_mb = min(4096 if self.model.device.type == "cuda" else prefix_cache_mb, free_ram_mb() // 4) \
+                if sleepable else 0
         self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024, kv_ram_mb * 1024 * 1024)
 
         stop_ids = set(self.cfg.eos_token_ids)
@@ -316,6 +313,30 @@ class Engine:
             self.prefix_cache.release(seq.cache, seq.cached_tokens())
             seq.cache, seq.computed, seq.fill = None, 0, len(seq.history)
         self.waiting = paused + self.waiting
+
+    def deepen(self) -> None:
+        """Asleep, and out of RAM as well (Step 95): weights and conversations go to files. OSError: the disk is full;
+        the model sleeps on as it was."""
+        if not self.asleep:
+            raise RuntimeError("only a sleeping model can go into deep sleep")
+        store = self.prefix_cache.store
+        if store is not None:
+            store.to_file()
+        self.model.sleeper.deepen()
+        if self.model.device.type == "cuda":
+            torch._C._host_emptyCache()                 # PyTorch would keep the pinned RAM
+
+    def to_ram(self) -> None:
+        """After a deep sleep, awake again on a GPU: pin RAM for the next sleep."""
+        if self.model.sleeper.host is None:
+            self.model.sleeper.pin()
+        if self.prefix_cache.store is not None:
+            self.prefix_cache.store.to_ram()
+
+    def sleep_ram_bytes(self) -> int:
+        """RAM held only for sleeping: the copy of the weights and the conversations that left the device."""
+        s, store = self.model.sleeper, self.prefix_cache.store
+        return (s.host.nbytes if s is not None and s.host is not None else 0) + (store.ram_bytes() if store else 0)
 
     def wake(self) -> float:
         return self.model.sleeper.wake() if self.asleep else 0.0

@@ -1,7 +1,6 @@
 """Step 91: a model leaves the device and comes back at the same addresses.
 
-On the laptop the arenas are ordinary memory that "sleep" fills with garbage (NaNs in float32), so an answer that is the
-same after waking shows every weight was restored. On a GPU the memory is really given back, and the CUDA graphs recorded
+On the laptop the weights' RAM is given back while asleep and a file stands behind the same addresses (Step 95). On a GPU the memory is really given back, and the CUDA graphs recorded
 before sleeping are replayed after it.
 
 Run:  python tests/test_sleep.py
@@ -37,6 +36,19 @@ def _run(e, prompts):
     while not all(s.done for s in seqs):
         e.step()
     return [list(s.history) for s in seqs]
+
+
+def _in_ram(arena):
+    """CPU: bytes of the arena this process has in RAM."""
+    at, total, on = arena.bytes.data_ptr(), 0, False
+    for line in open("/proc/self/smaps"):
+        x = line.split()
+        if "-" in x[0] and not x[0].endswith(":"):
+            a, b = (int(v, 16) for v in x[0].split("-"))
+            on = a < at + arena.capacity and b > at
+        elif on and x[0] == "Rss:":
+            total += int(x[1]) * 1024
+    return total
 
 
 def test_arena():
@@ -79,7 +91,7 @@ def test_same_text_after_waking():
         e.sleep()
         assert e.asleep and not e.step()                       # nothing to do: stays asleep
         if DEV == "cpu":
-            assert e.model.embed.isnan().all()                 # really gone
+            assert _in_ram(e.model.sleeper.base) == 0          # really gone
         assert _run(e, prompts) == want                        # the request itself wakes it
         assert not e.asleep
         assert torch.equal(e.model.sleeper.base.bytes[:e.model.sleeper.base.used].cpu(), before)
@@ -118,6 +130,97 @@ def test_q4_layouts_rebuilt():
     s.wake()
     assert torch.equal(s.derived.bytes[:s.derived.used].cpu(), want)
     print(f"  tinygemm / CUDA-kernel layouts rebuilt: {n}")
+
+
+def _bytes(e):
+    b = e.model.sleeper.base
+    return b.bytes[:b.used].cpu().clone()
+
+
+def test_deep_sleep():
+    """Weights and conversations go through files; every kind of weight; then a failing disk."""
+    if not PATH.exists():
+        return
+    from engine import host_memory
+    kinds = [(PATH, "none")]
+    if DEV == "cpu":
+        gguf = ROOT / "models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        kinds += [(PATH, "int8")] + ([(gguf, "auto")] if gguf.exists() else [])
+    long = list(range(100, 400))
+    for path, quant in kinds:
+        plain = Engine(path, device=DEV, quant=quant, max_batch=4, kv_cache_mb=128)
+        first = _run(plain, [long])
+        del plain
+        e = Engine(path, device=DEV, quant=quant, max_batch=4, kv_cache_mb=128, sleepable=True, kv_ram_mb=128)
+        assert _run(e, [long]) == first                        # moving the weights changed nothing
+        want, before, store = _run(e, [long]), _bytes(e), e.prefix_cache.store
+        for i in range(3):
+            e.sleep()
+            e.deepen()
+            assert e.sleep_ram_bytes() == 0 and e.model.sleeper.deep
+            if DEV == "cpu":
+                assert _in_ram(e.model.sleeper.base) == 0
+            s = e.new_sequence(long, SamplingParams(**GREEDY))
+            e.submit(s)
+            while not s.done:
+                e.step()
+            assert [list(s.history)] == want, (quant, i)
+            assert s.stats.cached_tokens == len(long) - 1      # the conversation came back from its file
+            assert torch.equal(_bytes(e), before)
+            if i == 1 and DEV == "cuda":
+                e.to_ram()
+                assert e.sleep_ram_bytes() > 0
+        print(f"  {path.name} {quant}: {len(before) / 2**20:.0f} MB, same text and bytes")
+    if DEV == "cuda":
+        e.to_ram()                                             # so that the next deep sleep needs disk space again
+        e.model.sleeper.image = None
+    else:
+        store.to_ram()
+    e.sleep()
+    real, host_memory.DISK_RESERVE = host_memory.DISK_RESERVE, 2**60
+    try:
+        e.deepen()
+        raise AssertionError("slept on a full disk")
+    except OSError:
+        pass
+    finally:
+        host_memory.DISK_RESERVE = real
+    assert _run(e, [long]) == want                             # sleeps on as before, and wakes
+    if DEV == "cpu":                                           # the first sleep needs the disk already
+        e = _engine()
+        host_memory.DISK_RESERVE = 2**60
+        try:
+            e.sleep()
+            raise AssertionError("slept on a full disk")
+        except OSError:
+            assert not e.asleep
+        finally:
+            host_memory.DISK_RESERVE = real
+        _run(e, [long])
+
+
+def test_failed_read_leaves_it_asleep():
+    if DEV != "cuda" or not PATH.exists():
+        print("  skipped: needs a GPU")
+        return
+    e = _engine()
+    want = _run(e, [[10, 11, 12]])
+    e.sleep()
+    e.deepen()
+    image, real = e.model.sleeper.image, e.model.sleeper.image.read
+
+    def broken(offset, t):
+        if offset > 2**26:
+            raise OSError("read error")
+        real(offset, t)
+    image.read = broken
+    try:
+        e.wake()
+        raise AssertionError("woke from a broken file")
+    except OSError:
+        assert e.asleep
+    image.read = real
+    assert _run(e, [[10, 11, 12]]) == want
 
 
 if __name__ == "__main__":

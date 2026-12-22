@@ -176,6 +176,12 @@ class Scheduler:
                     print(f"[ember] could not put {host.name} to sleep: {e}", file=sys.stderr, flush=True)
                     host.touch()                     # try again in a while
 
+    def _check_ram(self) -> None:
+        try:
+            self.pool.check_ram()
+        except Exception as e:
+            print(f"[ember] making room in RAM failed: {e}", file=sys.stderr, flush=True)
+
     def _drop_cancelled(self) -> None:
         """Clients that went away."""
         for host in self.pool.hosts.values():
@@ -199,11 +205,12 @@ class Scheduler:
         while True:
             n_new = 0
             if pool.next_to_step() is None and not pool.waiting():      # nothing to do: wait for a request
-                left = [t for t in (h.idle_left() for h in pool.hosts.values()) if t is not None]
+                left = [t for t in [h.idle_left() for h in pool.hosts.values()] + [pool.check_in()] if t is not None]
                 try:
                     item = self.queue.get(timeout=min(left, default=None))
                 except queue.Empty:
                     self._idle_sleep()
+                    self._check_ram()
                     continue
                 self._handle(item)
                 del item
@@ -218,6 +225,7 @@ class Scheduler:
                 print(f"[arrive] {time.perf_counter():.4f} {n_new}", file=sys.stderr, flush=True)
             self._drop_cancelled()
             self._idle_sleep()
+            self._check_ram()
             for i, host in enumerate(pool.waiting()):       # the longest waiting may make others leave
                 try:
                     if pool.activate(host, evict=i == 0):
@@ -307,14 +315,15 @@ class SleepAfterBody(BaseModel):
 
 
 def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None = None,
-               sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0) -> FastAPI:
+               sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0,
+               ram_reserve: int | None = None) -> FastAPI:
     """models: one engine (defaults, sleep_after, load: see lifecycle.ModelHost), or several models' hosts (Step 94;
-    limit_bytes, turn: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
+    limit_bytes, turn, ram_reserve: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
     not free it."""
     app = FastAPI(title="ember")
     hosts = models if isinstance(models, list) else [ModelHost(models, sleep_after, load, defaults)]
     del models
-    pool = app.state.pool = ModelPool(hosts, limit_bytes, turn)
+    pool = app.state.pool = ModelPool(hosts, limit_bytes, turn, ram_reserve)
     app.state.host = hosts[0]
     sched = Scheduler(pool)
 
@@ -382,7 +391,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                     parts.append(c.text)
                     last = c
             except GPUMemoryFull as e:
-                raise HTTPException(503, f"No room on the GPU to wake {name}: {e}")
+                raise HTTPException(503, f"No room to wake {name}: {e}")
             text = "".join(parts)
             choice = ({"index": 0, "message": {"role": "assistant", "content": text},
                        "finish_reason": last.finish_reason} if is_chat else
@@ -413,7 +422,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             try:
                 head = await anext(source)
             except GPUMemoryFull as e:
-                raise HTTPException(503, f"No room on the GPU to wake {name}: {e}")
+                raise HTTPException(503, f"No room to wake {name}: {e}")
             except asyncio.CancelledError:
                 req.cancelled = True
                 raise
@@ -487,8 +496,21 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         return {"id": host.name, **host.info(), "ms": round((time.perf_counter() - t0) * 1e3, 1)}
 
     @app.post("/v1/models/{model_id:path}/sleep")
-    async def sleep(model_id: str):
-        return await control(model_id, lambda host: host.sleep())
+    async def sleep(model_id: str, deep: bool = False):
+        """deep: out of RAM too (Step 95). Returns when it is done; other models go on meanwhile."""
+        def fn(host):
+            host.sleep()
+            if deep:
+                host.start_deepening("request")
+        done = await control(model_id, fn)
+        if not deep:
+            return done
+        host, t0 = pool.hosts[model_id], time.perf_counter()
+        while host.deepening():
+            await asyncio.sleep(0.01)
+        if host.deep_error is not None and host.state == "asleep" and not host.deep:
+            raise HTTPException(507, f"{host.name} sleeps, but stays in RAM: {host.deep_error}")
+        return {**done, **host.info(), "ms": round(done["ms"] + (time.perf_counter() - t0) * 1e3, 1)}
 
     @app.post("/v1/models/{model_id:path}/wake")
     async def wake(model_id: str):
@@ -506,7 +528,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
     async def set_sleep_after(model_id: str, body: SleepAfterBody):
         def change(host):
             if body.seconds is not None and not host.can_sleep:
-                raise Refused(f"{host.name} cannot sleep: the server runs with sleep off, or on a CPU")
+                raise Refused(f"{host.name} cannot sleep: the server runs with sleep off")
             host.sleep_after = body.seconds
         return await control(model_id, change)
 
@@ -532,9 +554,10 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             ("step_seconds_total", "counter", "Time spent on this model's steps", host.gpu_time),
             ("model_state", "gauge", "1 for the state the model is in",
              {("state", s): int(s == info["state"]) for s in ("active", "waking", "asleep", "loading", "unloaded")}),
+            ("model_deep_sleep", "gauge", "1 while the model is in deep sleep (on disk)", int(info["deep"])),
             ("model_last_used_timestamp_seconds", "gauge", "When the model last worked", info["last_used"]),
             ("model_device_bytes", "gauge", "Weights and KV pool on the device", info["device_mb"] * 2**20),
-            ("model_pinned_ram_bytes", "gauge", "RAM held for sleeping", info["pinned_ram_mb"] * 2**20)]
+            ("model_sleep_ram_bytes", "gauge", "RAM held for sleeping", info["sleep_ram_mb"] * 2**20)]
         if engine is not None:
             kv, store = engine.model.kv_pool(), engine.prefix_cache.store
             rows += [("kv_blocks", "gauge", "Blocks in the KV pool", kv.n_blocks),

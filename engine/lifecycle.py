@@ -2,12 +2,15 @@
 
     active    weights and KV cache on the device
     asleep    weights and cached conversations in pinned RAM; a wake copies the weights back (Steps 91-92)
+              deep sleep (Step 95, `deep`): they are in files instead
     unloaded  nothing in memory; the next request loads the model from its files
 `waking` and `loading` are shown on the way. Only the thread that owns the engine calls the methods that change the state.
 """
 from __future__ import annotations
 
 import gc
+import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +18,7 @@ from dataclasses import dataclass
 import torch
 
 from .engine import Engine
+from .host_memory import trim
 from .metrics import Metrics
 from .model import release_graph_memory
 from .sampler import SamplingParams
@@ -26,7 +30,7 @@ class Refused(RuntimeError):
 
 @dataclass
 class Wake:
-    found: str                      # the state before: asleep or unloaded
+    found: str                      # the state before: asleep, deep (sleep) or unloaded
     ready: float = 0.0              # perf_counter() when the engine could take work
     seconds: float | None = None    # until the weights were on the device; known once the GPU got there
 
@@ -52,6 +56,9 @@ class ModelHost:
         self.last_used = time.time()
         self.idle_since = time.perf_counter()
         self.last_wake: Wake | None = None
+        self._deepening: threading.Thread | None = None
+        self.deep_error: Exception | None = None    # why the last deep sleep failed
+        self.deep_retry = 0.0                       # perf_counter() before which the pool does not try again
         self.metrics = Metrics()
 
     # ------------------------------------------------------------------ changing state (worker thread)
@@ -68,7 +75,9 @@ class ModelHost:
         """Wake or load the model if it isn't active. If that fails, its state stays what it was."""
         if self.state == "active":
             return self.engine
-        w, t0 = Wake(self.state), time.perf_counter()
+        self.finish_deepening()
+        before, t0 = self.state, time.perf_counter()
+        w = Wake("deep" if self.deep else before)
         try:
             if self.state == "asleep":
                 self.state = "waking"
@@ -79,7 +88,7 @@ class ModelHost:
                 w.seconds = time.perf_counter() - t0
                 self.metrics.load.observe(w.seconds)
         except BaseException:
-            self.state = w.found
+            self.state = before
             raise
         w.ready = time.perf_counter()
         self.last_wake, self.state = w, "active"
@@ -101,7 +110,7 @@ class ModelHost:
         if self.state == "asleep":
             return
         if not self.can_sleep:
-            raise Refused(f"{self.name} cannot sleep: the server runs with sleep off, or on a CPU")
+            raise Refused(f"{self.name} cannot sleep: the server runs with sleep off")
         if self.state != "active":
             raise Refused(f"{self.name} is {self.state}")
         if self.busy() and not pause:
@@ -115,6 +124,43 @@ class ModelHost:
         self.state = "asleep"
         self.metrics.sleeps[reason] += 1
 
+    # Deep sleep (Step 95). Writing the files takes seconds, so a thread does it while other models go on; nobody else
+    # touches a sleeping engine, and whoever wants this one waits for the thread first.
+    @property
+    def deep(self) -> bool:
+        e = self.engine
+        return self.state == "asleep" and e is not None and e.model.sleeper.deep
+
+    def start_deepening(self, reason: str = "ram") -> None:
+        if self.state != "asleep":
+            raise Refused(f"{self.name} is {self.state}")
+        if self.busy():
+            raise Refused(f"{self.name} has requests waiting")
+        if self.deep or self.deepening():
+            return
+        self.finish_deepening()
+        self.deep_error = None
+
+        def run(engine=self.engine):
+            try:
+                engine.deepen()
+                self.deep_error = None
+                self.metrics.sleeps["deep_" + reason] += 1
+            except Exception as e:
+                self.deep_error, self.deep_retry = e, time.perf_counter() + 60
+                print(f"[ember] {self.name} stays in RAM: {e}", file=sys.stderr, flush=True)
+        self._deepening = threading.Thread(target=run, daemon=True, name="deepen")
+        self._deepening.start()
+
+    def deepening(self) -> bool:
+        return self._deepening is not None and self._deepening.is_alive()
+
+    def finish_deepening(self) -> None:
+        t = self._deepening
+        if t is not None:
+            t.join()
+            self._deepening = None
+
     def unload(self) -> None:
         """Forget everything, cached conversations too, and give all memory back."""
         if self.state == "unloaded":
@@ -123,13 +169,15 @@ class ModelHost:
             raise Refused(f"{self.name} cannot be unloaded: this server could not load it again")
         if self.busy():
             raise Refused(f"{self.name} is answering requests")
+        self.finish_deepening()
         self.settle(wait=True)
-        if self.can_sleep:
+        if self.can_sleep and self.cuda:
             self.engine.prefix_cache.clear()
             self.engine.sleep()                 # its arenas give their memory back
         self.engine, self.state = None, "unloaded"
         gc.unfreeze()                           # Engine.warmup hid the engine from the garbage collector
         gc.collect()
+        trim()
         if self.cuda:
             release_graph_memory()
             torch.cuda.empty_cache()
@@ -146,6 +194,8 @@ class ModelHost:
 
     def _size(self) -> int:
         e = self.engine
+        if not self.cuda:                       # the KV pool takes RAM only as it fills
+            return e.model.weight_bytes()
         if e.model.sleeper is not None:
             return e.model.sleeper.device_bytes()
         pool = e.model.kv_pool()
@@ -162,11 +212,8 @@ class ModelHost:
     # ------------------------------------------------------------------ reading it (any thread)
     def info(self) -> dict:
         e = self.engine
-        in_ram = 0
-        if e is not None and e.model.sleeper is not None:
-            store = e.prefix_cache.store
-            in_ram = e.model.sleeper.host.nbytes + (store.host.n_blocks * store.host.block_bytes() if store else 0)
+        in_ram = e.sleep_ram_bytes() if e is not None else 0
         w = self.last_wake
-        return {"state": self.state, "sleep_after": self.sleep_after, "last_used": round(self.last_used, 3),
-                "device_mb": round(self.device_bytes() / 2**20), "pinned_ram_mb": round(in_ram / 2**20),
+        return {"state": self.state, "deep": self.deep, "sleep_after": self.sleep_after, "last_used": round(self.last_used, 3),
+                "device_mb": round(self.device_bytes() / 2**20), "sleep_ram_mb": round(in_ram / 2**20),
                 "last_wake_ms": round(w.seconds * 1e3, 1) if w and w.seconds is not None else None}

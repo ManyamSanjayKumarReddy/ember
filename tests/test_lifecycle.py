@@ -65,7 +65,7 @@ def test_sleeps_by_itself_and_wakes():
     for _ in range(3):
         c.get("/health")                                    # looking at it does not keep it awake
         s = _until_asleep(c)
-        assert s["state"] == "asleep" and s["device_mb"] == 0 and s["pinned_ram_mb"] > 0, s
+        assert s["state"] == "asleep" and s["device_mb"] == 0 and s["sleep_ram_mb"] > 0, s
         r = _ask(c)
         assert r.headers["x-ember-found"] == "asleep" and float(r.headers["x-ember-wake-ms"]) > 0
         body = r.json()
@@ -110,6 +110,39 @@ def test_api():
     assert out[0].json()["usage"]["completion_tokens"] == 300
 
 
+def test_deep_sleep_by_api_and_when_ram_is_short():
+    from engine import pool as pool_module
+    app = create_app(_engine(), SamplingParams(temperature=0), None, ram_reserve=100)
+    c, pool, url = TestClient(app), app.state.pool, "/v1/models/SmolLM2-135M-Instruct/"
+    _ask(c)
+    text = _ask(c).json()["choices"][0]["text"]
+    s = c.post(url + "sleep?deep=true").json()
+    assert s["state"] == "asleep" and s["deep"] and s["sleep_ram_mb"] == 0, s
+    r = _ask(c)
+    assert r.headers["x-ember-found"] == "deep" and r.json()["choices"][0]["text"] == text
+    assert r.json()["usage"]["prompt_tokens_details"]["cached_tokens"] == r.json()["usage"]["prompt_tokens"] - 1
+    assert not _state(c)["deep"]
+    if DEV == "cuda":                                               # else the next sleep is deep at once
+        app.state.host.engine.to_ram()
+    real, pool_module.ram = pool_module.ram, lambda: (50, 1000)     # RAM is short
+    try:
+        c.post(url + "sleep")
+        t0 = time.time()
+        while not _state(c)["deep"] and time.time() - t0 < 20:
+            time.sleep(0.05)
+        assert _state(c)["deep"]
+    finally:
+        pool_module.ram = real
+    assert _ask(c).json()["choices"][0]["text"] == text
+    assert _metric(c, 'ember_sleeps_total{model="SmolLM2-135M-Instruct",cause="deep_ram"}') == 1
+    if DEV == "cpu":                                                # awake and idle: it sleeps
+        pool_module.ram = lambda: (50, 1000)
+        try:
+            assert _until_asleep(c, 20)["state"] == "asleep"
+        finally:
+            pool_module.ram = real
+
+
 def test_unload_and_load_again():
     import weakref
     app = create_app(_engine(), SamplingParams(temperature=0), None, load=_engine)
@@ -117,7 +150,7 @@ def test_unload_and_load_again():
     text = _ask(c).json()["choices"][0]["text"]
     ref = weakref.ref(host.engine)
     s = c.post("/v1/models/SmolLM2-135M-Instruct/unload").json()
-    assert s["state"] == "unloaded" and s["device_mb"] == s["pinned_ram_mb"] == 0
+    assert s["state"] == "unloaded" and s["device_mb"] == s["sleep_ram_mb"] == 0
     assert ref() is None, "something still holds the engine"
     assert c.get("/health").json()["state"] == "unloaded" and c.get("/metrics").status_code == 200
     r = _ask(c)

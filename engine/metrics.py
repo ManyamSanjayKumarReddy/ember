@@ -26,7 +26,8 @@ class Metrics:
         self.cold_ttft = Histogram()            # the same for requests that found the model asleep or unloaded
         self.wake = Histogram()                 # until the weights are on the GPU
         self.load = Histogram()
-        self.sleeps = {"idle": 0, "request": 0, "room": 0}     # room: another model needed its place
+        self.sleeps = {"idle": 0, "request": 0, "room": 0,     # room: another model needed its place
+                       "ram": 0, "deep_ram": 0, "deep_request": 0}      # RAM was short; deep_...: went into deep sleep
         self.pauses = 0
 
 

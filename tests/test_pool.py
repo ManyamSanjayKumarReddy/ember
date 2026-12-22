@@ -42,7 +42,7 @@ def _app(fit, turn=2.0, names=NAMES, load=None):
         c, pool = _open.pop()
         c.__exit__(None, None, None)
         for h in pool.hosts.values():
-            h.engine = None
+            h.engine, h.state = None, "unloaded"
         gc.unfreeze()
         gc.collect()
     hosts = []

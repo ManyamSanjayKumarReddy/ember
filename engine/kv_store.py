@@ -6,6 +6,9 @@ bookkeeping whose blocks lie in pinned RAM:
 - `restore`: the blocks of one prompt that are only here are copied back and registered in the GPU pool again.
 Saves run on their own GPU stream, beside the steps (Step 93b): they start when the steps launched so far are done, and
 the GPU pool reuses a block only when its copy is. Restores run in order with the steps that read them.
+
+Deep sleep (Step 95): `to_file` moves the blocks into a file that is mapped in their place. Everything else works as
+before, more slowly; `to_ram` takes them back.
 """
 from __future__ import annotations
 
@@ -38,12 +41,70 @@ class KVStore:
         self.host = BlockPool(SimpleNamespace(n_layers=layers, n_kv_heads=heads, head_dim=dim),
                               max(1, max_bytes // pool.block_bytes()), pool.k.dtype,
                               arena=_Pinned(pool.k.device.type == "cuda"))
-        # (GPU, RAM) for keys and values, as 8-byte numbers: packing moves whole words
-        self.sides = [(a.view(torch.int64), b.view(torch.int64)) for a, b in
-                      ((pool.k, self.host.k), (pool.v, self.host.v))]
+        self.image = None                               # the file behind the blocks, in deep sleep and after it
+        self._set_sides()
         self.stream = torch.cuda.Stream(pool.k.device) if pool.k.device.type == "cuda" else None
         self.last_save = None                           # the event after the newest save
         self.saved = self.restored = 0                  # blocks copied, for metrics and tests
+
+    def _set_sides(self) -> None:
+        # (GPU, RAM) for keys and values, as 8-byte numbers: packing moves whole words
+        self.sides = [(a.view(torch.int64), b.view(torch.int64)) for a, b in
+                      ((self.pool.k, self.host.k), (self.pool.v, self.host.v))]
+
+    # ------------------------------------------------------------------ RAM <-> file (Step 95)
+    def ram_bytes(self) -> int:
+        """RAM it holds: all that was pinned, or on a CPU what has been used."""
+        if self.image is not None:
+            return 0
+        return self.nbytes() if self.stream is None else self.host.n_blocks * self.host.block_bytes()
+
+    def _move(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        self.host.k, self.host.v = k, v
+        self._set_sides()
+
+    def _slots(self):
+        """(first, count) of the stretches of used slots."""
+        used = sorted(self.host.meta)
+        return ((s, n) for s, _, n in _runs(used, used))
+
+    def to_file(self) -> None:
+        """While the model sleeps. OSError: no room on the disk; nothing changed."""
+        from .host_memory import Image
+        h = self.host
+        if self.image is None:
+            image = Image(h.k.nbytes + h.v.nbytes, will_write=self.nbytes())
+            for (_, ram), base in zip(self.sides, (0, h.k.nbytes)):
+                for s, n in self._slots():
+                    image.write(base + s * ram[0].nbytes, ram[s:s + n])
+            both, nk, shape, dtype = image.mapped(), h.k.nbytes, h.k.shape, h.k.dtype
+            self._move(both[:nk].view(dtype).view(shape), both[nk:].view(dtype).view(shape))
+            self.image = image
+        self.image.leave_ram()
+
+    @torch.inference_mode()
+    def to_ram(self) -> None:
+        h = self.host
+        if self.image is None:
+            return
+        if self.stream is not None:
+            torch.cuda.synchronize(self.pool.k.device)
+        arena = _Pinned(self.stream is not None)
+        k, v = arena.empty(h.k.shape, h.k.dtype), arena.empty(h.v.shape, h.v.dtype)
+        for s, n in self._slots():
+            k[s:s + n], v[s:s + n] = h.k[s:s + n], h.v[s:s + n]
+        self._move(k, v)
+        self.image = None
+
+    def _disk_room(self, slots: list[int]) -> bool:
+        """With a file behind the blocks: is there disk space for these?"""
+        try:
+            for s, _, n in _runs(slots, slots):
+                for (_, ram), base in zip(self.sides, (0, self.host.k.nbytes)):
+                    self.image.reserve(base + s * ram[0].nbytes, n * ram[0].nbytes)
+            return True
+        except OSError:
+            return False
 
     def n_cached(self) -> int:
         return len(self.host.meta)
@@ -84,6 +145,10 @@ class KVStore:
                 slots.append(h.alloc())
         except PoolFull:                                # the other slots are being restored right now: let these go
             new = new[:len(slots)]
+        if self.image is not None and not self._disk_room(sorted(slots)):
+            for s in slots:
+                h.release(s)
+            return None                                 # as without a store: these are forgotten
         if not new:
             return None
         slot_of = dict(zip(sorted(new), sorted(slots)))         # neighbours stay neighbours: fewer, larger copies

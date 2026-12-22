@@ -227,17 +227,19 @@ def cmd_serve(args):
     from .server import create_app
     models, hosts = per_model(args, args.parser), []
     for a in models:
-        # Step 93: on a GPU a model sleeps when idle, unless --sleep-after off. Not yet: a CPU (Step 95), a draft model.
-        can = a.device.startswith("cuda") and a.draft in (None, "ngram")
+        # Step 93, on a CPU since Step 95: a model sleeps when idle, unless --sleep-after off. Not yet: a draft model.
+        can = a.draft in (None, "ngram")
         if a.sleep_after == -1.0:
             a.sleep_after = 300.0 if can else None
         if a.sleep_after is not None and not can:
-            sys.exit("--sleep-after needs --device cuda and no draft model; use --sleep-after off")
+            sys.exit("--sleep-after does not work with a draft model yet; use --sleep-after off")
     share = [a for a in models if a.sleep_after is not None and a.kv_ram_mb is None]
     if len(share) > 1:                           # Step 94: one budget of RAM for conversations
         from .engine import free_ram_mb
         for a in share:
             a.kv_ram_mb = min(4096, free_ram_mb() // 4) // len(share)
+            if a.device == "cpu":
+                a.kv_ram_mb = min(a.kv_ram_mb, a.prefix_cache_mb)
     for i, a in enumerate(models):
         after = a.sleep_after
 
@@ -250,7 +252,7 @@ def cmd_serve(args):
         eng, params = load()
         host = ModelHost(eng, after, lambda load=load: load()[0], params)
         del eng                                  # the host holds it alone, so /unload can free it
-        if i + 1 < len(models) and host.can_sleep:
+        if i + 1 < len(models) and host.can_sleep and host.cuda:
             host.sleep()                         # room for loading the next one
         hosts.append(host)
         print(f"{host.name}: " + (f"sleeps after {after:g} s without requests (--sleep-after off: never)"
@@ -259,7 +261,8 @@ def cmd_serve(args):
           file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
         _sync_debug()
-    app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn)
+    app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
+                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
@@ -360,14 +363,18 @@ def main(argv=None):
     p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
                    help="run every step shape once before serving (default: on for cuda)")
     p.add_argument("--sleep-after", type=_sleep_after, default=-1.0,
-                   help="seconds without requests before the model leaves the GPU for RAM; the next request wakes it. "
-                        "off = never, and no RAM is set aside (default: 300 on cuda, off on cpu)")
+                   help="seconds without requests before the model leaves the GPU for RAM (on a CPU: RAM for a file); "
+                        "the next request wakes it. off = never, and nothing is set aside (default: 300)")
     p.add_argument("--kv-ram-mb", type=int, default=None,
                    help="RAM for cached conversations that leave the GPU (default: up to 4096 if the model can sleep, "
+                        "on cpu up to --prefix-cache-mb, "
                         "else 0)")
     p.add_argument("--gpu-mb", type=int, default=None,
                    help="with several models: what the weights and KV pools of those awake at once may take "
                         "(default: all that is free)")
+    p.add_argument("--ram-reserve-mb", type=int, default=None,
+                   help="when less RAM than this is available, sleeping models move to files on disk, the longest "
+                        "unused first (default: a tenth of the RAM; 0 = never)")
     p.add_argument("--turn", type=float, default=2.0,
                    help="with several busy models that do not fit together: seconds each holds the GPU while another "
                         "waits")
