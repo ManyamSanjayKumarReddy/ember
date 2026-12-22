@@ -12,6 +12,7 @@ Shape names used in comments:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import time
@@ -106,6 +107,7 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 # tokens 1..499 again. With it, each new token costs one "row" of work.
 # ----------------------------------------------------------------------------
 BLOCK_SIZE = 16   # positions per KV block (Step 53; vLLM's default too)
+EVICT_BATCH = 16  # cached blocks copied to RAM together when the pool needs one (Step 92)
 
 
 def block_digest(parent: bytes, tokens) -> bytes:
@@ -130,7 +132,8 @@ class BlockPool:
 
     def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype,
                  device: torch.device | str = "cpu", arena=None):
-        """arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep)."""
+        """arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep),
+        or pinned RAM (engine/kv_store.py)."""
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
         shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
@@ -138,6 +141,7 @@ class BlockPool:
         empty = arena.empty if arena is not None else lambda s, d: torch.empty(s, dtype=d, device=device)
         self.k = empty(shape, dtype)
         self.v = empty(shape, dtype)
+        self.spill = None       # Step 92: called with the cached blocks about to be evicted (KVStore.save)
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
@@ -164,7 +168,7 @@ class BlockPool:
 
     def alloc(self) -> int:
         if not self.free and self.idle:
-            self.unregister(next(iter(self.idle)))      # the oldest unused cached block
+            self._evict(EVICT_BATCH if self.spill else 1)       # the oldest unused cached blocks
         if not self.free:
             raise PoolFull(f"KV cache pool full ({self.n_blocks} blocks of {BLOCK_SIZE} positions, "
                            f"{self.n_blocks * self.block_bytes() / 2**20:.0f} MB); raise --kv-cache-mb")
@@ -243,8 +247,15 @@ class BlockPool:
 
     def trim_idle(self, max_blocks: int) -> None:
         """Forget the oldest unused cached blocks beyond max_blocks."""
-        while len(self.idle) > max_blocks:
-            self.unregister(next(iter(self.idle)))
+        self._evict(len(self.idle) - max_blocks)
+
+    def _evict(self, n: int) -> None:
+        """Forget the n oldest unused cached blocks (Step 92: `spill` may copy them away first)."""
+        old = list(itertools.islice(self.idle, max(0, n)))
+        if old and self.spill:
+            self.spill(old)
+        for b in old:
+            self.unregister(b)
 
 
 class KVCache:
@@ -269,8 +280,9 @@ class KVCache:
         self.free()
 
     def free(self) -> None:
-        """Give every block back to the pool (cached ones stay findable until reused)."""
-        for b in getattr(self, "blocks", ()):
+        """Give every block back to the pool (cached ones stay findable until reused). Last block first (Step 92): the
+        pool evicts the oldest first, and without its first block a conversation's others cannot be found."""
+        for b in reversed(getattr(self, "blocks", ())):
             self.pool.release(b)
         self.blocks = []
         self._table = None

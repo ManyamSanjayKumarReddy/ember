@@ -22,10 +22,17 @@ from .model import BLOCK_SIZE, KVCache, Transformer
 
 
 class PrefixCache:
-    def __init__(self, model: Transformer, max_bytes: int):
+    def __init__(self, model: Transformer, max_bytes: int, ram_bytes: int = 0):
+        """ram_bytes (Step 92): cached blocks that leave the pool go to RAM, up to this much, and come back when a
+        prompt needs them. 0: they are forgotten."""
         self.model = model
         self.max_bytes = max_bytes            # cap on cached blocks that nobody is using
         self.hits = self.lookups = 0
+        self.store = None
+        if ram_bytes > 0 and max_bytes > 0:
+            from .kv_store import KVStore
+            self.store = KVStore(self.pool, ram_bytes)
+            self.pool.spill = self.store.save
         self.last_tokens: list[int] = []      # tokens of the most recent release (for tests/debugging)
 
     @property
@@ -51,6 +58,8 @@ class PrefixCache:
         if not self.enabled:
             return cache, 0
         self.lookups += 1
+        if self.store is not None:
+            self.store.restore(prompt)
         blocks, n, digests = self.pool.match(prompt)
         # Sampling needs logits for the last prompt token, and logits aren't cached, so that
         # token is always recomputed (into a copy of its block, if that block is cached).
@@ -100,6 +109,17 @@ class PrefixCache:
 
     def clear(self) -> None:
         """Forget every cached block (blocks in use stay with their requests)."""
+        if self.store is not None:
+            self.store.clear()
+        self._forget_pool()
+
+    def put_away(self) -> None:
+        """Every cached block leaves the pool, into RAM if there is a store (Step 92: the model goes to sleep)."""
+        if self.store is not None:
+            self.store.save(list(self.pool.idle))
+        self._forget_pool()
+
+    def _forget_pool(self) -> None:
         pool = self.pool
         for b in list(pool.meta):
             pool.unregister(b)

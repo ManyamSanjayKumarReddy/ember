@@ -1261,3 +1261,8 @@ its buffers once, and reuses them for every sleep, instead of pinning at the mom
 ### Resident memory of a sleeping model
 What stays on the GPU after weights and KV cache have left: recorded graphs, their work buffers, compiled kernels, small
 tables. It limits how many sleeping models one GPU can carry.
+
+### KV tiers: spill and restore
+Cached conversations can live in two places: GPU memory (fast, small) and pinned RAM (larger, 12 GB/s away on our L4).
+**Spill** copies a block to RAM when the GPU must let it go; **restore** copies it back when a prompt needs it. It pays
+because copying is far cheaper than reading again: an 8,000-token chat is 219 MB, 23 ms to copy, ~570 ms to recompute.

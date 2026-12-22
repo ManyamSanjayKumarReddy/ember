@@ -204,8 +204,10 @@ class Engine:
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
                  prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu",
-                 sleepable: bool = False):
-        """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request)."""
+                 sleepable: bool = False, kv_ram_mb: int | None = None):
+        """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request).
+        kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default: 4096 if
+        sleepable, else 0: they are forgotten)."""
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -229,7 +231,9 @@ class Engine:
         self.max_batch = max_batch
         # Keeps KV caches of finished requests so a prompt that starts the same
         # way (e.g. the next chat turn) skips recomputing that part. 0 = off.
-        self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024)
+        if kv_ram_mb is None:
+            kv_ram_mb = 4096 if sleepable else 0
+        self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024, kv_ram_mb * 1024 * 1024)
 
         stop_ids = set(self.cfg.eos_token_ids)
         eos = self.tokenizer.token_id(self.tokenizer.eos_token)
@@ -279,15 +283,17 @@ class Engine:
 
     def sleep(self) -> float:
         """The model leaves the device; the next request (or `wake`) brings it back. Only between requests. Cached
-        conversations are forgotten. Returns the seconds it took."""
+        conversations go to RAM (Step 92) and return one by one, when continued. Returns the seconds it took."""
         if self.model.sleeper is None:
             raise RuntimeError("this engine was not made sleepable (Engine(sleepable=True))")
         if self.has_work():
             raise RuntimeError("requests are running")
         if self.asleep:
             return 0.0
-        self.prefix_cache.clear()
-        return self.model.sleeper.sleep()
+        t0 = time.perf_counter()
+        self.prefix_cache.put_away()
+        self.model.sleeper.sleep()                      # waits for the copies, then frees the memory
+        return time.perf_counter() - t0
 
     def wake(self) -> float:
         return self.model.sleeper.wake() if self.asleep else 0.0
