@@ -45,7 +45,7 @@ def _in_ram(arena):
         x = line.split()
         if "-" in x[0] and not x[0].endswith(":"):
             a, b = (int(v, 16) for v in x[0].split("-"))
-            on = a < at + arena.capacity and b > at
+            on = a < at + arena.used and b > at           # what follows may be merged with a neighbour
         elif on and x[0] == "Rss:":
             total += int(x[1]) * 1024
     return total
@@ -220,6 +220,35 @@ def test_failed_read_leaves_it_asleep():
     except OSError:
         assert e.asleep
     image.read = real
+    assert _run(e, [[10, 11, 12]]) == want
+
+
+def test_exact_pinned_ram():
+    """Step 97: a model's copy takes its own size in RAM, not the next power of two, and without RAM it is a file."""
+    if DEV != "cuda" or not PATH.exists():
+        print("  skipped: needs a GPU")
+        return
+    import gc
+    from engine import sleep
+    from engine.gpu_memory import pinned
+    from engine.host_memory import free_ram_mb
+    n, before = 1100 * 2**20, free_ram_mb()                    # PyTorch would take 2 GB
+    t = pinned(n)
+    t.fill_(7)
+    assert t.is_pinned() and 1000 < before - free_ram_mb() < 1300, before - free_ram_mb()
+    x = t[100:200].to("cuda", non_blocking=True)
+    del t
+    gc.collect()
+    assert int(x.sum()) == 700 and abs(before - free_ram_mb()) < 200, before - free_ram_mb()
+    want = _run(_engine(), [[10, 11, 12]])
+    real, sleep.START_RESERVE = sleep.START_RESERVE, 2**50
+    try:
+        e = _engine()
+    finally:
+        sleep.START_RESERVE = real
+    assert e.model.sleeper.host is None
+    e.sleep()
+    assert e.model.sleeper.deep
     assert _run(e, [[10, 11, 12]]) == want
 
 

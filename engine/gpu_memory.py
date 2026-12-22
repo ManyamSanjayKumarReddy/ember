@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes as C
 import mmap
+import weakref
 
 import torch
 
@@ -58,6 +59,25 @@ def release_spare() -> None:
         _cu("cuMemRelease", _spare.pop())
 
 
+def pinned(n: int) -> torch.Tensor:
+    """n bytes of RAM the GPU copies from and to at full speed; freed with the last tensor that uses them. Exactly n:
+    PyTorch's own pinned memory is rounded up to a power of two (16 GB for a 7B's 14.2) and kept when freed (Step 97)."""
+    torch.cuda.synchronize()                            # makes the CUDA context current in this thread
+    p = C.c_void_p()
+    try:
+        _cu("cuMemHostAlloc", C.byref(p), C.c_size_t(max(n, 1)), C.c_uint(0))
+    except GPUMemoryFull:
+        raise MemoryError(f"no {n / 2**20:.0f} MB of RAM to pin") from None
+    buf = (C.c_ubyte * max(n, 1)).from_address(p.value)
+    weakref.finalize(buf, _unpin, p.value).atexit = False       # at exit the system does it
+    return torch.frombuffer(buf, dtype=torch.uint8)[:n]
+
+
+def _unpin(p: int) -> None:
+    torch.cuda.synchronize()                            # a copy may still be reading it
+    _cu("cuMemFreeHost", C.c_void_p(p))
+
+
 class Arena:
     """Tensors placed one after another in one address range of at most `capacity` bytes (addresses cost nothing)."""
 
@@ -86,6 +106,7 @@ class Arena:
             self._ram = mmap.mmap(-1, self.capacity, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x4000)    # NORESERVE
             self.bytes = torch.frombuffer(self._ram, dtype=torch.uint8)
             self.image = None
+            self._reading = None                        # stops the read-ahead of the last `map`
 
     @property
     def mapped_bytes(self) -> int:
@@ -161,6 +182,9 @@ class Arena:
             return
         self.mapped = False
         if self.device.type != "cuda":
+            if self._reading is not None:               # or it would bring pages back (Step 97)
+                self._reading()
+                self._reading = None
             self._ram.madvise(mmap.MADV_DONTNEED)       # reads as zeros from now on, or as the file
         self._unmap(keep)
 
@@ -170,7 +194,7 @@ class Arena:
             return
         if self.device.type != "cuda" and self.image is not None:
             from .host_memory import read_ahead         # steps may start: they wait for the pages they need
-            read_ahead(self.bytes.data_ptr(), -(-self.used // mmap.PAGESIZE) * mmap.PAGESIZE)
+            self._reading = read_ahead(self.bytes.data_ptr(), -(-self.used // mmap.PAGESIZE) * mmap.PAGESIZE)
         done = []
         try:
             for off, n, _ in self._pieces:

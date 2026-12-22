@@ -52,9 +52,9 @@ def trim() -> None:
         pass
 
 
-def read_ahead(address: int, n: int, threads: int = 4, step: int = 2**25) -> None:
+def read_ahead(address: int, n: int, threads: int = 4, step: int = 2**25):
     """Bring a mapped file's pages in, in the background. One thread reading at a time, as page faults do, does not
-    keep an SSD busy."""
+    keep an SSD busy. Returns a function that stops it and waits until it has."""
     madvise = ctypes.CDLL(None).madvise         # called without the GIL
     madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     POPULATE_READ = 22                          # Linux 5.14; older: an error, and page faults do the work
@@ -67,8 +67,17 @@ def read_ahead(address: int, n: int, threads: int = 4, step: int = 2**25) -> Non
                 a = next(parts, None)
             if a is None or madvise(address + a, min(step, n - a), POPULATE_READ):
                 return
-    for _ in range(threads):
-        threading.Thread(target=run, daemon=True, name="read-ahead").start()
+    ts = [threading.Thread(target=run, daemon=True, name="read-ahead") for _ in range(threads)]
+    for t in ts:
+        t.start()
+
+    def stop():
+        nonlocal parts
+        with lock:
+            parts = iter(())
+        for t in ts:
+            t.join()
+    return stop
 
 
 class Image:

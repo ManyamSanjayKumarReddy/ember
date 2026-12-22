@@ -14,6 +14,7 @@ sleeping only drops pages and waking reads them again.
 """
 from __future__ import annotations
 
+import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -21,12 +22,13 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from .gpu_memory import Arena
-from .host_memory import trim
+from .gpu_memory import Arena, pinned
+from .host_memory import ram, trim
 
 
 STAGE = 16 * 2**20              # deep wake: bytes per pinned buffer, and how many there are
 STAGES = 6
+START_RESERVE = 2**30           # RAM that must stay free after a model's copy was pinned while loading
 _stages: list[torch.Tensor] = []        # shared by all models, since one wakes at a time
 
 
@@ -111,7 +113,14 @@ class Sleeper:
         self.image = None                               # the file (host_memory.Image), once one was needed
         self.deep = False
         if self.cuda:
-            self.pin()
+            torch.cuda.synchronize(self.device)
+            torch._C._host_emptyCache()                 # the pinned buffers loading went through
+            if ram()[0] >= self.base.used + START_RESERVE:
+                self.pin()
+            else:                                       # Step 97: rather a slow wake than a machine without RAM
+                print(f"Little RAM left ({ram()[0] / 2**30:.1f} GB): this model will sleep in a file", file=sys.stderr)
+                self.image = self._write_image(self.base.bytes)
+                self.image.leave_ram()
         self.copy_stream = torch.cuda.Stream(self.device) if self.cuda else None
         trim()                                          # what loading left behind
 
@@ -131,7 +140,7 @@ class Sleeper:
     def pin(self) -> None:
         """Make the copy in pinned RAM, from the weights on the GPU."""
         n = self.base.used
-        host = torch.empty(n, dtype=torch.uint8, pin_memory=True)
+        host = pinned(n)
         host.copy_(self.base.bytes[:n])
         self.host = host
 
@@ -177,7 +186,8 @@ class Sleeper:
     def _write_image(self, src: torch.Tensor):
         from .host_memory import Image
         image = Image(self.base.used)
-        image.write(0, src[:self.base.used])
+        for a in range(0, self.base.used, 2**26):       # in parts: from a GPU each goes through RAM
+            image.write(a, src[a:min(a + 2**26, self.base.used)].cpu())
         return image
 
     def deepen(self) -> None:

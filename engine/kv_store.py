@@ -29,7 +29,11 @@ class _Pinned:
         self.pin = pin
 
     def empty(self, shape, dtype) -> torch.Tensor:
-        return torch.empty(shape, dtype=dtype, pin_memory=self.pin)
+        if not self.pin:
+            return torch.empty(shape, dtype=dtype)
+        from .gpu_memory import pinned
+        n = torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size()
+        return pinned(n).view(dtype).view(shape)
 
 
 class KVStore:
