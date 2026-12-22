@@ -41,15 +41,18 @@ def _experts(n=8, d=64, inter=96, top_k=4, seed=0, e=(119, 125)) -> mxfp4.MxExpe
                            codes(n, d, inter // 2), scales(n, d, inter // 32), torch.randn(n, d, generator=g) * 0.1, top_k, 7.0)
 
 
-def _exact(m: mxfp4.MxExperts, x: torch.Tensor) -> torch.Tensor:
-    """In float64, token by token, straight from the definition."""
+def _exact(m: mxfp4.MxExperts, x: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch.Tensor:
+    """In float64, token by token, straight from the definition. dtype: x, h and the biases are first rounded to it, as they are in a
+    model of that type; with weights far above 1 that alone moves the result by 7% (Step 105), and is no mistake of a kernel."""
+    def f(t: torch.Tensor) -> torch.Tensor:
+        return t.to(dtype).double()
     out = torch.zeros(x.shape, dtype=torch.float64)
     p, which = m.route(x)
     for t in range(x.shape[0]):
         for w, i in zip(p[t].double(), which[t].tolist()):
-            gu = mxfp4.unpack(m.gu_q[i], m.gu_e[i], torch.float64) @ x[t].double() + m.gu_bias[i].double()
-            h = mxfp4.glu(gu, m.limit)
-            out[t] += w * (mxfp4.unpack(m.down_q[i], m.down_e[i], torch.float64) @ h + m.down_bias[i].double())
+            gu = mxfp4.unpack(m.gu_q[i], m.gu_e[i], torch.float64) @ f(x[t]) + f(m.gu_bias[i])
+            h = f(mxfp4.glu(gu, m.limit))
+            out[t] += w * (mxfp4.unpack(m.down_q[i], m.down_e[i], torch.float64) @ h + f(m.down_bias[i]))
     return out
 
 
@@ -114,8 +117,8 @@ def test_expert_kernels():
 def _expert_kernels(m):
     from engine.gpu_mxfp4 import interleave, run
     xs = [torch.randn(T, 64, generator=torch.Generator().manual_seed(T)) for T in (1, 3, 33, 100)]
-    want = [_exact(m, x) for x in xs]
     for dtype, bar in ((torch.float32, 1e-5),) + (((torch.bfloat16, 2e-2),) if GPU else ()):
+        want = [_exact(m, x, dtype) for x in xs]
         on = mxfp4.MxExperts(**{a: getattr(m, a).to(DEV) if getattr(m, a).dtype == torch.uint8 else getattr(m, a).to(DEV, dtype)
                                 for a in m.ARRAYS}, top_k=4, limit=7.0)
         for order in ("file's order", "interleaved"):
