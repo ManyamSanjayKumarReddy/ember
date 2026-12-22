@@ -1245,3 +1245,19 @@ launches cost almost nothing. Record many calls into one graph and time the repl
   second gives each warp a squarer piece, so what it loads is reused by more multiplies.
 - **Double buffering in registers:** load the next step's inputs before computing on this step's, so the load's
   latency hides behind the arithmetic. With `asm volatile` instructions the compiler won't reorder them for you.
+
+## Stage 10: Sleep, wake, and several models on one GPU
+
+### Same address, different memory (GPU virtual memory)
+Like a CPU, a GPU uses *virtual* addresses: numbers that the driver maps to real memory. CUDA lets a program reserve a
+range of addresses on its own, put memory behind it (map), take the memory away (unmap) and later map other memory at the
+same addresses. For a sleeping model this is the key trick: its memory goes to someone else, its addresses stay, and
+everything that remembers those addresses (CUDA graphs above all) still works after waking.
+
+### Pinning cost
+Pinned RAM copies at full speed, but making it pinned is slow (the operating system locks every page). So a server pins
+its buffers once, and reuses them for every sleep, instead of pinning at the moment a model must leave.
+
+### Resident memory of a sleeping model
+What stays on the GPU after weights and KV cache have left: recorded graphs, their work buffers, compiled kernels, small
+tables. It limits how many sleeping models one GPU can carry.
