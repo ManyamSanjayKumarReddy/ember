@@ -32,6 +32,7 @@ class Sleeper:
         self.model, self.device = model, model.device
         self.cuda = self.device.type == "cuda"
         self.asleep = False
+        self._wake: tuple | None = None                 # the last wake: (host seconds, start event, end event)
         tied = model.lm_head is model.embed             # one matrix, two uses: stays one
         owners = [(model, ["embed"])] + [(L, list(vars(L))) for L in model.layers] + \
             [(model, ["final_norm"] if tied else ["final_norm", "lm_head"])]
@@ -119,6 +120,10 @@ class Sleeper:
             for a in done:
                 a.unmap()
             raise
+        mapped, mark = time.perf_counter() - t0, None
+        if self.cuda:
+            mark = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            mark[0].record()
         for start, end, q4s in self.units:
             dst, src = self.base.bytes[start:end], self.host[start:end]
             if self.cuda:
@@ -131,4 +136,21 @@ class Sleeper:
             for w in q4s:
                 w.rebuild()
         self.asleep = False
+        if self.cuda:
+            mark[1].record()
+        self._wake = (mapped if self.cuda else time.perf_counter() - t0, mark)
         return time.perf_counter() - t0
+
+    def wake_seconds(self, wait: bool = False) -> float | None:
+        """Step 93: how long the last wake took until the weights were on the device, on the GPU's own clock. None: it
+        is not done yet, unless `wait`."""
+        if self._wake is None:
+            return None
+        host, mark = self._wake
+        if mark is None:
+            return host
+        if wait:
+            mark[1].synchronize()
+        elif not mark[1].query():
+            return None
+        return host + mark[0].elapsed_time(mark[1]) / 1e3

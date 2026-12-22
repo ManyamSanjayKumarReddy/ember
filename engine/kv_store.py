@@ -4,7 +4,8 @@ The GPU's block pool (model.BlockPool) finds cached blocks by fingerprint. `KVSt
 bookkeeping whose blocks lie in pinned RAM:
 - `save`: blocks about to be forgotten on the GPU (the model goes to sleep, or the pool needs room) are copied here;
 - `restore`: the blocks of one prompt that are only here are copied back and registered in the GPU pool again.
-Copies are queued on the engine's GPU stream, in order with the steps that write and read the blocks, so nothing waits.
+Saves run on their own GPU stream, beside the steps (Step 93b): they start when the steps launched so far are done, and
+the GPU pool reuses a block only when its copy is. Restores run in order with the steps that read them.
 """
 from __future__ import annotations
 
@@ -13,6 +14,9 @@ from types import SimpleNamespace
 import torch
 
 from .model import BLOCK_SIZE, BlockPool, PoolFull, block_digest
+
+
+PACK = 64       # blocks packed for one copy to RAM (28 MB on the 1.5B, for as long as the copy is being queued)
 
 
 class _Pinned:
@@ -34,6 +38,11 @@ class KVStore:
         self.host = BlockPool(SimpleNamespace(n_layers=layers, n_kv_heads=heads, head_dim=dim),
                               max(1, max_bytes // pool.block_bytes()), pool.k.dtype,
                               arena=_Pinned(pool.k.device.type == "cuda"))
+        # (GPU, RAM) for keys and values, as 8-byte numbers: packing moves whole words
+        self.sides = [(a.view(torch.int64), b.view(torch.int64)) for a, b in
+                      ((pool.k, self.host.k), (pool.v, self.host.v))]
+        self.stream = torch.cuda.Stream(pool.k.device) if pool.k.device.type == "cuda" else None
+        self.last_save = None                           # the event after the newest save
         self.saved = self.restored = 0                  # blocks copied, for metrics and tests
 
     def n_cached(self) -> int:
@@ -61,22 +70,41 @@ class KVStore:
             h.idle.move_to_end(s)
         return True
 
-    def save(self, blocks: list[int]) -> None:
-        """Copy these registered blocks of the GPU pool to RAM (oldest first; if they don't all fit, the newest)."""
-        h, pairs = self.host, []
-        for b in blocks[-h.n_blocks:]:
-            parent, tokens, digest = self.pool.meta[b]
-            if self._known(parent, tokens, digest):
-                continue
-            try:
-                s = h.alloc()
-            except PoolFull:                            # every slot is being restored right now: let this block go
-                break
-            h.register(s, parent, tokens)
-            h.release(s)
-            pairs.append((b, s))
-        self._copy(pairs, to_gpu=False)
-        self.saved += len(pairs)
+    def save(self, blocks: list[int]):
+        """Copy these registered blocks of the GPU pool to RAM (oldest first; if they don't all fit, the newest).
+        Returns the CUDA event after the copies: until then nothing may write to the blocks (None: already done)."""
+        h, meta = self.host, self.pool.meta
+        new = [b for b in blocks[-h.n_blocks:] if not self._known(*meta[b])]
+        slots = []
+        if len(h.free) < len(new):                      # some room ahead, and slots in order: longer runs
+            h._evict(len(new) - len(h.free) + h.n_blocks // 16)
+            h.free.sort(reverse=True)
+        try:
+            while len(slots) < len(new):
+                slots.append(h.alloc())
+        except PoolFull:                                # the other slots are being restored right now: let these go
+            new = new[:len(slots)]
+        if not new:
+            return None
+        slot_of = dict(zip(sorted(new), sorted(slots)))         # neighbours stay neighbours: fewer, larger copies
+        for b in new:
+            h.register(slot_of[b], *meta[b])
+            h.release(slot_of[b])
+        self.saved += len(new)
+        if self.stream is None:
+            self._copy_out(list(slot_of), list(slot_of.values()))
+            return None
+        self.stream.wait_stream(torch.cuda.current_stream(self.pool.k.device))
+        with torch.cuda.stream(self.stream):
+            self._copy_out(list(slot_of), list(slot_of.values()))
+            self.last_save = self.stream.record_event()
+        return self.last_save
+
+    def steps_wait(self) -> None:
+        """The GPU's next steps and copies start after the saves so far."""
+        if self.last_save is not None:
+            torch.cuda.current_stream(self.pool.k.device).wait_event(self.last_save)
+            self.last_save = None
 
     # ------------------------------------------------------------------ RAM -> GPU
     def restore(self, tokens: list[int]) -> int:
@@ -109,7 +137,9 @@ class KVStore:
             else:
                 break
             parent, i = d, i + BLOCK_SIZE
-        if room:                                        # the block after the last match with the longest common start
+        # The block after the last match with the longest common start. Not without any match: thousands of unrelated
+        # conversations start there, and a word in common is not worth a copy (Step 93b).
+        if room and i:
             rest = tuple(tokens[i:i + BLOCK_SIZE])
 
             def common(p, blocks):
@@ -124,9 +154,11 @@ class KVStore:
             slot, n = common(h, h.children.get(parent, ()))
             if n > common(pool, pool.children.get(parent, ()))[1]:
                 fetch(slot)
-        self._copy(plan, to_gpu=True)
+        if plan:
+            self.steps_wait()                           # a save into these slots may still be running
+            self._copy_in(*zip(*plan))
         for b, slot in plan:
-            pool.register(b, *h.meta[slot][:2])
+            pool.register(b, *h.meta[slot])
         for b in reversed(held):
             pool.release(b)
         for s in reversed(used):                        # last used: the newest again
@@ -136,17 +168,30 @@ class KVStore:
 
     # ------------------------------------------------------------------ the copies
     @torch.inference_mode()
-    def _copy(self, pairs: list[tuple[int, int]], to_gpu: bool) -> None:
-        """(GPU block, RAM slot) pairs, in order; runs of neighbours go as one copy each for keys and values."""
-        i = 0
-        while i < len(pairs):
-            b, s = pairs[i]
-            n = 1
-            while i + n < len(pairs) and pairs[i + n] == (b + n, s + n):
-                n += 1
-            for dev, ram in ((self.pool.k, self.host.k), (self.pool.v, self.host.v)):
-                if to_gpu:
-                    dev[b:b + n].copy_(ram[s:s + n], non_blocking=True)
-                else:
-                    ram[s:s + n].copy_(dev[b:b + n], non_blocking=True)
-            i += n
+    def _copy_out(self, blocks: list[int], slots: list[int]) -> None:
+        """GPU -> RAM. The blocks of a batch lie scattered in the pool, and one copy command each cost more time than
+        the copying (Step 93b): so the GPU packs up to PACK of them, and each run of neighbouring slots is one copy."""
+        for i in range(0, len(blocks), PACK):
+            idx = torch.tensor(blocks[i:i + PACK]).to(self.pool.k.device, non_blocking=True)
+            for dev, ram in self.sides:
+                packed = dev.index_select(0, idx)
+                for a, s, n in _runs(range(len(idx)), slots[i:i + PACK]):
+                    ram[s:s + n].copy_(packed[a:a + n], non_blocking=True)
+
+    @torch.inference_mode()
+    def _copy_in(self, blocks: list[int], slots: list[int]) -> None:
+        """RAM -> GPU."""
+        for b, s, n in _runs(blocks, slots):
+            for dev, ram in self.sides:
+                dev[b:b + n].copy_(ram[s:s + n], non_blocking=True)
+
+
+def _runs(a, b):
+    """(a[i], b[i], n) for each stretch of n pairs in which both go up by one."""
+    i = 0
+    while i < len(a):
+        n = 1
+        while i + n < len(a) and a[i + n] == a[i] + n and b[i + n] == b[i] + n:
+            n += 1
+        yield a[i], b[i], n
+        i += n

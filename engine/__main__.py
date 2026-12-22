@@ -77,7 +77,20 @@ def add_common(ap: argparse.ArgumentParser):
     ap.add_argument("--stats", action="store_true", help="print speed after each reply")
 
 
-def build(args):
+def _sleep_after(text: str) -> float | None:
+    """--sleep-after: seconds, or off."""
+    if text == "off":
+        return None
+    try:
+        s = float(text)
+    except ValueError:
+        s = -1
+    if not 0 <= s < float("inf"):
+        raise argparse.ArgumentTypeError("seconds, or off")
+    return s
+
+
+def build(args, sleepable: bool = False):
     from .engine import Engine
     print(f"Loading {args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
@@ -85,7 +98,7 @@ def build(args):
                  max_batch=args.max_batch or (128 if args.device == "cuda" else 8), draft=args.draft,
                  spec_k=args.spec_k, prefill_chunk=args.prefill_chunk,
                  adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb,
-                 device=args.device)
+                 device=args.device, sleepable=sleepable, kv_ram_mb=getattr(args, "kv_ram_mb", None))
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -175,15 +188,28 @@ def _sync_debug() -> None:
 def cmd_serve(args):
     import uvicorn
     from .server import create_app
-    eng, params = build(args)
-    if args.warmup if args.warmup is not None else args.device == "cuda":
-        print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
-        print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
+    # Step 93: on a GPU a model sleeps when idle, unless --sleep-after off. Not yet: a CPU (Step 95), a draft model.
+    can = args.device.startswith("cuda") and args.draft in (None, "ngram")
+    after = args.sleep_after if args.sleep_after != -1.0 else (300.0 if can else None)
+    if after is not None and not can:
+        sys.exit("--sleep-after needs --device cuda and no draft model; use --sleep-after off")
+
+    def load():
+        eng, params = build(args, sleepable=after is not None)
+        if args.warmup if args.warmup is not None else args.device == "cuda":
+            print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
+            print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
+        return eng, params
+    eng, params = load()
+    if after is not None:
+        print(f"Sleeps after {after:g} s without requests (--sleep-after off: never)", file=sys.stderr)
     print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
           file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
         _sync_debug()
-    uvicorn.run(create_app(eng, params), host=args.host, port=args.port, log_level="warning")
+    app = create_app(eng, params, after, load=lambda: load()[0])
+    del eng                                      # the app holds it alone, so /unload can free it
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
 def cmd_bench(args):
@@ -282,6 +308,12 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
                    help="run every step shape once before serving (default: on for cuda)")
+    p.add_argument("--sleep-after", type=_sleep_after, default=-1.0,
+                   help="seconds without requests before the model leaves the GPU for RAM; the next request wakes it. "
+                        "off = never, and no RAM is set aside (default: 300 on cuda, off on cpu)")
+    p.add_argument("--kv-ram-mb", type=int, default=None,
+                   help="RAM for cached conversations that leave the GPU (default: up to 4096 if the model can sleep, "
+                        "else 0)")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("bench", help="measure prefill/decode speed")

@@ -37,6 +37,7 @@ def first_logits(eng: Engine, prompt: list[int]) -> torch.Tensor:
     t = torch.tensor(prompt)
     logits = eng.model.forward(t[reused:], cache, start=reused)
     eng.prefix_cache.release(cache, prompt)
+    eng.prefix_cache.trim()
     return logits[-1], reused
 
 

@@ -142,6 +142,12 @@ PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 
 MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "2048") or 0)
 
 
+def free_ram_mb() -> int:
+    """RAM a process can still use without swapping."""
+    with open("/proc/meminfo") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable")) // 1024
+
+
 def _common_prefix(a: list[int], b: list[int]) -> int:
     """Length of the common prefix of two token lists (binary search on slice equality, which runs in C)."""
     lo, hi = 0, min(len(a), len(b))
@@ -206,8 +212,8 @@ class Engine:
                  prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu",
                  sleepable: bool = False, kv_ram_mb: int | None = None):
         """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request).
-        kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default: 4096 if
-        sleepable, else 0: they are forgotten)."""
+        kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default if
+        sleepable: a quarter of the free RAM, at most 4096; else 0: they are forgotten)."""
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -232,7 +238,7 @@ class Engine:
         # Keeps KV caches of finished requests so a prompt that starts the same
         # way (e.g. the next chat turn) skips recomputing that part. 0 = off.
         if kv_ram_mb is None:
-            kv_ram_mb = 4096 if sleepable else 0
+            kv_ram_mb = min(4096, free_ram_mb() // 4) if sleepable else 0
         self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024, kv_ram_mb * 1024 * 1024)
 
         stop_ids = set(self.cfg.eos_token_ids)
@@ -438,8 +444,13 @@ class Engine:
         return time.perf_counter() - t0
 
     def _cleanup(self) -> None:
-        for seq in [s for s in self.running if s.done or s.cancelled]:
+        ended = [s for s in self.running if s.done or s.cancelled]
+        for seq in ended:
             self._retire(seq)
+        if ended:
+            self.prefix_cache.trim()
+            if self.draft_model is not None:
+                self.draft_prefix_cache.trim()
         self.waiting = [s for s in self.waiting if not s.cancelled]
 
     def abort_all(self) -> list[Sequence]:

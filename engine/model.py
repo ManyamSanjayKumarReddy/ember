@@ -18,7 +18,7 @@ import os
 import time
 import sys
 import math
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -141,7 +141,10 @@ class BlockPool:
         empty = arena.empty if arena is not None else lambda s, d: torch.empty(s, dtype=d, device=device)
         self.k = empty(shape, dtype)
         self.v = empty(shape, dtype)
-        self.spill = None       # Step 92: called with the cached blocks about to be evicted (KVStore.save)
+        # Step 92: called with the cached blocks about to be evicted (KVStore.save). Step 93b: it may return a CUDA event;
+        # until that has passed, the blocks are still being copied away and wait here.
+        self.spill = None
+        self.leaving: deque[tuple[object, list[int]]] = deque()
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
@@ -164,11 +167,15 @@ class BlockPool:
     @property
     def n_free(self) -> int:
         """Blocks available: free ones plus cached ones nobody uses (taken back on demand)."""
-        return len(self.free) + len(self.idle)
+        return len(self.free) + len(self.idle) + sum(len(bs) for _, bs in self.leaving)
 
     def alloc(self) -> int:
         if not self.free and self.idle:
-            self._evict(EVICT_BATCH if self.spill else 1)       # the oldest unused cached blocks
+            self._take_back(wait=False)
+            if not self.free:
+                self._evict(EVICT_BATCH if self.spill else 1)   # the oldest unused cached blocks
+        if not self.free and self.leaving:
+            self._take_back(wait=True)
         if not self.free:
             raise PoolFull(f"KV cache pool full ({self.n_blocks} blocks of {BLOCK_SIZE} positions, "
                            f"{self.n_blocks * self.block_bytes() / 2**20:.0f} MB); raise --kv-cache-mb")
@@ -193,11 +200,12 @@ class BlockPool:
                 self.free.append(b)
 
     # ------------------------------------------------- prefix cache (Step 54)
-    def register(self, b: int, parent: bytes, tokens: tuple[int, ...]) -> bytes | None:
+    def register(self, b: int, parent: bytes, tokens: tuple[int, ...], digest: bytes | None = None) -> bytes | None:
         """Record that block b holds `tokens` after the prefix fingerprinted `parent`. Returns the
         block's fingerprint if it is full (to chain the next block), else None. A full block whose
-        fingerprint is already known (computed twice at once) is left unregistered."""
-        digest = block_digest(parent, tokens) if len(tokens) == BLOCK_SIZE else None
+        fingerprint is already known (computed twice at once) is left unregistered. digest: its fingerprint, if known already."""
+        if digest is None and len(tokens) == BLOCK_SIZE:
+            digest = block_digest(parent, tokens)
         if b in self.meta or (digest is not None and digest in self.full):
             return digest
         if digest is None and any(self.meta[c][1][:len(tokens)] == tokens for c in self.children.get(parent, ())):
@@ -252,10 +260,23 @@ class BlockPool:
     def _evict(self, n: int) -> None:
         """Forget the n oldest unused cached blocks (Step 92: `spill` may copy them away first)."""
         old = list(itertools.islice(self.idle, max(0, n)))
-        if old and self.spill:
-            self.spill(old)
+        done = self.spill(old) if old and self.spill else None
         for b in old:
             self.unregister(b)
+        if done is not None:
+            del self.free[-len(old):]                   # where unregister put them
+            self.leaving.append((done, old))
+            self._take_back(wait=False)
+
+    def _take_back(self, wait: bool) -> None:
+        """Blocks whose copies are done are free again (Step 93b). wait: the oldest batch in any case; the GPU's next
+        steps then start after its copy."""
+        while self.leaving and (wait or self.leaving[0][0].query()):
+            done, blocks = self.leaving.popleft()
+            if wait:
+                torch.cuda.current_stream(self.k.device).wait_event(done)
+                wait = False
+            self.free += blocks
 
 
 class KVCache:

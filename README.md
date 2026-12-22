@@ -116,6 +116,21 @@ for chunk in client.chat.completions.create(
 
 Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 
+### Sleep and wake (GPU)
+
+After 300 s without requests the model leaves the GPU for RAM, cached conversations included; the next request wakes it.
+`--sleep-after 60` changes the time, `--sleep-after off` switches it off. By hand:
+
+```bash
+M=http://127.0.0.1:8000/v1/models/Qwen2.5-1.5B-Instruct
+curl -X POST $M/sleep           # also /wake, and /unload (gives all its memory back; the next request loads it again)
+curl -X POST $M/sleep_after -H 'content-type: application/json' -d '{"seconds": 60}'    # null: never
+curl http://127.0.0.1:8000/v1/models     # state, memory, last use
+curl http://127.0.0.1:8000/metrics       # Prometheus
+```
+
+There is no access control: anyone who can reach the port can use these.
+
 ## How the code is laid out
 
 | File | What it teaches |

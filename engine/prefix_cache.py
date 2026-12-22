@@ -21,6 +21,9 @@ from __future__ import annotations
 from .model import BLOCK_SIZE, KVCache, Transformer
 
 
+TRIM_AHEAD = 128        # blocks
+
+
 class PrefixCache:
     def __init__(self, model: Transformer, max_bytes: int, ram_bytes: int = 0):
         """ram_bytes (Step 92): cached blocks that leave the pool go to RAM, up to this much, and come back when a
@@ -98,7 +101,14 @@ class PrefixCache:
                 self.pool.register(cache.blocks[i], cache.parent, tuple(tokens[i * BLOCK_SIZE:]))
             self.last_tokens = list(tokens)
         cache.free()
-        self.pool.trim_idle(self.max_bytes // self.pool.block_bytes())
+
+    def trim(self) -> None:
+        """Evict what exceeds the cache's budget. Once per step, after all of the step's `release`s: one save of many
+        blocks costs far less than one per request (Step 93b). With a RAM store it makes some room ahead, so that
+        requests ending one by one don't each cause a small save."""
+        most = self.max_bytes // self.pool.block_bytes()
+        if len(self.pool.idle) > most:
+            self.pool.trim_idle(most - min(TRIM_AHEAD, most // 8) if self.store is not None else most)
 
     def evict_oldest(self) -> bool:
         """Forget the oldest unused cached block. False if there was none."""
@@ -117,6 +127,7 @@ class PrefixCache:
         """Every cached block leaves the pool, into RAM if there is a store (Step 92: the model goes to sleep)."""
         if self.store is not None:
             self.store.save(list(self.pool.idle))
+            self.store.steps_wait()                     # the blocks count as free from here on
         self._forget_pool()
 
     def _forget_pool(self) -> None:

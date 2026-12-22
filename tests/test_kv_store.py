@@ -72,6 +72,7 @@ def test_random_conversations_keep_their_bytes():
             cache.pool.v[cache.blocks[p // BLOCK_SIZE], :, p % BLOCK_SIZE] = -x
         cache.length = len(prompt)
         pc.release(cache, prompt)
+        pc.trim()
         chats.append(prompt)
         reused_total += n
         if rng.random() < 0.05:                                # sleep: the pool's contents are gone
