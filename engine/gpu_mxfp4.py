@@ -143,12 +143,54 @@ def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
     return 16 if average <= 4 else 32 if average <= 16 else 64
 
 
+@triton.jit
+def _plan_order(which_ptr, order_ptr, token_ptr, counts_ptr, first_ptr, P, TOP_K: tl.constexpr, BP: tl.constexpr):
+    """One program per expert: it finds its own pairs, and how many pairs come before them."""
+    e = tl.program_id(0)
+    i = tl.arange(0, BP)
+    w = tl.load(which_ptr + i, mask=i < P, other=1 << 20).to(tl.int32)
+    mine = w == e
+    first = tl.sum((w < e).to(tl.int32), axis=0)
+    place = first + tl.cumsum(mine.to(tl.int32), axis=0) - 1
+    tl.store(order_ptr + place, i, mask=mine)
+    tl.store(token_ptr + place, i // TOP_K, mask=mine)
+    tl.store(counts_ptr + e, tl.sum(mine.to(tl.int32), axis=0))
+    tl.store(first_ptr + e, first)
+
+
+@triton.jit
+def _plan_tiles(counts_ptr, first_ptr, tiles_ptr, n, E: tl.constexpr, BM: tl.constexpr, BT: tl.constexpr):
+    """Tile t belongs to the first expert whose tiles, added to those of all before it, reach beyond t."""
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    ok = t < n
+    tiles = (tl.load(counts_ptr + tl.arange(0, E)) + BM - 1) // BM
+    done = t[:, None] >= tl.cumsum(tiles, axis=0)[None, :]
+    of = tl.sum(done.to(tl.int32), axis=1)
+    before = (t - tl.sum(tl.where(done, tiles[None, :], 0), axis=1)) * BM      # this expert's pairs in earlier tiles
+    e = tl.minimum(of, E - 1)
+    count = tl.minimum(tl.load(counts_ptr + e) - before, BM)
+    tl.store(tiles_ptr + 3 * t, e, mask=ok)
+    tl.store(tiles_ptr + 3 * t + 1, tl.load(first_ptr + e) + before, mask=ok)
+    tl.store(tiles_ptr + 3 * t + 2, tl.where(of < E, count, 0), mask=ok)
+
+
+SMALL_PLAN = 512                # pairs up to which `plan` is two small kernels instead of ~25 of PyTorch's
+
+
 def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """which: [T, k], the experts of each token. Returns int32 (tiles [n, 3]: expert, first pair, pairs (0: no tile);
     order [P]: the pairs sorted by expert, as places in the flattened `which`; token [P]: whose they are)."""
     k = which.shape[1]
     e = which.flatten()
     P, dev = e.numel(), e.device
+    most = min(P, (P + (bm - 1) * experts) // bm)
+    if P <= SMALL_PLAN and experts & (experts - 1) == 0:
+        order, token = torch.empty(2, P, dtype=torch.int32, device=dev)
+        counts, first = torch.empty(2, experts, dtype=torch.int32, device=dev)
+        tiles = torch.empty(most, 3, dtype=torch.int32, device=dev)
+        _plan_order[(experts,)](e.contiguous(), order, token, counts, first, P, TOP_K=k, BP=triton.next_power_of_2(P), num_warps=1)
+        _plan_tiles[(triton.cdiv(most, 32),)](counts, first, tiles, most, E=experts, BM=bm, BT=32, num_warps=1)
+        return tiles, order, token
     ids = torch.arange(P, device=dev)
     # A counting sort: a pair's place is the pairs of smaller experts plus the earlier ones of its own.
     seen = torch.zeros(P, experts, dtype=torch.int32, device=dev).scatter_(1, e[:, None], 1).cumsum(0)
@@ -158,7 +200,7 @@ def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torc
     order = torch.empty_like(ids).scatter_(0, place, ids)
     n_tiles = (counts + bm - 1) // bm
     ends = n_tiles.cumsum(0)
-    t = torch.arange(min(P, (P + (bm - 1) * experts) // bm), device=dev)
+    t = torch.arange(most, device=dev)
     of = torch.searchsorted(ends, t, right=True)
     real = of < experts
     of = of.clamp(max=experts - 1)

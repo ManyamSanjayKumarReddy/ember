@@ -77,13 +77,21 @@ def test_experts_on_the_cpu():
 
 
 def test_plan():
-    """Every pair is in exactly one tile, with its own expert, for any routing: also all tokens to the same experts."""
+    """Every pair is in exactly one tile, with its own expert, for any routing: also all tokens to the same experts. The
+    kernels and PyTorch give the same plan."""
+    from engine import gpu_mxfp4
     from engine.gpu_mxfp4 import plan
     g = torch.Generator().manual_seed(1)
-    for T, E, bm in ((1, 8, 16), (3, 8, 16), (40, 8, 16), (200, 32, 64), (64, 32, 16)):
+    for T, E, bm in ((1, 8, 16), (3, 8, 16), (40, 8, 16), (200, 32, 64), (64, 32, 16), (128, 32, 32)):
         some = torch.rand(T, E, generator=g).topk(4, dim=-1).indices
         for which in (some, some[:1].expand(T, 4)):
+            got = [t.cpu() for t in plan(which.to(DEV), E, bm)]
+            small, gpu_mxfp4.SMALL_PLAN = gpu_mxfp4.SMALL_PLAN, 0
             tiles, order, token = (t.cpu() for t in plan(which.to(DEV), E, bm))
+            gpu_mxfp4.SMALL_PLAN = small
+            real = tiles[:, 2] > 0
+            assert torch.equal(got[0][:, 2], tiles[:, 2]) and torch.equal(got[0][real], tiles[real])
+            assert torch.equal(got[1], order) and torch.equal(got[2], token)
             seen = []
             for e, a, n in tiles.tolist():
                 assert 0 <= n <= bm
