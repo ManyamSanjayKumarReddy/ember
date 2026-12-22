@@ -38,8 +38,18 @@ def model_default_params(model_dir: str):
     return p
 
 
-def add_common(ap: argparse.ArgumentParser):
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
+# What --model DIR,key=value can set for one of several models (Step 94)
+PER_MODEL = ("quant", "dtype", "max-seq", "max-batch", "kv-cache-mb", "kv-ram-mb", "prefix-cache-mb", "sleep-after",
+             "temperature", "top-k", "top-p", "min-p", "repetition-penalty", "max-tokens")
+
+
+def add_common(ap: argparse.ArgumentParser, several: bool = False):
+    if several:
+        ap.add_argument("--model", action="append", default=None, metavar="DIR[,name=NAME][,OPTION=VALUE...]",
+                        help="model directory or .gguf file; repeat it to serve several (requests name one in `model`). "
+                             "Options for that model alone: " + ", ".join(PER_MODEL))
+    else:
+        ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
     ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
@@ -90,6 +100,31 @@ def _sleep_after(text: str) -> float | None:
     return s
 
 
+def per_model(args, parser: argparse.ArgumentParser) -> list[argparse.Namespace]:
+    """One set of arguments per --model (Step 94)."""
+    import copy
+    out = []
+    for spec in args.model or [DEFAULT_MODEL]:
+        path, *options = spec.split(",")
+        a = copy.copy(args)
+        a.model, a.name = path, None
+        for opt in options:
+            key, eq, value = opt.partition("=")
+            if key == "name" and value:
+                a.name = value
+                continue
+            if key not in PER_MODEL or not eq:
+                parser.error(f"--model {spec}: {opt!r} is not one of name=..., " + ", ".join(k + "=..." for k in PER_MODEL))
+            act = parser._option_string_actions["--" + key]
+            try:
+                value = parser._get_values(act, [value])         # the option's own type and choices
+            except argparse.ArgumentError as e:
+                parser.error(f"--model {spec}: {e}")
+            setattr(a, act.dest, value)
+        out.append(a)
+    return out
+
+
 def build(args, sleepable: bool = False):
     from .engine import Engine
     print(f"Loading {args.model} ...", file=sys.stderr)
@@ -99,6 +134,7 @@ def build(args, sleepable: bool = False):
                  spec_k=args.spec_k, prefill_chunk=args.prefill_chunk,
                  adaptive=not args.fixed_k, prefill=args.prefill, kv_cache_mb=args.kv_cache_mb,
                  device=args.device, sleepable=sleepable, kv_ram_mb=getattr(args, "kv_ram_mb", None))
+    eng.name = getattr(args, "name", None) or eng.name
     p = model_default_params(args.model)
     for key in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"):
         val = getattr(args, key)
@@ -187,28 +223,43 @@ def _sync_debug() -> None:
 
 def cmd_serve(args):
     import uvicorn
+    from .lifecycle import ModelHost
     from .server import create_app
-    # Step 93: on a GPU a model sleeps when idle, unless --sleep-after off. Not yet: a CPU (Step 95), a draft model.
-    can = args.device.startswith("cuda") and args.draft in (None, "ngram")
-    after = args.sleep_after if args.sleep_after != -1.0 else (300.0 if can else None)
-    if after is not None and not can:
-        sys.exit("--sleep-after needs --device cuda and no draft model; use --sleep-after off")
+    models, hosts = per_model(args, args.parser), []
+    for a in models:
+        # Step 93: on a GPU a model sleeps when idle, unless --sleep-after off. Not yet: a CPU (Step 95), a draft model.
+        can = a.device.startswith("cuda") and a.draft in (None, "ngram")
+        if a.sleep_after == -1.0:
+            a.sleep_after = 300.0 if can else None
+        if a.sleep_after is not None and not can:
+            sys.exit("--sleep-after needs --device cuda and no draft model; use --sleep-after off")
+    share = [a for a in models if a.sleep_after is not None and a.kv_ram_mb is None]
+    if len(share) > 1:                           # Step 94: one budget of RAM for conversations
+        from .engine import free_ram_mb
+        for a in share:
+            a.kv_ram_mb = min(4096, free_ram_mb() // 4) // len(share)
+    for i, a in enumerate(models):
+        after = a.sleep_after
 
-    def load():
-        eng, params = build(args, sleepable=after is not None)
-        if args.warmup if args.warmup is not None else args.device == "cuda":
-            print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
-            print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
-        return eng, params
-    eng, params = load()
-    if after is not None:
-        print(f"Sleeps after {after:g} s without requests (--sleep-after off: never)", file=sys.stderr)
-    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (model id: {eng.name})",
+        def load(a=a, after=after):
+            eng, params = build(a, sleepable=after is not None)
+            if a.warmup if a.warmup is not None else a.device == "cuda":
+                print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
+                print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
+            return eng, params
+        eng, params = load()
+        host = ModelHost(eng, after, lambda load=load: load()[0], params)
+        del eng                                  # the host holds it alone, so /unload can free it
+        if i + 1 < len(models) and host.can_sleep:
+            host.sleep()                         # room for loading the next one
+        hosts.append(host)
+        print(f"{host.name}: " + (f"sleeps after {after:g} s without requests (--sleep-after off: never)"
+                                  if after is not None else "stays awake"), file=sys.stderr)
+    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (models: {', '.join(h.name for h in hosts)})",
           file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
         _sync_debug()
-    app = create_app(eng, params, after, load=lambda: load()[0])
-    del eng                                      # the app holds it alone, so /unload can free it
+    app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
@@ -303,7 +354,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("serve", help="OpenAI-compatible HTTP server")
-    add_common(p)
+    add_common(p, several=True)
     p.add_argument("--host", default=DEFAULT_HOST, help="use 0.0.0.0 to allow other devices")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
@@ -314,7 +365,13 @@ def main(argv=None):
     p.add_argument("--kv-ram-mb", type=int, default=None,
                    help="RAM for cached conversations that leave the GPU (default: up to 4096 if the model can sleep, "
                         "else 0)")
-    p.set_defaults(func=cmd_serve)
+    p.add_argument("--gpu-mb", type=int, default=None,
+                   help="with several models: what the weights and KV pools of those awake at once may take "
+                        "(default: all that is free)")
+    p.add_argument("--turn", type=float, default=2.0,
+                   help="with several busy models that do not fit together: seconds each holds the GPU while another "
+                        "waits")
+    p.set_defaults(func=cmd_serve, parser=p)
 
     p = sub.add_parser("bench", help="measure prefill/decode speed")
     p.add_argument("--model", default=DEFAULT_MODEL)

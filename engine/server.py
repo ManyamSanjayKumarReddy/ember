@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .engine import TRACE, Chunk, Engine
 from .gpu_memory import GPUMemoryFull
 from .lifecycle import ModelHost, Refused
+from .pool import ModelPool
 from .metrics import render
 
 PROFILE = __import__("os").environ.get("EMBER_PROFILE", "")   # Step 86c, e.g. "6:120"
@@ -40,6 +41,7 @@ _DONE = object()
 
 @dataclass
 class GenRequest:
+    host: ModelHost
     prompt_ids: list[int]
     params: SamplingParams
     loop: asyncio.AbstractEventLoop
@@ -70,8 +72,8 @@ class Scheduler:
     and leave between steps, so a new request never waits for others to finish.
     """
 
-    def __init__(self, host: ModelHost):
-        self.host = host
+    def __init__(self, pool: ModelPool):
+        self.pool = pool                            # Step 94: one or more models
         self.queue: queue.Queue = queue.Queue()     # GenRequests, and functions to run in between (`do`)
         self.pending: list[tuple[GenRequest, Any]] = []   # this step's chunks
         threading.Thread(target=self._worker, daemon=True, name="engine-worker").start()
@@ -82,13 +84,16 @@ class Scheduler:
         self.queue.put((fn, fut))
         return asyncio.wrap_future(fut)
 
-    def expect(self) -> None:
-        """A request has arrived and is still being tokenized: start waking the model now (Step 93; VISION M6)."""
-        if self.host.state in ("asleep", "unloaded"):
-            self.queue.put((self.host.ensure_active, concurrent.futures.Future()))
+    def expect(self, host: ModelHost) -> None:
+        """A request has arrived and is still being tokenized: start waking its model now (Step 93; VISION M6)."""
+        if host.state in ("asleep", "unloaded"):
+            def announce(now=time.perf_counter()):
+                if host.state != "active":
+                    host.expected = now
+            self.queue.put((announce, concurrent.futures.Future()))
 
-    def submit(self, prompt_ids: list[int], params: SamplingParams, t0: float) -> GenRequest:
-        req = GenRequest(prompt_ids, params, asyncio.get_running_loop(), t0=t0)
+    def submit(self, host: ModelHost, prompt_ids: list[int], params: SamplingParams, t0: float) -> GenRequest:
+        req = GenRequest(host, prompt_ids, params, asyncio.get_running_loop(), t0=t0)
         self.queue.put(req)
         if TRACE:
             print(f"[submit] {time.perf_counter():.4f}", file=sys.stderr, flush=True)
@@ -97,7 +102,12 @@ class Scheduler:
     def _handle(self, item) -> None:
         """A request, or a function from `do`."""
         if isinstance(item, GenRequest):
-            return self._admit(item)
+            item.host.touch()
+            if item.host.state == "active":
+                self._admit(item)
+            else:
+                item.host.pending.append(item)      # until the pool has its model on the GPU
+            return
         fn, fut = item
         try:
             fut.set_result(fn())
@@ -105,26 +115,31 @@ class Scheduler:
             fut.set_exception(e)
 
     def _fail(self, req: GenRequest, e: Exception) -> None:
-        self.host.metrics.requests["error"] += 1
+        req.host.metrics.requests["error"] += 1
         req.emit(e)
         req.emit(_DONE)
 
+    def _fail_all(self, host: ModelHost, e: Exception) -> None:
+        reqs, host.pending = host.pending, []
+        if host.engine is not None:
+            reqs += [seq.owner for seq in host.engine.abort_all() if seq.owner is not None]
+        host.expected = host.paused_at = None
+        for req in reqs:
+            self._fail(req, e)
+
     def _first_token(self, req: GenRequest) -> None:
-        req.first, m = False, self.host.metrics
+        req.first, m = False, req.host.metrics
         if req.found != "active":
-            self.host.settle()
-            req.wake_s = self.host.last_wake.seconds
+            req.host.settle()
+            req.wake_s = req.host.last_wake.seconds
         (m.ttft if req.found == "active" else m.cold_ttft).observe(time.perf_counter() - req.t0)
 
     def _admit(self, req: GenRequest):
-        host, m = self.host, self.host.metrics
+        """To its engine; the model is active."""
+        host, m = req.host, req.host.metrics
         if req.cancelled:
             m.requests["cancelled"] += 1
             return
-        try:
-            engine = host.ensure_active()
-        except Exception as e:                      # no room on the GPU, or the model's files are gone
-            return self._fail(req, e)
         if host.last_wake is not None and req.t0 < host.last_wake.ready:
             req.found = host.last_wake.found
 
@@ -145,30 +160,55 @@ class Scheduler:
             if chunk.finish_reason:
                 self.pending.append((req, _DONE))
         try:
-            seq = engine.new_sequence(req.prompt_ids, req.params, on_chunk=on_chunk)
+            seq = host.engine.new_sequence(req.prompt_ids, req.params, on_chunk=on_chunk)
         except ValueError as e:              # e.g. prompt too long
             return self._fail(req, e)
         seq.owner = req
-        engine.submit(seq)
+        host.engine.submit(seq)
+
+    def _idle_sleep(self) -> None:
+        """Models without requests for --sleep-after seconds leave the GPU."""
+        for host in self.pool.hosts.values():
+            if host.idle_left() == 0:
+                try:
+                    host.sleep("idle")
+                except Exception as e:
+                    print(f"[ember] could not put {host.name} to sleep: {e}", file=sys.stderr, flush=True)
+                    host.touch()                     # try again in a while
+
+    def _drop_cancelled(self) -> None:
+        """Clients that went away."""
+        for host in self.pool.hosts.values():
+            eng = host.engine
+            if eng is not None and eng.has_work():
+                for seq in eng.running + eng.waiting:
+                    if seq.owner is not None and seq.owner.cancelled and not seq.cancelled:
+                        seq.cancelled = True
+                        host.metrics.requests["cancelled"] += 1
+                if host.state != "active":           # a paused model: nobody steps it, so clean up here
+                    eng.waiting = [seq for seq in eng.waiting if not seq.cancelled]
+                    if not eng.waiting:
+                        host.paused_at = None
+            if host.pending:
+                gone = [r for r in host.pending if r.cancelled]
+                host.metrics.requests["cancelled"] += len(gone)
+                host.pending = [r for r in host.pending if not r.cancelled]
 
     def _worker(self):
-        host = self.host
+        pool = self.pool
         while True:
             n_new = 0
-            if not (host.engine is not None and host.engine.has_work()):
+            if pool.next_to_step() is None and not pool.waiting():      # nothing to do: wait for a request
+                left = [t for t in (h.idle_left() for h in pool.hosts.values()) if t is not None]
                 try:
-                    item = self.queue.get(timeout=host.idle_left())     # nothing to do: wait for a request
-                except queue.Empty:                                     # none for --sleep-after seconds
-                    try:
-                        host.sleep("idle")
-                    except Exception as e:
-                        print(f"[ember] could not put {host.name} to sleep: {e}", file=sys.stderr, flush=True)
-                        host.touch()                 # try again in a while
+                    item = self.queue.get(timeout=min(left, default=None))
+                except queue.Empty:
+                    self._idle_sleep()
                     continue
                 self._handle(item)
                 del item
                 n_new = 1
-            while True:                              # admit everything that has arrived
+            while True:                              # take everything that has arrived
                 try:
                     self._handle(self.queue.get_nowait())
                     n_new += 1
@@ -176,32 +216,37 @@ class Scheduler:
                     break
             if TRACE and n_new:                      # Step 80a: when requests reach the engine
                 print(f"[arrive] {time.perf_counter():.4f} {n_new}", file=sys.stderr, flush=True)
-            eng = host.engine
-            if eng is None or not eng.has_work():    # only a function ran
-                eng = None                           # (a reference here would keep an unloaded model in memory)
+            self._drop_cancelled()
+            self._idle_sleep()
+            for i, host in enumerate(pool.waiting()):       # the longest waiting may make others leave
+                try:
+                    if pool.activate(host, evict=i == 0):
+                        reqs, host.pending = host.pending, []
+                        for req in reqs:
+                            self._admit(req)
+                except Exception as e:               # no room on the GPU, or the model's files are gone
+                    self._fail_all(host, e)
+            self._flush()                            # what a paused model's last step brought
+            host = pool.next_to_step()
+            if host is None:
                 continue
-            for seq in eng.running + eng.waiting:    # clients that went away
-                if seq.owner is not None and seq.owner.cancelled and not seq.cancelled:
-                    seq.cancelled = True
-                    host.metrics.requests["cancelled"] += 1
+            t0 = time.perf_counter()
             try:
                 if PROFILE:                          # Step 86c
-                    self._profile_tick()
-                eng.step()
+                    self._profile_tick(host.engine)
+                host.engine.step()
                 self._flush()
             except Exception as e:                   # report to every affected client
                 self._flush()
-                for seq in eng.abort_all():
-                    if seq.owner is not None:
-                        self._fail(seq.owner, e)
+                self._fail_all(host, e)
+            host.gpu_time += time.perf_counter() - t0
             host.touch()
-            eng = None
 
-    def _profile_tick(self):
+    def _profile_tick(self, engine: Engine):
         """Step 86c: EMBER_PROFILE=<steps>:<skip>: once `skip` steps have run with at least 120 sequences, profile the
         next `steps` steps (CPU + GPU, PyTorch profiler) and write a Chrome trace to EMBER_PROFILE_OUT."""
         n, skip = (int(x) for x in PROFILE.split(":"))
-        if len(self.host.engine.running) >= 120:
+        if len(engine.running) >= 120:
             self._full_steps = getattr(self, "_full_steps", 0) + 1
         k = getattr(self, "_full_steps", 0) - skip
         if k == 1:
@@ -219,16 +264,6 @@ class Scheduler:
         if self.pending:
             items, self.pending = self.pending, []
             items[0][0].loop.call_soon_threadsafe(_deliver, items)
-
-    @property
-    def active(self) -> int:
-        e = self.host.engine
-        return len(e.running) if e is not None else 0
-
-    @property
-    def waiting(self) -> int:
-        e = self.host.engine
-        return self.queue.qsize() + (len(e.waiting) if e is not None else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -271,15 +306,28 @@ class SleepAfterBody(BaseModel):
     seconds: float | None = Field(ge=0)          # null: never by itself
 
 
-def create_app(engine: Engine, defaults: SamplingParams, sleep_after: float | None = None, load=None) -> FastAPI:
-    """sleep_after, load: see lifecycle.ModelHost (Step 93)."""
+def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None = None,
+               sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0) -> FastAPI:
+    """models: one engine (defaults, sleep_after, load: see lifecycle.ModelHost), or several models' hosts (Step 94;
+    limit_bytes, turn: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
+    not free it."""
     app = FastAPI(title="ember")
-    host = app.state.host = ModelHost(engine, sleep_after, load)
-    sched = Scheduler(host)
-    name, max_seq, tokenizer = host.name, host.max_seq, host.tokenizer
-    del engine                                   # `host` alone holds it, so that it can be unloaded
+    hosts = models if isinstance(models, list) else [ModelHost(models, sleep_after, load, defaults)]
+    del models
+    pool = app.state.pool = ModelPool(hosts, limit_bytes, turn)
+    app.state.host = hosts[0]
+    sched = Scheduler(pool)
 
-    def params_from(body: _Common) -> SamplingParams:
+    def find(model: str | None) -> ModelHost:
+        """The model a request names. With one model any name will do, as before."""
+        if model is None or len(hosts) == 1:
+            return hosts[0]
+        if model not in pool.hosts:
+            raise HTTPException(404, f"No model {model!r} here; there are: {', '.join(pool.hosts)}")
+        return pool.hosts[model]
+
+    def params_from(body: _Common, host: ModelHost) -> SamplingParams:
+        defaults = host.defaults
         p = SamplingParams(**{**defaults.__dict__, "stop": []})
         p.ignore_eos = body.ignore_eos
         for key in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "seed"):
@@ -291,11 +339,12 @@ def create_app(engine: Engine, defaults: SamplingParams, sleep_after: float | No
             p.stop = [body.stop] if isinstance(body.stop, str) else list(body.stop)
         return p
 
-    async def run(prompt_ids, params, http_req: HTTPRequest, is_chat: bool, body: _Common,
-                  t0: float, cold: bool):
-        if len(prompt_ids) >= max_seq:
-            raise HTTPException(400, f"Prompt is {len(prompt_ids)} tokens; limit {max_seq - 1}")
-        req = sched.submit(prompt_ids, params, t0)
+    async def run(host: ModelHost, prompt_ids, http_req: HTTPRequest, is_chat: bool, body: _Common, t0: float,
+                  cold: bool):
+        name = host.name
+        if len(prompt_ids) >= host.max_seq:
+            raise HTTPException(400, f"Prompt is {len(prompt_ids)} tokens; limit {host.max_seq - 1}")
+        req = sched.submit(host, prompt_ids, params_from(body, host), t0)
         rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         kind = "chat.completion" if is_chat else "text_completion"
@@ -395,68 +444,80 @@ def create_app(engine: Engine, defaults: SamplingParams, sleep_after: float | No
 
         return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers())
 
-    @app.get("/health")
-    async def health():
+    def health_of(host: ModelHost) -> dict:
         engine = host.engine
-        out = {"status": "ok", "model": name, "state": host.state, "running": sched.active, "waiting": sched.waiting}
+        out = {"state": host.state, "running": len(engine.running) if engine else 0,
+               "waiting": len(host.pending) + (len(engine.waiting) if engine else 0)}
         if engine is None:
             return out
-        pc, pool = engine.prefix_cache, engine.model.kv_pool()
+        pc, kv = engine.prefix_cache, engine.model.kv_pool()
         return {**out,
                 "prefix_cache": {"cached_blocks": pc.n_cached(), "idle_mb": round(pc.nbytes() / 2**20, 1),
                                  "hits": pc.hits, "lookups": pc.lookups},
                 # paged KV cache (Step 53): `used` = blocks held by running requests; cached blocks nobody
                 # uses are counted as available (the pool takes them back) and shown as prefix_cache.idle_mb
-                "kv_pool": {"blocks": pool.n_blocks, "used": pool.n_blocks - pool.n_free,
-                            "mb_used": round((pool.n_blocks - pool.n_free) * pool.block_bytes() / 2**20, 1),
-                            "mb_total": round(pool.n_blocks * pool.block_bytes() / 2**20, 1)}}
+                "kv_pool": {"blocks": kv.n_blocks, "used": kv.n_blocks - kv.n_free,
+                            "mb_used": round((kv.n_blocks - kv.n_free) * kv.block_bytes() / 2**20, 1),
+                            "mb_total": round(kv.n_blocks * kv.block_bytes() / 2**20, 1)}}
+
+    @app.get("/health")
+    async def health():
+        if len(hosts) == 1:
+            one = health_of(hosts[0])
+            return {"status": "ok", "model": hosts[0].name, **one, "waiting": one["waiting"] + sched.queue.qsize()}
+        return {"status": "ok", "arriving": sched.queue.qsize(), "models": {h.name: health_of(h) for h in hosts}}
 
     @app.get("/v1/models")
-    async def models():
-        return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "local",
-                                            "context_length": max_seq, **host.info()}]}
+    async def models_list():
+        return {"object": "list", "data": [{"id": h.name, "object": "model", "owned_by": "local",
+                                            "context_length": h.max_seq, **h.info()} for h in hosts]}
 
     # Step 93: sleep, wake and unload by hand (VISION F13)
     async def control(model_id: str, fn) -> dict:
-        if model_id != name:
-            raise HTTPException(404, f"No model {model_id!r} here; this server has {name!r}")
+        host = pool.hosts.get(model_id)
+        if host is None:
+            raise HTTPException(404, f"No model {model_id!r} here; there are: {', '.join(pool.hosts)}")
         t0 = time.perf_counter()
         try:
-            await sched.do(fn)
+            await sched.do(lambda: fn(host))
         except Refused as e:
             raise HTTPException(409, str(e))
         except GPUMemoryFull as e:
-            raise HTTPException(503, f"No room on the GPU to wake {name}: {e}")
-        return {"id": name, **host.info(), "ms": round((time.perf_counter() - t0) * 1e3, 1)}
+            raise HTTPException(503, f"No room on the GPU: {e}")
+        return {"id": host.name, **host.info(), "ms": round((time.perf_counter() - t0) * 1e3, 1)}
 
     @app.post("/v1/models/{model_id:path}/sleep")
     async def sleep(model_id: str):
-        return await control(model_id, host.sleep)
+        return await control(model_id, lambda host: host.sleep())
 
     @app.post("/v1/models/{model_id:path}/wake")
     async def wake(model_id: str):
-        return await control(model_id, lambda: (host.ensure_active(), host.settle(wait=True)) and None)
+        def fn(host):
+            if not pool.activate(host):
+                raise Refused(f"the GPU is busy; {host.name} would get its turn in a moment. A request waits for it")
+            host.settle(wait=True)
+        return await control(model_id, fn)
 
     @app.post("/v1/models/{model_id:path}/unload")
     async def unload(model_id: str):
-        return await control(model_id, host.unload)
+        return await control(model_id, lambda host: host.unload())
 
     @app.post("/v1/models/{model_id:path}/sleep_after")
     async def set_sleep_after(model_id: str, body: SleepAfterBody):
-        def change():
+        def change(host):
             if body.seconds is not None and not host.can_sleep:
-                raise Refused(f"{name} cannot sleep: the server runs with sleep off, or on a CPU")
+                raise Refused(f"{host.name} cannot sleep: the server runs with sleep off, or on a CPU")
             host.sleep_after = body.seconds
         return await control(model_id, change)
 
-    @app.get("/metrics", response_class=PlainTextResponse)
-    async def metrics():
+    def rows_of(host: ModelHost) -> list[tuple]:
         m, info, engine = host.metrics, host.info(), host.engine
         rows = [
             ("requests_total", "counter", "Finished requests, by how they ended",
              {("reason", k): v for k, v in m.requests.items()}),
-            ("requests_running", "gauge", "Requests being computed", sched.active),
-            ("requests_waiting", "gauge", "Requests in the queue", sched.waiting),
+            ("requests_running", "gauge", "Requests being computed", len(engine.running) if engine else 0),
+            ("requests_waiting", "gauge", "Requests in the queue",
+             len(host.pending) + (len(engine.waiting) if engine else 0)),
             ("prompt_tokens_total", "counter", "Prompt tokens of finished requests", m.prompt_tokens),
             ("cached_prompt_tokens_total", "counter", "Prompt tokens not read again (prefix cache)", m.cached_tokens),
             ("generated_tokens_total", "counter", "Tokens generated", m.generated_tokens),
@@ -467,42 +528,52 @@ def create_app(engine: Engine, defaults: SamplingParams, sleep_after: float | No
             ("load_seconds", "histogram", "Unloaded to ready", m.load),
             ("sleeps_total", "counter", "Times the model went to sleep, by cause",
              {("cause", k): v for k, v in m.sleeps.items()}),
+            ("pauses_total", "counter", "Times it left the GPU in the middle of requests, for another model", m.pauses),
+            ("step_seconds_total", "counter", "Time spent on this model's steps", host.gpu_time),
             ("model_state", "gauge", "1 for the state the model is in",
              {("state", s): int(s == info["state"]) for s in ("active", "waking", "asleep", "loading", "unloaded")}),
             ("model_last_used_timestamp_seconds", "gauge", "When the model last worked", info["last_used"]),
             ("model_device_bytes", "gauge", "Weights and KV pool on the device", info["device_mb"] * 2**20),
             ("model_pinned_ram_bytes", "gauge", "RAM held for sleeping", info["pinned_ram_mb"] * 2**20)]
         if engine is not None:
-            pool, store = engine.model.kv_pool(), engine.prefix_cache.store
-            rows += [("kv_blocks", "gauge", "Blocks in the KV pool", pool.n_blocks),
-                     ("kv_blocks_used", "gauge", "Blocks held by running requests", pool.n_blocks - pool.n_free),
+            kv, store = engine.model.kv_pool(), engine.prefix_cache.store
+            rows += [("kv_blocks", "gauge", "Blocks in the KV pool", kv.n_blocks),
+                     ("kv_blocks_used", "gauge", "Blocks held by running requests", kv.n_blocks - kv.n_free),
                      ("kv_blocks_cached", "gauge", "Blocks of cached conversations on the device",
                       engine.prefix_cache.n_cached())]
             if store is not None:
                 rows += [("kv_ram_blocks_cached", "gauge", "Blocks of cached conversations in RAM", store.n_cached()),
                          ("kv_blocks_saved_total", "counter", "Blocks copied to RAM", store.saved),
                          ("kv_blocks_restored_total", "counter", "Blocks copied back", store.restored)]
+        return rows
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def metrics():
+        server = []
         if torch.cuda.is_initialized():
             free, total = torch.cuda.mem_get_info()
-            rows.append(("gpu_memory_used_bytes", "gauge", "GPU memory in use by all processes", total - free))
-        return PlainTextResponse(render(rows, name), media_type="text/plain; version=0.0.4")
+            server.append(("gpu_memory_used_bytes", "gauge", "GPU memory in use by all processes", total - free))
+        return PlainTextResponse(render({h.name: rows_of(h) for h in hosts}, server),
+                                 media_type="text/plain; version=0.0.4")
 
     @app.post("/v1/chat/completions")
     async def chat_completions(body: ChatBody, http_req: HTTPRequest):
+        host = find(body.model)
         t0, cold = time.perf_counter(), host.state != "active"
-        sched.expect()
+        sched.expect(host)
         messages = [{**m, "content": _text_content(m.get("content"))} for m in body.messages]
         try:
-            ids = await asyncio.to_thread(tokenizer.encode_chat, messages)     # Step 88: off the event loop
+            ids = await asyncio.to_thread(host.tokenizer.encode_chat, messages)     # Step 88: off the event loop
         except Exception as e:
             raise HTTPException(400, f"Could not format messages: {e}")
-        return await run(ids, params_from(body), http_req, True, body, t0, cold)
+        return await run(host, ids, http_req, True, body, t0, cold)
 
     @app.post("/v1/completions")
     async def completions(body: CompletionBody, http_req: HTTPRequest):
+        host = find(body.model)
         t0, cold = time.perf_counter(), host.state != "active"
-        sched.expect()
-        ids = await asyncio.to_thread(tokenizer.encode, body.prompt)        # Step 88: off the event loop
-        return await run(ids, params_from(body), http_req, False, body, t0, cold)
+        sched.expect(host)
+        ids = await asyncio.to_thread(host.tokenizer.encode, body.prompt)        # Step 88: off the event loop
+        return await run(host, ids, http_req, False, body, t0, cold)
 
     return app

@@ -26,33 +26,37 @@ class Metrics:
         self.cold_ttft = Histogram()            # the same for requests that found the model asleep or unloaded
         self.wake = Histogram()                 # until the weights are on the GPU
         self.load = Histogram()
-        self.sleeps = {"idle": 0, "request": 0}
+        self.sleeps = {"idle": 0, "request": 0, "room": 0}     # room: another model needed its place
+        self.pauses = 0
 
 
 def _num(x) -> str:
     return repr(round(x, 6)) if isinstance(x, float) else str(x)
 
 
-def render(rows: list[tuple[str, str, str, object]], model: str) -> str:
-    """rows: (name, type, help, value); value: a number, {label=value pair: number} or a Histogram."""
-    esc = model.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    out = []
+def render(models: dict[str, list[tuple]], server: list[tuple] = ()) -> str:
+    """models: name -> rows of (metric, type, help, value); value: a number, {(label, value): number} or a Histogram.
+    server: rows that belong to no model. All values of one metric must stand together, so rows are grouped by it."""
+    out: dict[str, list[str]] = {}
 
-    def line(name, value, extra=""):
-        out.append(f'{name}{{model="{esc}"{extra}}} {_num(value)}')
-    for name, kind, text, value in rows:
+    def line(lines, name, value, labels):
+        text = ",".join(f'{k}="{v}"' for k, v in labels)
+        lines.append(f"{name}{{{text}}} {_num(value)}" if text else f"{name} {_num(value)}")
+    rows = [([("model", m.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n"))], r)
+            for m, rs in models.items() for r in rs] + [([], r) for r in server]
+    for who, (name, kind, text, value) in rows:
         name = "ember_" + name
-        out += [f"# HELP {name} {text}", f"# TYPE {name} {kind}"]
+        lines = out.setdefault(name, [f"# HELP {name} {text}", f"# TYPE {name} {kind}"])
         if isinstance(value, Histogram):
-            n, counts = 0, list(value.counts)
-            for bound, c in zip([*value.bounds, "+Inf"], counts):
+            n = 0
+            for bound, c in zip([*value.bounds, "+Inf"], list(value.counts)):
                 n += c
-                line(name + "_bucket", n, f',le="{bound}"')
-            line(name + "_sum", value.sum)
-            line(name + "_count", n)
+                line(lines, name + "_bucket", n, who + [("le", bound)])
+            line(lines, name + "_sum", value.sum, who)
+            line(lines, name + "_count", n, who)
         elif isinstance(value, dict):
-            for (label, v), x in value.items():
-                line(name, x, f',{label}="{v}"')
+            for label, x in value.items():
+                line(lines, name, x, who + [label])
         else:
-            line(name, value)
-    return "\n".join(out) + "\n"
+            line(lines, name, value, who)
+    return "\n".join(x for lines in out.values() for x in lines) + "\n"

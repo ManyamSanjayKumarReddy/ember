@@ -88,8 +88,8 @@ class Sleeper:
         return sum(n for a in self.arenas for _, n, _ in a._pieces)
 
     # ------------------------------------------------------------------ sleep and wake
-    def sleep(self) -> float:
-        """Free the arenas. The KV cache's contents are lost. Returns the seconds it took."""
+    def sleep(self, keep_memory: bool = False) -> float:
+        """Free the arenas (keep_memory: for the model that wakes next, Step 94). The KV cache's contents are lost. Returns the seconds it took."""
         if self.asleep:
             return 0.0
         t0 = time.perf_counter()
@@ -97,7 +97,7 @@ class Sleeper:
             torch.cuda.synchronize(self.device)
         self.asleep = True
         for a in self.arenas:
-            a.unmap()
+            a.unmap(keep_memory)
         if self.cuda:
             torch.cuda.empty_cache()
         return time.perf_counter() - t0

@@ -16,6 +16,8 @@ import torch
 
 from .engine import Engine
 from .metrics import Metrics
+from .model import release_graph_memory
+from .sampler import SamplingParams
 
 
 class Refused(RuntimeError):
@@ -30,14 +32,23 @@ class Wake:
 
 
 class ModelHost:
-    def __init__(self, engine: Engine, sleep_after: float | None = None, load: Callable[[], Engine] | None = None):
-        """sleep_after: idle seconds before the model sleeps by itself; None: never. load: makes the engine again
+    def __init__(self, engine: Engine, sleep_after: float | None = None, load: Callable[[], Engine] | None = None,
+                 defaults: SamplingParams | None = None):
+        """defaults: sampling settings for requests that name none. sleep_after: idle seconds before the model sleeps by itself; None: never. load: makes the engine again
         after `unload`."""
         self.engine: Engine | None = engine
         self.name, self.max_seq, self.tokenizer = engine.name, engine.max_seq, engine.tokenizer
         self.can_sleep = engine.model.sleeper is not None
         self.sleep_after, self.load = sleep_after, load
-        self.state = "active"
+        self.defaults = defaults or SamplingParams()
+        self.cuda = engine.model.device.type == "cuda"
+        self.state = "asleep" if engine.asleep else "active"
+        self.pending: list = []                     # requests that wait for the model (server.GenRequest)
+        self.expected: float | None = None          # when a request was announced that has not arrived yet
+        self.paused_at: float | None = None
+        self.active_since = time.perf_counter()
+        self.gpu_time, self.stepping = 0.0, False   # pool.ModelPool.next_to_step
+        self._bytes = self._size()
         self.last_used = time.time()
         self.idle_since = time.perf_counter()
         self.last_wake: Wake | None = None
@@ -49,7 +60,7 @@ class ModelHost:
 
     def idle_left(self) -> float | None:
         """Seconds until the model should sleep by itself; None: it should not."""
-        if self.sleep_after is None or not self.can_sleep or self.state != "active":
+        if self.sleep_after is None or not self.can_sleep or self.state != "active" or self.busy():
             return None
         return max(0.0, self.idle_since + self.sleep_after - time.perf_counter())
 
@@ -72,6 +83,8 @@ class ModelHost:
             raise
         w.ready = time.perf_counter()
         self.last_wake, self.state = w, "active"
+        self.active_since, self.expected, self.paused_at = w.ready, None, None
+        self._bytes = self._size()
         self.touch()
         return self.engine
 
@@ -83,17 +96,22 @@ class ModelHost:
             if w.seconds is not None:
                 self.metrics.wake.observe(w.seconds)
 
-    def sleep(self, reason: str = "request") -> None:
+    def sleep(self, reason: str = "request", pause: bool = False, keep_memory: bool = False) -> None:
+        """pause: even while requests are running; they wait until the model is back (Step 94)."""
         if self.state == "asleep":
             return
         if not self.can_sleep:
             raise Refused(f"{self.name} cannot sleep: the server runs with sleep off, or on a CPU")
         if self.state != "active":
             raise Refused(f"{self.name} is {self.state}")
-        if self.engine.has_work():
+        if self.busy() and not pause:
             raise Refused(f"{self.name} is answering requests")
         self.settle(wait=True)
-        self.engine.sleep()
+        self._bytes = self._size()
+        if self.engine.has_work():
+            self.paused_at = time.perf_counter()
+            self.metrics.pauses += 1
+        self.engine.sleep(pause, keep_memory)
         self.state = "asleep"
         self.metrics.sleeps[reason] += 1
 
@@ -103,32 +121,52 @@ class ModelHost:
             return
         if self.load is None:
             raise Refused(f"{self.name} cannot be unloaded: this server could not load it again")
-        if self.engine.has_work():
+        if self.busy():
             raise Refused(f"{self.name} is answering requests")
         self.settle(wait=True)
         if self.can_sleep:
             self.engine.prefix_cache.clear()
             self.engine.sleep()                 # its arenas give their memory back
-        cuda = self.engine.model.device.type == "cuda"
         self.engine, self.state = None, "unloaded"
         gc.unfreeze()                           # Engine.warmup hid the engine from the garbage collector
         gc.collect()
-        if cuda:
+        if self.cuda:
+            release_graph_memory()
             torch.cuda.empty_cache()
             torch._C._host_emptyCache()         # pinned RAM goes back to the system too
+
+    # ------------------------------------------------------------------ for the pool (Step 94)
+    def busy(self) -> bool:
+        return bool(self.pending) or (self.engine is not None and self.engine.has_work())
+
+    def waiting_since(self) -> float | None:
+        """Since when a request has waited for this model to be on the device; None: none does."""
+        ts = [r.t0 for r in self.pending[:1]] + [t for t in (self.paused_at, self.expected) if t is not None]
+        return min(ts, default=None)
+
+    def _size(self) -> int:
+        e = self.engine
+        if e.model.sleeper is not None:
+            return e.model.sleeper.device_bytes()
+        pool = e.model.kv_pool()
+        return e.model.weight_bytes() + pool.n_blocks * pool.block_bytes()
+
+    def device_bytes(self) -> int:
+        """What its weights and KV pool take on the device now."""
+        return self._bytes if self.state in ("active", "waking", "loading") else 0
+
+    def bytes_needed(self) -> int:
+        """What it takes to bring the model back. Loading needs room for the weights twice, layer by layer: a guess."""
+        return self._bytes if self.state == "asleep" else int(self._bytes * 1.2)
 
     # ------------------------------------------------------------------ reading it (any thread)
     def info(self) -> dict:
         e = self.engine
-        on_device = in_ram = 0
+        in_ram = 0
         if e is not None and e.model.sleeper is not None:
-            s, store = e.model.sleeper, e.prefix_cache.store
-            on_device = 0 if s.asleep else s.device_bytes()
-            in_ram = s.host.nbytes + (store.host.n_blocks * store.host.block_bytes() if store else 0)
-        elif e is not None:
-            pool = e.model.kv_pool()
-            on_device = e.model.weight_bytes() + pool.n_blocks * pool.block_bytes()
+            store = e.prefix_cache.store
+            in_ram = e.model.sleeper.host.nbytes + (store.host.n_blocks * store.host.block_bytes() if store else 0)
         w = self.last_wake
         return {"state": self.state, "sleep_after": self.sleep_after, "last_used": round(self.last_used, 3),
-                "device_mb": round(on_device / 2**20), "pinned_ram_mb": round(in_ram / 2**20),
+                "device_mb": round(self.device_bytes() / 2**20), "pinned_ram_mb": round(in_ram / 2**20),
                 "last_wake_ms": round(w.seconds * 1e3, 1) if w and w.seconds is not None else None}

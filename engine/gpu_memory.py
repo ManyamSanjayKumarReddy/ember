@@ -13,7 +13,8 @@ import ctypes as C
 import torch
 
 ALIGN = 4096                      # tensors start on multiples of this
-CHUNK = 32 * 2**20                # memory is mapped in pieces of at least this
+CHUNK = 64 * 2**20                # memory is mapped in pieces of this size, so that any arena can use any piece
+_spare: list[C.c_uint64] = []     # pieces one model has given up and another is about to take (Step 94)
 
 
 class _Loc(C.Structure):
@@ -44,6 +45,16 @@ def _cu(name: str, *args) -> None:
         raise RuntimeError(f"{name} failed: CUDA error {rc}")
 
 
+def spare_bytes() -> int:
+    return len(_spare) * CHUNK
+
+
+def release_spare() -> None:
+    """Pieces nobody took go back to the GPU."""
+    while _spare:
+        _cu("cuMemRelease", _spare.pop())
+
+
 class Arena:
     """Tensors placed one after another in one address range of at most `capacity` bytes (addresses cost nothing)."""
 
@@ -58,8 +69,8 @@ class Arena:
             self._prop = _Prop(type=1, handles=0, loc=_Loc(1, self.gpu))
             g = C.c_size_t()
             _cu("cuMemGetAllocationGranularity", C.byref(g), C.byref(self._prop), 0)
-            self.grain = max(g.value, 1)
-            self.capacity = -(-max(capacity, 1) // self.grain) * self.grain
+            assert CHUNK % max(g.value, 1) == 0
+            self.capacity = -(-max(capacity, 1) // CHUNK) * CHUNK
             ptr = C.c_uint64()
             _cu("cuMemAddressReserve", C.byref(ptr), C.c_size_t(self.capacity), C.c_size_t(0), C.c_uint64(0),
                 C.c_uint64(0))
@@ -68,7 +79,7 @@ class Arena:
                                                                     self.capacity)
             self.bytes = torch.empty(0, dtype=torch.uint8, device=self.device).set_(storage, 0, (self.capacity,), (1,))
         else:
-            self.grain, self.capacity = 1, max(capacity, 1)
+            self.capacity = max(capacity, 1)
             self.bytes = torch.empty(self.capacity, dtype=torch.uint8)
 
     @property
@@ -94,46 +105,67 @@ class Arena:
         return out
 
     # ------------------------------------------------------------------ mapping
-    def _map_piece(self, off: int, n: int):
+    def _map_piece(self, off: int, n: int, access: bool = True):
         if self.device.type != "cuda":
             return None
         h, at = C.c_uint64(), C.c_uint64(self.ptr + off)
-        _cu("cuMemCreate", C.byref(h), C.c_size_t(n), C.byref(self._prop), C.c_uint64(0))
+        if _spare:
+            h = _spare.pop()
+        else:
+            _cu("cuMemCreate", C.byref(h), C.c_size_t(n), C.byref(self._prop), C.c_uint64(0))
         try:
             _cu("cuMemMap", at, C.c_size_t(n), C.c_size_t(0), h, C.c_uint64(0))
-            _cu("cuMemSetAccess", at, C.c_size_t(n), C.byref(_Access(_Loc(1, self.gpu), 3)), C.c_size_t(1))
+            if access:
+                self._access(off, n)
         except Exception:
             _cu("cuMemRelease", h)
             raise
         return h
 
-    def _unmap_piece(self, off: int, n: int, h) -> None:
-        if h is not None:
-            _cu("cuMemUnmap", C.c_uint64(self.ptr + off), C.c_size_t(n))
-            _cu("cuMemRelease", h)
+    def _access(self, off: int, n: int) -> None:
+        _cu("cuMemSetAccess", C.c_uint64(self.ptr + off), C.c_size_t(n), C.byref(_Access(_Loc(1, self.gpu), 3)),
+            C.c_size_t(1))
+
+    def _unmap(self, keep: bool) -> None:
+        if self.device.type == "cuda" and self._pieces:
+            _cu("cuMemUnmap", C.c_uint64(self.ptr), C.c_size_t(sum(n for _, n, _ in self._pieces)))
+            for _, _, h in self._pieces:
+                if keep:
+                    _spare.append(h)
+                else:
+                    _cu("cuMemRelease", h)
+        self._pieces = [(off, n, None) for off, n, _ in self._pieces]
 
     def _grow(self, end: int) -> None:
         have = sum(n for _, n, _ in self._pieces)
-        if end > have:
-            n = min(max(CHUNK, -(-(end - have) // self.grain) * self.grain), self.capacity - have)
+        while end > have:
+            n = min(CHUNK, self.capacity - have)
             self._pieces.append((have, n, self._map_piece(have, n)))
+            have += n
 
-    def unmap(self) -> None:
-        """Give the memory back. The GPU must be done with it (the caller synchronises)."""
+    def unmap(self, keep: bool = False) -> None:
+        """Give the memory back. The GPU must be done with it (the caller synchronises). keep: for another arena of
+        this process that is mapped next (Step 94); `release_spare` gives back what it did not take."""
         if not self.mapped:
             return
         self.mapped = False
         if self.device.type != "cuda":
             self.bytes.fill_(0xFF)                      # as good as gone
-        # one piece per arena from now on: fewer calls at the next wake
-        size = sum(n for _, n, _ in self._pieces)
-        for off, n, h in self._pieces:
-            self._unmap_piece(off, n, h)
-        self._pieces = [(0, size, None)] if size else []
+        self._unmap(keep)
 
     def map(self) -> None:
         """Memory behind every address that had some, contents undefined. GPUMemoryFull: nothing was mapped."""
         if self.mapped:
             return
-        self._pieces = [(off, n, self._map_piece(off, n)) for off, n, _ in self._pieces]
-        self.mapped = True
+        done = []
+        try:
+            for off, n, _ in self._pieces:
+                done.append((off, n, self._map_piece(off, n, access=False)))
+            if done and self.device.type == "cuda":
+                self._access(0, sum(n for _, n, _ in done))
+        except Exception:
+            todo, self._pieces = self._pieces, done
+            self._unmap(keep=False)
+            self._pieces = todo
+            raise
+        self._pieces, self.mapped = done, True

@@ -87,6 +87,7 @@ class Sequence:
         self.history = list(prompt_ids)
         self.cache: KVCache | None = None
         self.computed = 0
+        self.fill = len(prompt_ids)        # history[:fill] is read as a prompt (more after a pause, Step 94)
         # Draft model state for speculative decoding (Stage 6): its own KV cache
         # holding history[:draft_computed], and its own sampler.
         self.draft_cache: KVCache | None = None
@@ -115,7 +116,7 @@ class Sequence:
     # ------------------------------------------------------------- state
     @property
     def prefilling(self) -> bool:
-        return self.computed < len(self.prompt)
+        return self.computed < self.fill
 
     @property
     def done(self) -> bool:
@@ -124,7 +125,7 @@ class Sequence:
     def next_tokens(self, budget: int) -> list[int]:
         """Tokens to feed this step: a prompt chunk, or the last sampled token."""
         if self.prefilling:
-            return self.prompt[self.computed:self.computed + budget]
+            return self.history[self.computed:min(self.computed + budget, self.fill)]
         return [self.history[-1]]          # sampled last step, not yet in the cache
 
     def advance(self, n_fed: int, logits: torch.Tensor) -> None:
@@ -182,6 +183,10 @@ class Sequence:
     def drain(self) -> list[Chunk]:
         out, self.outbox = self.outbox, []
         return out
+
+    def to_read(self) -> list[int]:
+        """What must be in the KV cache before the next token: the prompt; after a pause also the reply so far."""
+        return self.prompt if self.fill == len(self.prompt) else self.history[:self.fill]
 
     def cached_tokens(self) -> list[int]:
         """Exactly the tokens whose K/V are in the cache (for the prefix cache)."""

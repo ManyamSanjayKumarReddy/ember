@@ -168,8 +168,8 @@ def _waits_for_prefix(prompt: list[int], filling: list) -> bool:
     if PREFIX_WAIT_MIN <= 0:
         return False
     for r in filling:
-        if r.computed + BLOCK_SIZE <= len(r.prompt):
-            common = _common_prefix(prompt, r.prompt)
+        if r.computed + BLOCK_SIZE <= r.fill:
+            common = _common_prefix(prompt, r.to_read())
             if common >= PREFIX_WAIT_MIN and common - r.computed >= BLOCK_SIZE:
                 return True
     return False
@@ -287,19 +287,35 @@ class Engine:
     def asleep(self) -> bool:
         return self.model.sleeper is not None and self.model.sleeper.asleep
 
-    def sleep(self) -> float:
-        """The model leaves the device; the next request (or `wake`) brings it back. Only between requests. Cached
-        conversations go to RAM (Step 92) and return one by one, when continued. Returns the seconds it took."""
+    def sleep(self, pause: bool = False, keep_memory: bool = False) -> float:
+        """The model leaves the device; the next request (or `wake`) brings it back. Only between requests, unless
+        `pause` (Step 94). Cached conversations go to RAM (Step 92) and return one by one, when continued. keep_memory:
+        see gpu_memory.Arena.unmap. Returns the seconds it took."""
         if self.model.sleeper is None:
             raise RuntimeError("this engine was not made sleepable (Engine(sleepable=True))")
-        if self.has_work():
-            raise RuntimeError("requests are running")
         if self.asleep:
             return 0.0
         t0 = time.perf_counter()
+        if pause:
+            self.pause()
+        elif self.has_work():
+            raise RuntimeError("requests are running")
         self.prefix_cache.put_away()
-        self.model.sleeper.sleep()                      # waits for the copies, then frees the memory
+        self.model.sleeper.sleep(keep_memory)           # waits for the copies, then frees the memory
         return time.perf_counter() - t0
+
+    def pause(self) -> None:
+        """Running requests go back to the front of the queue (Step 94). Their KV blocks become cached ones, so that
+        when they are admitted again only their last token is read again."""
+        if self._chain is not None:
+            self._chain_step(time.perf_counter(), launch=False)
+        paused, self.running = self.running, []
+        for seq in paused:
+            self.seen.give_back(seq.slot)
+            seq.slot = None
+            self.prefix_cache.release(seq.cache, seq.cached_tokens())
+            seq.cache, seq.computed, seq.fill = None, 0, len(seq.history)
+        self.waiting = paused + self.waiting
 
     def wake(self) -> float:
         return self.model.sleeper.wake() if self.asleep else 0.0
@@ -351,7 +367,8 @@ class Engine:
             if seq.cancelled:
                 self.waiting.pop(i)
                 continue
-            if filling and _waits_for_prefix(seq.prompt, filling):
+            tokens = seq.to_read()
+            if filling and _waits_for_prefix(tokens, filling):
                 i += 1
                 continue
             need = pool.blocks_for(len(seq.prompt) + seq.max_new)
@@ -363,8 +380,10 @@ class Engine:
             self.waiting.pop(i)
             # A KV cache with room for this request, possibly already holding a
             # prefix of its prompt from an earlier request (Stage 4).
-            seq.cache, reused = self.prefix_cache.acquire(seq.prompt, len(seq.prompt) + seq.max_new)
-            seq.computed = seq.stats.cached_tokens = reused
+            seq.cache, reused = self.prefix_cache.acquire(tokens, len(seq.prompt) + seq.max_new)
+            seq.computed = reused
+            if tokens is seq.prompt:                # not after a pause (Step 94)
+                seq.stats.cached_tokens = reused
             seq.slot, seq.seen_done = self.seen.take(clear=False), 0
             new_slots.append(seq.slot)
             self.running.append(seq)
@@ -596,15 +615,15 @@ class Engine:
         return all(not s.cancelled and not s.done and s.stats.completion_tokens + 1 < s.max_new
                    for s in prev.seqs)
 
-    def _chain_step(self, t0: float) -> bool:
+    def _chain_step(self, t0: float, launch: bool = True) -> bool:
         """Launch the next decode step with prev's tokens as its inputs (on the device), then handle prev's tokens
-        on the host while the GPU runs it."""
+        on the host while the GPU runs it. launch=False: only the latter (`pause`)."""
         prev, self._chain = self._chain, None
         n_waiting = len(self.waiting)
         nxt = None
         t1 = time.perf_counter()
         t_fwd = 0.0
-        if self._chainable(prev):
+        if launch and self._chainable(prev):
             seqs = prev.seqs
             if any(s.params.repetition_penalty != 1.0 for s in seqs):       # prev's tokens count as seen now
                 self.seen.mark(_dev([s.slot for s in seqs], self.seen.mask.device), prev.tokens)

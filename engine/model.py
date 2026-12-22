@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import time
+import weakref
 import sys
 import math
 from collections import OrderedDict, deque
@@ -406,6 +407,32 @@ def _pad_rows(rows: torch.Tensor) -> torch.Tensor:
     return rows if m == n else torch.cat([rows, rows[-1:].expand(m - n)])
 
 
+_graph_memory: tuple | None = None      # (pool handle, the empty graph that keeps the pool alive)
+_live_graphs: weakref.WeakSet = weakref.WeakSet()
+
+
+def _graph_pool(graph):
+    """Work memory for the graphs of every model (Step 94). Only one graph runs at a time, on one stream, and nothing but
+    its output (which stays allocated, so no other graph gets that memory) is read after it: so they can all share.
+    PyTorch retires a pool when its last graph dies (recording a new one may collect the old ones first), and using it
+    again is an error: an empty graph of our own prevents that."""
+    global _graph_memory
+    if _graph_memory is None:
+        keeper, handle = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+        with torch.cuda.graph(keeper, pool=handle):
+            pass
+        _graph_memory = handle, keeper
+    _live_graphs.add(graph)
+    return _graph_memory[0]
+
+
+def release_graph_memory() -> None:
+    """After a model was unloaded: if no graph is left, their shared memory can go too."""
+    global _graph_memory
+    if not len(_live_graphs):
+        _graph_memory = None
+
+
 class DecodeGraphs:
     """Steps on static buffers, replayed as CUDA graphs (BUILD_LOG Step 57; any rows since Step 67).
 
@@ -508,7 +535,7 @@ class DecodeGraphs:
                     m._decode_step(buf, n, self.W)
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, pool=_graph_pool(graph)):
                 logits = m._decode_step(buf, n, self.W)
         else:
             logits = None

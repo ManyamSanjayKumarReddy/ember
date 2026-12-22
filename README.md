@@ -3,8 +3,8 @@
 An LLM inference engine built from scratch, for full control and for performance measured against vLLM, SGLang
 and llama.cpp. It also serves as a step-by-step record of how such an engine works. Its focus: fast decoding **on both CPU and GPU**, models
 that **sleep and wake in a fraction of a second** (on by default, can be switched off; conversations are kept in
-CPU RAM while asleep), and **several models sharing one GPU**. Today it serves one model on the CPU or on an NVIDIA
-GPU, with an OpenAI-compatible API; sleep/wake and several models are next (Stage 10).
+CPU RAM while asleep), and **several models sharing one GPU**. It serves models on the CPU or on an NVIDIA GPU with an
+OpenAI-compatible API. Sleep/wake and several models work on the GPU today; on the CPU they are next (Stage 10).
 
 🎯 **[docs/VISION.md](docs/VISION.md)**: why Ember exists, how "faster" is measured, and the locked feature list
 and stage plan.
@@ -21,6 +21,15 @@ and stage plan.
 (read a stage's section before that stage in the build log).
 
 ## Quick start
+
+Install (Linux, Python 3.12; these are the versions Ember is tested with). In the repo's folder:
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate      # or: uv venv --python 3.12 .venv
+pip install torch==2.7.1 numpy safetensors "tokenizers>=0.21,<0.22" jinja2 fastapi uvicorn ninja huggingface_hub
+```
+
+Then:
 
 ```bash
 # download a model (any Llama/Qwen/Mistral-architecture instruct model works)
@@ -53,9 +62,12 @@ automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) pat
 runs the model with our own kernels and CUDA graphs. Pass `--dtype bfloat16`: the default is float32, which is much
 slower and never uses the 4-bit CUDA kernel. 4-bit weights (Steps 61–66) are made once and saved next to the model:
 ```bash
-python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember-q4.safetensors
+python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember/q4.safetensors there
 python -m engine serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
 ```
+Our fastest 4-bit kernel is CUDA C++. Without Docker it is compiled on the first start, which needs CUDA **12.6**'s `nvcc`
+and g++ 13 (`gpu/ibox_setup.sh` installs both); without them Ember says `[ember q4 kernel] unavailable` and uses its
+slower Triton kernels.
 
 ### GGUF models (llama.cpp / Ollama files)
 
@@ -130,6 +142,18 @@ curl http://127.0.0.1:8000/metrics       # Prometheus
 ```
 
 There is no access control: anyone who can reach the port can use these.
+
+### Several models on one GPU
+
+Repeat `--model`; options after a comma count for that model alone. A request picks one in its `model` field.
+
+```bash
+python -m engine serve --device cuda --dtype bfloat16 \
+  --model models/Qwen2.5-1.5B-Instruct,name=big,quant=q4 --model models/Qwen2.5-0.5B-Instruct,name=small,max-batch=32
+```
+
+If they don't all fit, the one unused for longest makes room; two busy ones take turns of `--turn` seconds (default 2).
+`--gpu-mb` limits what the awake models may take together.
 
 ## How the code is laid out
 
