@@ -11,6 +11,8 @@ and stage plan.
 
 - Runs Llama-family models (Llama 2/3, Mistral, Qwen2/2.5, Qwen3, SmolLM) from
   Hugging Face `safetensors` files, on the CPU or an NVIDIA GPU, and from GGUF files on the CPU.
+- Mixture-of-experts models: gpt-oss-20b in its own 4-bit format (13.8 GB, fits one 24 GB GPU; its thinking comes back separately as
+  `reasoning_content`), Granite MoE and Qwen3-MoE.
 - The transformer, KV cache, sampler, streaming detokenizer, scheduler and HTTP
   server are written by hand, and so are the main kernels: Rust and C++ on the CPU, Triton and CUDA on the GPU.
   PyTorch provides the tensors and the remaining matrix multiplies.
@@ -186,6 +188,8 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
 | `engine/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
 | `engine/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
+| `engine/moe.py` | **Mixture of experts** (Stage 11): routing, tokens grouped by expert; float and int8 |
+| `engine/mxfp4.py`, `gpu_mxfp4.py` | gpt-oss's 4-bit floating-point experts: C++ on the CPU, Triton on the GPU, where the routing never waits for the CPU |
 | `engine/gpu_memory.py`, `engine/sleep.py` | **Sleep and wake** (Stage 10): GPU memory exchanged behind addresses that stay, so recorded CUDA graphs survive; weights copied back in layer order |
 | `engine/kv_store.py` | Conversations in RAM: blocks saved when they leave the GPU, brought back per conversation |
 | `engine/host_memory.py` | How much RAM is left; the unnamed file a model sleeps in without it |
@@ -205,6 +209,7 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `tests/test_gguf.py`, `test_ggml_quants.py` | GGUF reading and unpacking vs llama.cpp's reference, bit for bit |
 | `tests/test_gguf_model.py` | A GGUF model: tokenizer and config vs Hugging Face; predictions vs the original |
 | `tests/test_sleep.py`, `test_kv_store.py` | Same text and same bytes after a sleep, through RAM and through files; failing disks and reads |
+| `tests/test_moe.py`, `test_gpt_oss.py` | Mixture-of-experts models and gpt-oss against Hugging Face; the expert kernels against the definition |
 | `tests/test_lifecycle.py`, `test_pool.py` | Sleeping by itself, the API; several models taking turns without changing anyone's text |
 | `Dockerfile` | **The `ember:cpu` image**: multi-stage build, portable CPU baseline with runtime-selected AVX-VNNI kernels |
 | `Dockerfile.cuda` | **The `ember:cuda` image**: the same, plus CUDA PyTorch and Triton; GPU by default |
@@ -229,6 +234,21 @@ Medians of interleaved runs (5 for the one-user reply and the prompts, 2 for the
 
 Where Ember is behind: the first token when many long prompts arrive together, the first token of short 4-bit prompts,
 and (by 2%) 4-bit at 128 users.
+
+### gpt-oss-20b
+
+Both servers in turns on one L4, over HTTP, medians (Ember four runs, vLLM two), BUILD_LOG Step 105, 2026-12-22.
+
+| | Ember | vLLM 0.35 |
+|---|---|---|
+| 1 user, long reply (tok/s) | **63.7** | 59.7 |
+| 8 users, total tok/s | 188 | **239** |
+| 32 users, total tok/s | 494 | **655** |
+| 1,024-token prompt, first token | 302 ms | **190 ms** |
+| 4,096-token prompt, first token | 1,305 ms | **756 ms** |
+
+Where Ember is behind: everything with many rows at once. A third of a prompt's time in the experts goes into unpacking their 4-bit weights again for every
+64 rows.
 
 ### Sleeping models, and several on one GPU
 
@@ -325,7 +345,8 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   comparison with vLLM's CPU backend)
 - [x] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU, on the CPU too
   (a sleeping 7B answers in 0.54 s, vLLM 0.73; open: a smaller awake 7B)
-- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU; the GPU is next)
+- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU, gpt-oss-20b also on the GPU: 7% faster than vLLM for one user, 25% slower for 32;
+  open: that, and stronger speculative decoding)
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
 
 Details and the reasons for this order are in [docs/VISION.md](docs/VISION.md).
