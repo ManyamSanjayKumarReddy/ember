@@ -121,11 +121,14 @@ def _slices_unpack(w_ptr, s_ptr, out_ptr, N, NG, BLOCK_G: tl.constexpr):
     sa = (ng.to(tl.int64)[:, None] * (N // 2) + (col >> 1)[None, :]) * 4 + (g & 1)[None, :]
     s = tl.load(s_ptr + sa, mask=ok, other=0.0).to(tl.float32)
     m = tl.load(s_ptr + sa + 2, mask=ok, other=0.0).to(tl.float32)
-    at = out_ptr + col[None, :] * (NG * 32) + ng[:, None] * 32 + 2 * t[None, :]
-    for i in tl.static_range(4):
-        q0, q1 = ((w >> (4 * i)) & 15).to(tl.float32), ((w >> (4 * i + 16)) & 15).to(tl.float32)
-        tl.store(at + 8 * i, (q0 * s + m).to(out_ptr.dtype.element_ty), mask=ok)
-        tl.store(at + 8 * i + 1, (q1 * s + m).to(out_ptr.dtype.element_ty), mask=ok)
+    q = ((w[:, :, None] >> (4 * tl.arange(0, 8))[None, None, :]) & 15).to(tl.float32)
+    v = (q * s[:, :, None] + m[:, :, None]).to(out_ptr.dtype.element_ty)
+    # [groups, g, t, j, i // 4, i % 4] -> rows 8j + g, columns 32 * group + 8 * (i % 4) + 2t + i // 4, so that a thread writes
+    # neighbours (Step 100: single scattered numbers made a 512-row step of the 1.5B 42% slower)
+    v = tl.permute(tl.reshape(v, (BLOCK_G, 8, 4, 4, 2, 4)), (3, 1, 0, 5, 2, 4))
+    rows = (sl * 32 + tl.arange(0, 32)).to(tl.int64)
+    k = tl.program_id(1) * BLOCK_G * 32 + tl.arange(0, BLOCK_G * 32)
+    tl.store(out_ptr + rows[:, None] * (NG * 32) + k[None, :], tl.reshape(v, (32, BLOCK_G * 32)), mask=(k < NG * 32)[None, :])
 
 
 def slices_unpack(parts: tuple[torch.Tensor, torch.Tensor], out: torch.Tensor) -> torch.Tensor:
