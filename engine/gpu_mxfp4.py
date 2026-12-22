@@ -25,10 +25,13 @@ import torch
 import triton
 import triton.language as tl
 
-ONE_BY_ONE = 1                  # tokens in a step up to which every pair is its own tile
+# From the L4 sweep on real hidden states (Step 105, gpu/speed104.py): one layer's experts, 1 token 0.32 -> 0.23 ms, 32 tokens
+# 2.6 -> 1.2 ms, 1,024 tokens 12.3 -> 10.2 ms against the file's order and the first guess of the sizes.
+ONE_BY_ONE = 4                  # tokens in a step up to which every pair is its own tile
 SLICE = 32                      # rows per slice of `interleave`
-VECTOR = dict(BN=32, WORDS=16, num_warps=4)     # output rows and 32-bit words of 8 weights per loop step
-MATRIX = dict(BN=64, WORDS=8, num_warps=4)
+ALONE = dict(BN=64, WORDS=16, num_warps=4)      # one token; output rows and 32-bit words of 8 weights per loop step
+VECTOR = dict(BN=32, WORDS=8, num_warps=4)      # 2 to ONE_BY_ONE tokens
+MATRIX = dict(BN=64, WORDS=8, num_warps=2)
 
 
 @triton.jit
@@ -133,10 +136,11 @@ def interleave(q: torch.Tensor, e: torch.Tensor, back: bool = False) -> tuple[to
 
 
 def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
-    """Pairs per tile: about twice what an expert gets on average, 16 to 64; one pair per tile for very few tokens."""
+    """Pairs per tile: 1 for very few tokens, else 16 to 64, the more an expert gets on average."""
     if tokens <= ONE_BY_ONE:
         return 1
-    return max(16, min(64, triton.next_power_of_2(2 * tokens * top_k // experts)))
+    average = tokens * top_k / experts
+    return 16 if average <= 4 else 32 if average <= 16 else 64
 
 
 def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -174,7 +178,7 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
         tiles, order, token = plan(which, E, bm)
         ids = torch.arange(T * k, dtype=torch.int32, device=x.device)
     p = p.float().contiguous()                          # by place, like y
-    cfg = dict(VECTOR if bm == 1 else MATRIX)
+    cfg = dict(MATRIX if bm > 1 else VECTOR if T > 1 else ALONE)
     ieee = x.dtype == torch.float32
     N = moe.gu_q.shape[1]
     h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
