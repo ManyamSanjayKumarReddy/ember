@@ -65,7 +65,7 @@ def test_arena():
         assert (x.data_ptr(), y.data_ptr()) == ptrs
         assert int(x.sum()) == 499_500 and float(y.sum()) == 750_000
     try:
-        a.empty((2**27,), torch.uint8)
+        a.empty((2**29,), torch.uint8)
         raise AssertionError("placed more than the capacity")
     except RuntimeError:
         pass

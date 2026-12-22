@@ -15,7 +15,8 @@ import mmap
 import torch
 
 ALIGN = 4096                      # tensors start on multiples of this
-CHUNK = 64 * 2**20                # memory is mapped in pieces of this size, so that any arena can use any piece
+CHUNK = 256 * 2**20               # memory is mapped in pieces of this size, so that any arena can use any piece.
+                                  # 64 MB pieces made a 1.5B's wake 13 ms slower and a 7B's 31 (Step 95b)
 _spare: list[C.c_uint64] = []     # pieces one model has given up and another is about to take (Step 94)
 
 
