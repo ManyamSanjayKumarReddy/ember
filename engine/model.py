@@ -28,6 +28,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from . import moe
 from .config import ModelConfig
 from .quant import SMALL_M, Int8Embedding, Int8Linear, fuse, linear
 
@@ -619,8 +620,9 @@ class LayerWeights:
     q_norm: torch.Tensor | None
     k_norm: torch.Tensor | None
     mlp_norm: torch.Tensor
-    w_gate_up: torch.Tensor       # [2 * intermediate, d]: gate rows, then up rows
-    w_down: torch.Tensor
+    w_gate_up: torch.Tensor | None    # [2 * intermediate, d]: gate rows, then up rows
+    w_down: torch.Tensor | None
+    moe: moe.Moe | None = None        # Step 103: experts instead of the two above
 
 
 class Transformer:
@@ -647,6 +649,7 @@ class Transformer:
             p = f"model.layers.{i}."
             a = p + "self_attn."
             biases = [opt(a + n + "_proj.bias") for n in "qkv"]
+            experts = moe.take(weights, p, cfg, fused)
             self.layers.append(LayerWeights(
                 attn_norm=w(p + "input_layernorm.weight"),
                 wqkv=fused(p + "wqkv", [a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"]),
@@ -655,9 +658,12 @@ class Transformer:
                 q_norm=opt(a + "q_norm.weight"),
                 k_norm=opt(a + "k_norm.weight"),
                 mlp_norm=w(p + "post_attention_layernorm.weight"),
-                w_gate_up=fused(p + "w_gate_up", [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"]),
-                w_down=w(p + "mlp.down_proj.weight"),
+                w_gate_up=None if experts else
+                fused(p + "w_gate_up", [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"]),
+                w_down=None if experts else w(p + "mlp.down_proj.weight"),
+                moe=experts,
             ))
+        self.has_moe = any(L.moe is not None for L in self.layers)
         self.final_norm = w("model.norm.weight")
         # Many small models reuse the embedding matrix as the output layer
         # ("tied" embeddings); then the file has no separate lm_head.
@@ -712,7 +718,7 @@ class Transformer:
                              "w_down": [p + "mlp.down_proj.weight"]}[m])
 
         def add(name: str, t: torch.Tensor) -> None:
-            if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight")):
+            if quant == "int8" and name.endswith(("proj.weight", "lm_head.weight", "w_gate_up")):
                 # Quantize right away: the float copy of this one tensor is
                 # freed before the next is read, so peak RAM stays small.
                 weights[name] = Int8Linear(t)
@@ -766,6 +772,12 @@ class Transformer:
             if quant == "auto":
                 quant = "none"
             cfg = ModelConfig.from_dir(model_dir)
+            if cfg.model_type == "granitemoe":
+                raw_cfg, plain = json.loads((model_dir / "config.json").read_text()), add
+
+                def add(name: str, t: torch.Tensor) -> None:
+                    for new, part in moe.rename_granite(cfg, raw_cfg, name, t):
+                        plain(new, part)
             # Big models split weights across several files ("shards") listed in an index.
             index = model_dir / "model.safetensors.index.json"
             if index.exists():
@@ -904,6 +916,8 @@ class Transformer:
     cuda_graphs = "auto"
 
     def _use_graphs(self, rows: int, n_seqs: int | None = None) -> bool:
+        if self.has_moe:                    # which experts run is known only during the step (Step 103)
+            return False
         if self.cuda_graphs == "off" or DecodeGraphs.size_for(rows, n_seqs) is None:
             return False
         return self.cuda_graphs == "on" or self.device.type == "cuda"
@@ -919,7 +933,7 @@ class Transformer:
     fused_ops = "auto"
 
     def _use_fused(self) -> bool:
-        if self.fused_ops == "off" or self.layers[0].q_norm is not None:
+        if self.fused_ops == "off" or self.layers[0].q_norm is not None or self.has_moe:
             return False
         from .gpu_fused import supported
         return supported(self.cfg) and (self.fused_ops == "on" or self.device.type == "cuda")
@@ -933,7 +947,7 @@ class Transformer:
     def _use_gemv(self) -> bool:
         from .gpu_q4 import Q4Weight
         ok = (torch.Tensor, Q4Weight)
-        return (self.gemv != "off" and isinstance(self.lm_head, ok) and isinstance(self.layers[0].w_down, ok)
+        return (self.gemv != "off" and not self.has_moe and isinstance(self.lm_head, ok) and isinstance(self.layers[0].w_down, ok)
                 and (self.gemv == "on" or self.device.type == "cuda"))
 
     def to_4bit(self, group: int = 32, lm_head: bool = False, method: str = "search_w",
@@ -948,6 +962,8 @@ class Transformer:
         groups: a different group size for some matrices, e.g. {"w_down": 16}."""
         from .gpu_q4 import Q4Weight
         from .quantize4 import NAMES, calibrate
+        if self.has_moe:
+            raise ValueError("4-bit weights for mixture-of-experts models are not there yet")
         Hs = {}
         if method in ("search_w", "gptq", "gptq_search"):
             if not calib_ids:
@@ -1192,6 +1208,8 @@ class Transformer:
     # ------------------------------------------------------------------- MLP
     @staticmethod
     def _mlp(x: torch.Tensor, L: LayerWeights) -> torch.Tensor:
+        if L.moe is not None:
+            return L.moe(x)
         # SwiGLU: a "gate" decides, per hidden unit, how much of "up" passes.
         gate, up = linear(x, L.w_gate_up).chunk(2, dim=-1)
         return linear(F.silu(gate) * up, L.w_down)

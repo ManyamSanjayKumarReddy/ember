@@ -85,8 +85,13 @@ class Sleeper:
         self.asleep = False
         self._wake: tuple | None = None                 # the last wake: (host seconds, start event, end event)
         tied = model.lm_head is model.embed             # one matrix, two uses: stays one
-        owners = [(model, ["embed"])] + [(L, list(vars(L))) for L in model.layers] + \
-            [(model, ["final_norm"] if tied else ["final_norm", "lm_head"])]
+        owners = [(model, ["embed"])]
+        for L in model.layers:
+            owners.append((L, [n for n in vars(L) if n != "moe"]))
+            if L.moe is not None:
+                owners.append((L.moe, ["router"]))
+                owners += [(e, list(vars(e))) for e in L.moe.experts]
+        owners.append((model, ["final_norm"] if tied else ["final_norm", "lm_head"]))
         weights = [getattr(o, name) for o, names in owners for name in names if getattr(o, name) is not None]
         size = sum(_total(_parts(w)) for w in weights)
         del weights

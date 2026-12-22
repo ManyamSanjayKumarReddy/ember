@@ -22,6 +22,8 @@ SUPPORTED_ARCHITECTURES = {
     "MistralForCausalLM",
     "Qwen2ForCausalLM",
     "Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM",       # Step 103: mixture of experts (engine/moe.py)
+    "GraniteMoeForCausalLM",
 }
 
 
@@ -43,6 +45,10 @@ class ModelConfig:
     qk_norm: bool              # Qwen3 normalises q and k per head
     eos_token_ids: list[int] = field(default_factory=list)
     model_type: str = "llama"
+    # Mixture of experts (Step 103); 0 experts: every layer has one MLP
+    n_experts: int = 0
+    experts_per_token: int = 0
+    renormalise_experts: bool = True    # weights of the chosen experts add up to 1
 
     @classmethod
     def from_dir(cls, model_dir: str | Path) -> "ModelConfig":
@@ -83,9 +89,12 @@ class ModelConfig:
             max_position_embeddings=raw.get("max_position_embeddings", 4096),
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
             qkv_bias=raw.get("attention_bias", model_type == "qwen2"),
-            qk_norm=model_type == "qwen3",
+            qk_norm=model_type in ("qwen3", "qwen3_moe"),
             eos_token_ids=sorted(eos),
             model_type=model_type,
+            n_experts=raw.get("num_experts", raw.get("num_local_experts", 0)) or 0,
+            experts_per_token=raw.get("num_experts_per_tok") or 0,
+            renormalise_experts=raw.get("norm_topk_prob", True),
         )
 
     def param_count(self) -> int:
