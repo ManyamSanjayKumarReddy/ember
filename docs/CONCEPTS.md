@@ -1299,3 +1299,46 @@ its processes serves one model.
 ### Poisson arrivals
 Requests that come at random moments with a fixed average rate, as from many independent users. Fairer than a steady beat: some
 moments are crowded, others empty.
+
+### Virtual addresses that are never given back
+A range of GPU addresses set aside with `cuMemAddressReserve` costs no memory but stays taken until `cuMemAddressFree`. A program that
+loads and unloads models for weeks should give them back (Step 99).
+
+## Stage 11: Mixture of experts and gpt-oss
+
+### Mixture of experts (MoE)
+Instead of one MLP a layer has many small ones, the *experts*, and each token uses only a few. The model can store much (all experts) and
+still read little per token. gpt-oss-20b has 32 experts per layer and uses 4: of 21B weights a token reads about 3.6B.
+
+### Router
+Here: the small matrix in an MoE layer that gives each token one score per expert. The best k are used, their outputs added with the
+softmax of the scores as weights. (Not the *router* in front of several servers, Stage 10.)
+
+### Grouping by expert, ragged matmul
+In a batch each token wants other experts. Sorting the tokens by expert means each expert's weights are read once per step for all its tokens. The
+groups have different sizes ("ragged"), so the work is cut into tiles: (expert, first row, rows). How many tiles there can be at most
+depends only on the number of tokens, so a GPU program can start that many and let the empty ones stop at once: the CPU
+never has to know which experts were chosen, and the step can be a CUDA graph.
+
+### MXFP4
+4-bit floating point: sign, two exponent bits, one bit of fraction, so 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the negatives. 32 weights share one
+byte that holds a power of two. 4.25 bits per weight. The steps between values are small near 0 and large far away, like the weights themselves.
+
+### Sliding-window attention
+A token sees only the last W positions (128 in every second layer of gpt-oss). The layers between see everything, so far information still arrives.
+
+### Attention sink
+One more score per head in the softmax that belongs to no token. A head with nothing to say gives it the weight and adds almost
+nothing, instead of having to look at some token.
+
+### YaRN
+Stretches rotary positions for longer texts: pairs that turn slowly (long distances) are slowed down by the full factor, fast ones (neighbours)
+not at all, those between partly. q and k become a little longer too, so that attention stays sharp.
+
+### Harmony, channels
+gpt-oss's chat format. A reply consists of messages in channels: `analysis` is the model thinking, `final` the answer. The server sends the
+answer as `content` and the thinking as `reasoning_content`; the thinking is left out of the next turn's prompt.
+
+### Compiling GPU kernels without a GPU
+A compiler needs to know the GPU's type, not have one. `gpu/compile_check.py` compiles Ember's newer Triton kernels for an L4 on any
+machine: mistakes and too much shared memory show up for free.
