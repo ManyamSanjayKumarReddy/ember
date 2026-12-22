@@ -762,8 +762,9 @@ def _flush() -> None:
 def _replays(calls, reps: int):
     """A function that replays `calls` x reps recorded as one CUDA graph, and how many rounds one replay holds;
     eager calls (launches included) if this cannot record."""
+    from .gpu_memory import side_stream
     try:
-        side = torch.cuda.Stream()
+        side = side_stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for c in calls:

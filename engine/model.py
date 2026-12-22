@@ -549,7 +549,8 @@ class DecodeGraphs:
         buf = host_t.to(m.device)
         graph = None
         if self.record:
-            side = torch.cuda.Stream()
+            from .gpu_memory import side_stream
+            side = side_stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):                    # compile Triton, create cuBLAS handles first
                 for _ in range(2):

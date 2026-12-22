@@ -10,6 +10,10 @@ decision depends on the data: a CUDA graph can hold it all.
 Up to ONE_BY_ONE tokens a tile is one pair, which needs no sorting: every weight is read once and used once, so memory
 sets the speed. Above, tl.dot multiplies a tile of x with a block of unpacked weights.
 
+Order of the weights on the GPU (`interleave`): slices of 32 output rows; in a slice the first 32-bit word of every row, then the
+second of every row, and so on. The words a program reads next then lie next to each other, 128 bytes at a time; in the
+file's order each row's few bytes came from another place (Step 105).
+
 A code is unpacked through fp16: sign, two exponent bits and the fraction bit put at the matching places give the value times
 2^-14, 0.5 included (fp16 has numbers without a leading 1 down there, as MXFP4 has).
 
@@ -22,15 +26,16 @@ import triton
 import triton.language as tl
 
 ONE_BY_ONE = 1                  # tokens in a step up to which every pair is its own tile
-VECTOR = dict(BN=16, WORDS=16, num_warps=4)     # output rows and 32-bit words of 8 weights per loop step
+SLICE = 32                      # rows per slice of `interleave`
+VECTOR = dict(BN=32, WORDS=16, num_warps=4)     # output rows and 32-bit words of 8 weights per loop step
 MATRIX = dict(BN=64, WORDS=8, num_warps=4)
 
 
 @triton.jit
 def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr, limit, N, NW, TOP_K: tl.constexpr,
-           GLU: tl.constexpr, IEEE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WORDS: tl.constexpr):
+           SLICE: tl.constexpr, GLU: tl.constexpr, IEEE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, WORDS: tl.constexpr):
     """Program (tile, block of BN rows of the matrix). Pair i of all pairs reads row from[i] of x and writes row to[i] of y.
-    q: int32 words [experts, N, NW], 8 codes each. GLU: rows 2j and 2j + 1 are gate and up of hidden unit j; y gets
+    q: int32 words of 8 codes, [experts, N / SLICE, NW, SLICE]; e: [experts, N / SLICE, NW / 4, SLICE]. SLICE = 1: the file's order. GLU: rows 2j and 2j + 1 are gate and up of hidden unit j; y gets
     the gated unit [pairs, N / 2]. Else y = p * (x W^T + b), float32.
     BM = 1: tile t is pair t, `tiles` holds each pair's expert only, and `from` and `to` are not used."""
     t = tl.program_id(0)
@@ -52,8 +57,8 @@ def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr
             src = tl.load(from_ptr + pair).to(tl.int64)
         rn = tl.program_id(1) * BN + tl.arange(0, BN)
         n_ok = rn < N
-        w_rows = q_ptr + (expert * N + rn)[:, None] * NW
-        e_rows = e_ptr + (expert * N + rn)[:, None] * (NW // 4)
+        w_rows = q_ptr + expert * N * NW + ((rn // SLICE).to(tl.int64) * (NW * SLICE) + rn % SLICE)[:, None]
+        e_rows = e_ptr + expert * N * (NW // 4) + ((rn // SLICE).to(tl.int64) * (NW // 4 * SLICE) + rn % SLICE)[:, None]
         ww = tl.arange(0, WORDS)
         if BM == 1:
             acc1 = tl.zeros([BN, WORDS], tl.float32)
@@ -62,8 +67,8 @@ def _mx_mm(x_ptr, q_ptr, e_ptr, b_ptr, y_ptr, tiles_ptr, from_ptr, to_ptr, p_ptr
         for w0 in range(0, NW, WORDS):
             kw = w0 + ww
             ok = n_ok[:, None] & (kw < NW)[None, :]
-            w = tl.load(w_rows + kw[None, :], mask=ok, other=0, eviction_policy="evict_first")
-            e = tl.load(e_rows + (kw >> 2)[None, :], mask=ok, other=0, eviction_policy="evict_first").to(tl.int32)
+            w = tl.load(w_rows + kw[None, :] * SLICE, mask=ok, other=0, eviction_policy="evict_first")
+            e = tl.load(e_rows + (kw >> 2)[None, :] * SLICE, mask=ok, other=0, eviction_policy="evict_first").to(tl.int32)
             s = ((e + 14) << 23).to(tl.float32, bitcast=True)          # 2^(e - 127), and 2^14 for the way through fp16
             if BM == 1:
                 dot = tl.zeros([BN, WORDS], tl.float32)
@@ -116,6 +121,17 @@ def _sum_pairs(y_ptr, out_ptr, D, TOP_K: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(out_ptr + t * D + cols, s.to(out_ptr.dtype.element_ty), mask=ok)
 
 
+def interleave(q: torch.Tensor, e: torch.Tensor, back: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """uint8 q [experts, N, K / 2] and e [experts, N, K / 32] from the file's order into the kernels' (or back); same shapes."""
+    E, N, _ = q.shape
+    out = []
+    for t in (q.view(torch.int32), e):
+        n = t.shape[2]
+        t = t.reshape(E, -1, n, SLICE) if back else t.reshape(E, -1, SLICE, n)
+        out.append(t.transpose(2, 3).contiguous().view(E, N, n))
+    return out[0].view(torch.uint8), out[1]
+
+
 def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
     """Pairs per tile: about twice what an expert gets on average, 16 to 64; one pair per tile for very few tokens."""
     if tokens <= ONE_BY_ONE:
@@ -164,11 +180,11 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
     h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(N, cfg["BN"]))](
         x.contiguous(), moe.gu_q.view(torch.int32), moe.gu_e, moe.gu_bias, h, tiles, token, ids, p, moe.limit, N, d // 8,
-        GLU=True, IEEE=ieee, BM=bm, TOP_K=k, **cfg)
+        GLU=True, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.interleaved else 1, **cfg)
     y = torch.empty(T * k, d, dtype=torch.float32, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(d, cfg["BN"]))](
         h, moe.down_q.view(torch.int32), moe.down_e, moe.down_bias, y, tiles, ids, order, p, moe.limit, d, N // 16,
-        GLU=False, IEEE=ieee, BM=bm, TOP_K=k, **cfg)
+        GLU=False, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.interleaved else 1, **cfg)
     out = torch.empty_like(x)
     _sum_pairs[(T, triton.cdiv(d, 1024))](y, out, d, TOP_K=k, BLOCK=1024)
     return out

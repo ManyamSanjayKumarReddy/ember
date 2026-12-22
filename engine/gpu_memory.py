@@ -78,6 +78,19 @@ def _unpin(p: int) -> None:
     _cu("cuMemFreeHost", C.c_void_p(p))
 
 
+_side = None
+
+
+def side_stream() -> "torch.cuda.Stream":
+    """The one stream for work beside the main one: compiling and warming up kernels before a graph is recorded. Always the same
+    (Step 99): the driver gives every stream that runs Triton's kernels ~20 MB of GPU memory for good, and PyTorch hands out 32
+    different ones, so a new stream per recording cost up to 600 MB."""
+    global _side
+    if _side is None:
+        _side = torch.cuda.Stream()
+    return _side
+
+
 class Arena:
     """Tensors placed one after another in one address range of at most `capacity` bytes (addresses cost nothing)."""
 

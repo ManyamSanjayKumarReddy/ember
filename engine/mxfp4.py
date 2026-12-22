@@ -46,6 +46,7 @@ class MxExperts:
     down_bias: torch.Tensor
     top_k: int
     limit: float
+    interleaved: bool = False       # q and e are in the GPU kernels' order (engine/gpu_mxfp4.py)
     static = True                   # no size in a step depends on which experts were chosen
 
     ARRAYS = ("router", "router_bias", "gu_q", "gu_e", "gu_bias", "down_q", "down_e", "down_bias")
@@ -53,6 +54,14 @@ class MxExperts:
     @property
     def nbytes(self) -> int:
         return sum(getattr(self, a).nbytes for a in self.ARRAYS)
+
+    def interleave(self) -> "MxExperts":
+        from .gpu_mxfp4 import interleave
+        if not self.interleaved:
+            self.gu_q, self.gu_e = interleave(self.gu_q, self.gu_e)
+            self.down_q, self.down_e = interleave(self.down_q, self.down_e)
+            self.interleaved = True
+        return self
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(weights, experts) of each token: [T, top_k] both."""
@@ -70,6 +79,8 @@ class MxExperts:
     kernels = "auto"                # "on": the GPU's kernels on the CPU too (Triton's interpreter, tests)
 
     def one_by_one(self, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Tensor:
+        if self.interleaved:
+            raise ValueError("one_by_one reads the file's order")
         out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
         for i in which.unique().tolist():
             token, place = (which == i).nonzero(as_tuple=True)
@@ -81,7 +92,8 @@ class MxExperts:
 def _linear(x: torch.Tensor, q: torch.Tensor, e: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if x.device.type == "cpu":
         from .kernels import mxfp4
-        return mxfp4().linear(x.float(), q, e) + b
+        if mxfp4() is not None:
+            return mxfp4().linear(x.float(), q, e) + b
     return x.float() @ unpack(q, e).T + b
 
 
@@ -93,7 +105,8 @@ def take(weights: dict, p: str, cfg) -> MxExperts | None:
     def w(name: str) -> torch.Tensor:
         return weights.pop(p + "mlp." + name)
 
-    return MxExperts(w("router.weight"), w("router.bias"),
-                     w("experts.gate_up_proj_blocks").flatten(-2), w("experts.gate_up_proj_scales"), w("experts.gate_up_proj_bias"),
-                     w("experts.down_proj_blocks").flatten(-2), w("experts.down_proj_scales"), w("experts.down_proj_bias"),
-                     cfg.experts_per_token, cfg.swiglu_limit)
+    m = MxExperts(w("router.weight"), w("router.bias"),
+                  w("experts.gate_up_proj_blocks").flatten(-2), w("experts.gate_up_proj_scales"), w("experts.gate_up_proj_bias"),
+                  w("experts.down_proj_blocks").flatten(-2), w("experts.down_proj_scales"), w("experts.down_proj_bias"),
+                  cfg.experts_per_token, cfg.swiglu_limit)
+    return m.interleave() if m.gu_q.device.type == "cuda" else m

@@ -30,10 +30,16 @@ def ops():
 
 @functools.cache
 def mxfp4():
-    """C++ for gpt-oss's 4-bit weights on the CPU (Step 104), compiled on first use like ops()."""
+    """C++ for gpt-oss's 4-bit weights on the CPU (Step 104), compiled on first use like ops(). None where it cannot be
+    compiled (a GPU box without ninja): engine/mxfp4.py then unpacks in PyTorch, slowly."""
+    import sys
     from torch.utils.cpp_extension import load
-    return load(name="engine_mxfp4", sources=[str(HERE / "mxfp4.cpp")],
-                extra_cflags=["-O3", "-march=native", "-fopenmp"], extra_ldflags=["-fopenmp"], verbose=False)
+    try:
+        return load(name="engine_mxfp4", sources=[str(HERE / "mxfp4.cpp")],
+                    extra_cflags=["-O3", "-march=native", "-fopenmp"], extra_ldflags=["-fopenmp"], verbose=False)
+    except RuntimeError as e:
+        print(f"warning: no C++ kernel for MXFP4 weights ({e}); using slow PyTorch", file=sys.stderr)
+        return None
 
 
 @functools.cache

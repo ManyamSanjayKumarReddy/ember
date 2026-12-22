@@ -59,6 +59,8 @@ def test_values():
     want = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6] * 2)[None] * 2
     assert torch.equal(mxfp4.unpack(q, e), want)
     from engine.kernels import mxfp4 as cpp
+    if cpp() is None:
+        return print("  the C++ part is skipped: it cannot be compiled here")
     m = _experts()
     assert torch.equal(cpp().unpack(q, e), want)
     assert torch.equal(cpp().unpack(m.gu_q[1], m.gu_e[1]), mxfp4.unpack(m.gu_q[1], m.gu_e[1]))
@@ -92,18 +94,22 @@ def test_plan():
 
 
 def test_expert_kernels():
-    from engine.gpu_mxfp4 import run
+    from engine.gpu_mxfp4 import interleave, run
     m = _experts()
     xs = [torch.randn(T, 64, generator=torch.Generator().manual_seed(T)) for T in (1, 3, 33, 100)]
     want = [_exact(m, x) for x in xs]
     for dtype, bar in ((torch.float32, 1e-5),) + (((torch.bfloat16, 2e-2),) if GPU else ()):
         on = mxfp4.MxExperts(**{a: getattr(m, a).to(DEV) if getattr(m, a).dtype == torch.uint8 else getattr(m, a).to(DEV, dtype)
                                 for a in m.ARRAYS}, top_k=4, limit=7.0)
-        for x, y in zip(xs, want):
-            p, which = (t.to(DEV) for t in m.route(x))
-            err = ((run(on, x.to(DEV, dtype), p, which).cpu() - y).abs().max() / y.abs().max()).item()
-            print(f"  {x.shape[0]} tokens, {str(dtype)[6:]}: {err:.1e}")
-            assert err < bar
+        for order in ("file's order", "interleaved"):
+            for x, y in zip(xs, want):
+                p, which = (t.to(DEV) for t in m.route(x))
+                err = ((run(on, x.to(DEV, dtype), p, which).cpu() - y).abs().max() / y.abs().max()).item()
+                print(f"  {x.shape[0]} tokens, {str(dtype)[6:]}, {order}: {err:.1e}")
+                assert err < bar
+            on.interleave()
+        back = interleave(on.gu_q, on.gu_e, back=True)
+        assert torch.equal(back[0].cpu(), m.gu_q) and torch.equal(back[1].cpu(), m.gu_e)
 
 
 def test_attention_with_sinks_and_window():
@@ -201,6 +207,7 @@ def test_pieces_batches_and_kernels():
             m.attention_kernel = m.cuda_graphs = m.fused_ops = "on"
             for L in m.layers:
                 L.moe.kernels = "on"
+                L.moe.interleave()
         c = m.new_cache()
         for a, b in ((0, 30), (30, 31), (31, 148), (148, 149), (149, 150)):
             err = (m.forward(torch.tensor(ids[a:b]), c, a)[0].cpu() - whole[b - 1]).abs().max().item()
