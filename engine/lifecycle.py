@@ -171,14 +171,18 @@ class ModelHost:
             raise Refused(f"{self.name} is answering requests")
         self.finish_deepening()
         self.settle(wait=True)
+        arenas = []
         if self.can_sleep and self.cuda:
             self.engine.prefix_cache.clear()
             self.engine.sleep()                 # its arenas give their memory back
+            arenas = self.engine.model.sleeper.arenas
         self.engine, self.state = None, "unloaded"
         gc.unfreeze()                           # Engine.warmup hid the engine from the garbage collector
         gc.collect()
         trim()
         if self.cuda:
+            for a in arenas:
+                a.close()                       # and their addresses, now that no tensor is left (Step 99)
             release_graph_memory()
             torch.cuda.empty_cache()
             torch._C._host_emptyCache()         # pinned RAM goes back to the system too

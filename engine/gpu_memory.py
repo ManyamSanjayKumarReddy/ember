@@ -188,6 +188,14 @@ class Arena:
             self._ram.madvise(mmap.MADV_DONTNEED)       # reads as zeros from now on, or as the file
         self._unmap(keep)
 
+    def close(self) -> None:
+        """Give back the memory and, on a GPU, the addresses too (Step 99). Nothing may use the arena's tensors any more."""
+        self.unmap()
+        if self.device.type == "cuda" and self.ptr:
+            torch.cuda.synchronize(self.device)
+            _cu("cuMemAddressFree", C.c_uint64(self.ptr), C.c_size_t(self.capacity))
+            self.ptr, self._pieces = 0, []
+
     def map(self) -> None:
         """Memory behind every address that had some, contents undefined. GPUMemoryFull: nothing was mapped."""
         if self.mapped:
