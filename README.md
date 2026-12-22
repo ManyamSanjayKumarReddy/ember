@@ -3,16 +3,17 @@
 An LLM inference engine built from scratch, for full control and for performance measured against vLLM, SGLang
 and llama.cpp. It also serves as a step-by-step record of how such an engine works. Its focus: fast decoding **on both CPU and GPU**, models
 that **sleep and wake in a fraction of a second** (on by default, can be switched off; conversations are kept in
-CPU RAM while asleep), and **several models sharing one GPU**. Today it runs on the CPU with an OpenAI-compatible
-API; GPU support is next.
+CPU RAM while asleep), and **several models sharing one GPU**. Today it serves one model on the CPU or on an NVIDIA
+GPU, with an OpenAI-compatible API; sleep/wake and several models are next (Stage 10).
 
 🎯 **[docs/VISION.md](docs/VISION.md)**: why Ember exists, how "faster" is measured, and the locked feature list
 and stage plan.
 
 - Runs Llama-family models (Llama 2/3, Mistral, Qwen2/2.5, Qwen3, SmolLM) from
-  Hugging Face `safetensors` files, on the CPU.
+  Hugging Face `safetensors` files, on the CPU or an NVIDIA GPU, and from GGUF files on the CPU.
 - The transformer, KV cache, sampler, streaming detokenizer, scheduler and HTTP
-  server are written by hand. PyTorch is only used for fast matrix multiplies.
+  server are written by hand, and so are the main kernels: Rust and C++ on the CPU, Triton and CUDA on the GPU.
+  PyTorch provides the tensors and the remaining matrix multiplies.
 - Verified against Hugging Face `transformers` (logits match to ~3e-5).
 
 📓 **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**: the step-by-step journal of how it was built and why.
@@ -48,8 +49,9 @@ cd rust && cargo test --release           # the kernels' own unit tests
 With it installed, `--quant int8` processes prompts with int8 activations (W8A8) and whole layers in Rust
 automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) path.
 
-**GPU** (Stage 9, in progress; an NVIDIA GPU, with PyTorch's CUDA build, which includes Triton): `--device cuda --dtype bfloat16` runs the
-model with our Triton kernels and CUDA graphs. 4-bit weights (Steps 61–66) are made once and saved next to the model:
+**GPU** (Stage 9; an NVIDIA GPU, with PyTorch's CUDA build, which includes Triton): `--device cuda --dtype bfloat16`
+runs the model with our own kernels and CUDA graphs. Pass `--dtype bfloat16`: the default is float32, which is much
+slower and never uses the 4-bit CUDA kernel. 4-bit weights (Steps 61–66) are made once and saved next to the model:
 ```bash
 python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember-q4.safetensors
 python -m engine serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
@@ -87,17 +89,19 @@ CPU has them. It is as fast as a native build (BUILD_LOG Step 46). Models are mo
 docker build -f Dockerfile.cuda -t ember:cuda .   # image 5.9 GB (CUDA PyTorch)
 docker run --rm --gpus all -p 8000:8000 -v $PWD/models:/models ember:cuda \
     serve --model /models/Qwen2.5-1.5B-Instruct            # bf16 on the GPU by default
-# 4-bit weights (2.4x faster for one user): make them once, then serve them
+# 4-bit weights (2.6x faster for one user): make them once, then serve them
 docker run --rm --gpus all -v $PWD/models:/models ember:cuda \
     quantize --model /models/Qwen2.5-1.5B-Instruct --device cuda
 docker run --rm --gpus all -p 8000:8000 -v $PWD/models:/models ember:cuda \
     serve --model /models/Qwen2.5-1.5B-Instruct --quant q4
 ```
 Needs an NVIDIA driver 560+ and the NVIDIA Container Toolkit on the host. On the GPU the server warms up before it
-answers (compiles the kernels, records the CUDA graphs, tunes the 4-bit kernels: ~20 s bf16, ~3.5 min the first time
-for 4-bit, ~12 s on later starts, whose tuning is kept in `~/.cache/ember`; mount a volume there to keep it across
-containers). It serves up to 128 requests at once by default (`--max-batch`), 2,048 prompt tokens per step
-(`--prefill-chunk`). BUILD_LOG Steps 69 and 71.
+answers (compiles the Triton kernels and records the CUDA graphs). On an L4 with empty caches it is up in ~30 s in bf16
+and ~34 s in 4-bit: our CUDA kernel is prebuilt in the image, and the L4's tuning ships with the engine. Another GPU
+model times its own choices on the first 4-bit start, which takes longer; they are kept in `~/.cache/ember` (mount a
+volume there to keep them across containers). It serves up to 128 requests at once (`--max-batch`) and reads up to
+8,192 prompt tokens per step (`--prefill-chunk`), but at most 2,048 while other users are being answered, so their text
+keeps flowing (`EMBER_MIXED_CHUNK`; 0 turns the cap off). BUILD_LOG Steps 69, 79, 85, 88 and 89.
 
 ### Using the API
 
@@ -156,7 +160,27 @@ Any app with an "OpenAI-compatible / custom base URL" setting can use it.
 | `Dockerfile.cuda` | **The `ember:cuda` image**: the same, plus CUDA PyTorch and Triton; GPU by default |
 | `experiments/` | One-off experiments referenced from the build log (e.g. `decode_speed.py`: Rust layers vs PyTorch path; `w4a8_prefill_speed.py`: 4-bit vs int8 prompt matmuls) |
 
-## Current speed (i5-1334U laptop, CPU, 2 performance-core threads)
+## Current speed on a GPU (NVIDIA L4, against vLLM 0.35)
+
+Qwen2.5-1.5B-Instruct, both servers on the same L4, through the HTTP API. 4-bit is our own format against AWQ on vLLM.
+Medians of interleaved runs (5 for the one-user reply and the prompts, 2 for the rest), BUILD_LOG Step 89,
+2026-12-21; the better number is bold.
+
+| | bf16 Ember | bf16 vLLM | 4-bit Ember | 4-bit vLLM |
+|---|---|---|---|---|
+| 1 user, long reply (tok/s) | **80.7** | 75.5 | **207.7** | 172.1 |
+| 8 users, total tok/s | **589** | 537 | **1,476** | 1,234 |
+| 32 users, total tok/s | **1,895** | 1,829 | **3,621** | 3,408 |
+| 128 users, total tok/s | **4,379** | 4,226 | 5,115 | **5,216** |
+| 1,024-token prompt, first token | **65 ms** | 70 ms | 74 ms | **67 ms** |
+| 4,096-token prompt, first token | **261 ms** | 278 ms | 274 ms | **271 ms** |
+| Real code: 32 users, ~6,000-token contexts, tok/s | **1,093** | 1,013 | **1,534** | 1,346 |
+| Real code, median first token | 2.13 s | **1.94 s** | 2.23 s | **1.89 s** |
+
+Where Ember is behind: the first token when many long prompts arrive together, the first token of short 4-bit prompts,
+and (by 2%) 4-bit at 128 users.
+
+## Current speed on a CPU (i5-1334U laptop, 2 performance-core threads)
 
 | Model | Weights | RAM | Prefill | Decode | Perplexity |
 |---|---|---|---|---|---|
@@ -228,7 +252,9 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   decode as fast as llama.cpp ✓ (spinning worker pool, one Rust call per token), split GGUF files and Qwen2.5-7B ✓,
   CPU Docker image ✓)
 - [ ] **Stage 9:** GPU foundations: own 4-bit matmul and attention kernels, paged KV cache, CUDA graphs, CUDA Docker image
-  (CPU part in progress: prompts 1.6–1.8× faster with an interleaved 8-row Q4_K layout ✓, now ahead of llama.cpp)
+  (GPU part ✓: ahead of vLLM in bf16 from 1 to 128 users, 98–121% of it in 4-bit. CPU part: prompts 1.6–1.8× faster and
+  ahead of llama.cpp ✓, batched 4-bit decode and paged KV built ✓; left: measuring them on the laptop, and a
+  comparison with vLLM's CPU backend)
 - [ ] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU
 - [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
