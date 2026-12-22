@@ -7,6 +7,7 @@ Run:  python tests/test_sleep.py
 """
 import os
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -239,6 +240,10 @@ def test_exact_pinned_ram():
     x = t[100:200].to("cuda", non_blocking=True)
     del t
     gc.collect()
+    # Linux gets pinned pages back a moment later: right after `del` 230-720 MB were still missing, 2 s later 0-30 (Step 100)
+    end = time.time() + 5
+    while abs(before - free_ram_mb()) >= 200 and time.time() < end:
+        time.sleep(0.1)
     assert int(x.sum()) == 700 and abs(before - free_ram_mb()) < 200, before - free_ram_mb()
     want = _run(_engine(), [[10, 11, 12]])
     real, sleep.START_RESERVE = sleep.START_RESERVE, 2**50
