@@ -185,7 +185,7 @@ class Q4Weight:
         choice = table.get(key)
         if choice is None and rows >= MARLIN_MIN_ROWS:              # what Steps 82-95b found, where it still holds
             old = autotune_cache.table("q4_marlin").get(f"{N}x{K}/g{self.group}/{MB}")
-            choice = "unpack" if old == "ours" and MB >= unpack_from else old if old != "ours" else None
+            choice = old if old != "ours" else None                 # "ours" meant kernels that need the other layouts
         sms = torch.cuda.get_device_properties(x.device).multi_processor_count
         if choice is None and (not AUTOTUNE or torch.cuda.is_current_stream_capturing()):
             if rows <= MAX_ROWS:
