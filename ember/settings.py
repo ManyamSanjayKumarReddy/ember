@@ -111,6 +111,10 @@ S = Setting
 TABLE = [
     S("host", "127.0.0.1", text, "address to listen on; 0.0.0.0 lets other machines in", serve_only=True, group="Server"),
     S("port", 8000, integer(1), "port to listen on", serve_only=True),
+    S("api-keys-file", None, text, "file with the API keys that are let in, a line for each: name key [requests-per-minute=60] [requests-at-once=4] [admin]. "
+      "One key alone can also stand in the environment, as EMBER_API_KEY (default: no keys, everybody is let in)", serve_only=True),
+    S("requests-per-minute", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
+    S("requests-at-once", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
 
     S("device", "auto", text, "cpu or cuda; auto = cuda if there is a GPU and the model fits", group="How models run"),
     S("dtype", "auto", one_of("auto", "float32", "bfloat16", "float16"),

@@ -8,7 +8,7 @@ from ember import settings
 from ember.settings import BY_NAME, PER_MODEL, TABLE, SettingsError, default_file, for_models, read_file
 
 # for every setting a value that is not its default, as text and as Ember reads it
-OTHER = {"host": "0.0.0.0", "port": 9000, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
+OTHER = {"host": "0.0.0.0", "port": 9000, "api-keys-file": "/keys", "requests-per-minute": 5, "requests-at-once": 6, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
          "prefill": "w8a16", "prefill-chunk": 64, "warmup": True, "kv-cache-mb": 100, "prefix-cache-mb": 7, "kv-ram-mb": 9, "sleep-after": 12.5,
          "gpu-mb": 1000, "ram-reserve-mb": 5, "turn": 0.5, "draft": "none", "spec-k": 3, "fixed-k": True, "temperature": 0.25, "top-k": 11,
          "top-p": 0.5, "min-p": 0.125, "repetition-penalty": 1.5, "max-tokens": 77, "seed": 42}

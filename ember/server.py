@@ -20,9 +20,12 @@ from typing import Any
 
 import torch
 from fastapi import FastAPI, HTTPException, Request as HTTPRequest
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .access import Gate, error_body, from_another_site
 from .engine import TRACE, Chunk, Engine
 from .gpu_memory import GPUMemoryFull
 from .lifecycle import ModelHost, Refused
@@ -316,11 +319,24 @@ class SleepAfterBody(BaseModel):
 
 def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None = None,
                sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0,
-               ram_reserve: int | None = None) -> FastAPI:
+               ram_reserve: int | None = None, keys: list | None = None) -> FastAPI:
     """models: one engine (defaults, sleep_after, load: see lifecycle.ModelHost), or several models' hosts (Step 94;
     limit_bytes, turn, ram_reserve: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
-    not free it."""
-    app = FastAPI(title="ember")
+    not free it. keys: who is let in (access.load_keys, Step 115); none: everybody."""
+    app = FastAPI(title="ember", docs_url=None, redoc_url=None, openapi_url=None)
+    if keys:
+        app.add_middleware(Gate, keys=keys)
+
+    @app.exception_handler(StarletteHTTPException)          # FastAPI's is a subclass; an unknown path raises this one
+    async def http_error(request, e: StarletteHTTPException):
+        return JSONResponse(error_body(e.status_code, str(e.detail)), e.status_code, headers=e.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_body(request, e: RequestValidationError):
+        first = e.errors()[0]
+        where = ".".join(str(x) for x in first["loc"] if x != "body")
+        return JSONResponse(error_body(422, f"{where}: {first['msg']}" if where else first["msg"]), 422)
+
     hosts = models if isinstance(models, list) else [ModelHost(models, sleep_after, load, defaults)]
     del models
     pool = app.state.pool = ModelPool(hosts, limit_bytes, turn, ram_reserve)
@@ -448,7 +464,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                     if c.finish_reason and include_usage:
                         yield sse(None, {"usage": usage(c.stats)})
             except Exception as e:
-                yield f"data: {json.dumps({'error': {'message': str(e)}})}\n\n"
+                yield f"data: {json.dumps(error_body(500, str(e)))}\n\n"
             finally:
                 # Runs on normal end *and* when the client disconnects
                 # (Starlette cancels this generator), so the worker stops.
@@ -486,7 +502,9 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                                             "context_length": h.max_seq, **h.info()} for h in hosts]}
 
     # Step 93: sleep, wake and unload by hand (VISION F13)
-    async def control(model_id: str, fn) -> dict:
+    async def control(model_id: str, fn, http_req: HTTPRequest) -> dict:
+        if from_another_site(http_req.headers):
+            raise HTTPException(403, "Not from another site's page")
         host = pool.hosts.get(model_id)
         if host is None:
             raise HTTPException(404, f"No model {model_id!r} here; there are: {', '.join(pool.hosts)}")
@@ -500,13 +518,13 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         return {"id": host.name, **host.info(), "ms": round((time.perf_counter() - t0) * 1e3, 1)}
 
     @app.post("/v1/models/{model_id:path}/sleep")
-    async def sleep(model_id: str, deep: bool = False):
+    async def sleep(model_id: str, http_req: HTTPRequest, deep: bool = False):
         """deep: out of RAM too (Step 95). Returns when it is done; other models go on meanwhile."""
         def fn(host):
             host.sleep()
             if deep:
                 host.start_deepening("request")
-        done = await control(model_id, fn)
+        done = await control(model_id, fn, http_req)
         if not deep:
             return done
         host, t0 = pool.hosts[model_id], time.perf_counter()
@@ -517,24 +535,24 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         return {**done, **host.info(), "ms": round(done["ms"] + (time.perf_counter() - t0) * 1e3, 1)}
 
     @app.post("/v1/models/{model_id:path}/wake")
-    async def wake(model_id: str):
+    async def wake(model_id: str, http_req: HTTPRequest):
         def fn(host):
             if not pool.activate(host):
                 raise Refused(f"the GPU is busy; {host.name} would get its turn in a moment. A request waits for it")
             host.settle(wait=True)
-        return await control(model_id, fn)
+        return await control(model_id, fn, http_req)
 
     @app.post("/v1/models/{model_id:path}/unload")
-    async def unload(model_id: str):
-        return await control(model_id, lambda host: host.unload())
+    async def unload(model_id: str, http_req: HTTPRequest):
+        return await control(model_id, lambda host: host.unload(), http_req)
 
     @app.post("/v1/models/{model_id:path}/sleep_after")
-    async def set_sleep_after(model_id: str, body: SleepAfterBody):
+    async def set_sleep_after(model_id: str, body: SleepAfterBody, http_req: HTTPRequest):
         def change(host):
             if body.seconds is not None and not host.can_sleep:
                 raise Refused(f"{host.name} cannot sleep: the server runs with sleep off")
             host.sleep_after = body.seconds
-        return await control(model_id, change)
+        return await control(model_id, change, http_req)
 
     def rows_of(host: ModelHost) -> list[tuple]:
         m, info, engine = host.metrics, host.info(), host.engine

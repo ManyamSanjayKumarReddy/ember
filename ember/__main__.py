@@ -213,6 +213,7 @@ def _sync_debug() -> None:
 
 def cmd_serve(args):
     import uvicorn
+    from . import access
     from .hub import ModelError
     from .lifecycle import ModelHost
     from .server import create_app
@@ -222,6 +223,8 @@ def cmd_serve(args):
     if not models:
         models = settings.for_models(args, [DEFAULT_MODEL or no_model("serve")], file)
     args = settings.layers(args, file)
+    keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once)
+    access.warn_if_open(args.host, keys)
     for a in models:
         prepare(a)
         # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless sleep-after is off.
@@ -258,12 +261,12 @@ def cmd_serve(args):
         hosts.append(host)
         print(f"{host.name}: " + (f"sleeps after {after:g} s without requests (--sleep-after off: never)"
                                   if after is not None else "stays awake"), file=sys.stderr)
-    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (models: {', '.join(h.name for h in hosts)})",
-          file=sys.stderr)
+    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (models: {', '.join(h.name for h in hosts)})"
+          + (f", {len(keys)} API key{'s' * (len(keys) > 1)}" if keys else ""), file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()
     app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
-                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None)
+                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
@@ -275,7 +278,7 @@ def cmd_bench(args):
     from .hub import resolve
     from .sysinfo import print_benchmark_warnings
     print_benchmark_warnings()
-    args.model = resolve(args.model or no_model("bench --model"))[0]
+    args.model, name = resolve(args.model or no_model("bench --model"))
     lens = tuple(int(x) for x in args.prompt_lens.split(","))
     for dtype in args.dtype.split(","):
         from .engine import DEFAULT_THREADS
@@ -288,7 +291,7 @@ def cmd_bench(args):
                     prefill = model.set_prefill(prefill)
                     where = (f"threads={threads}" if args.device == "cpu"
                              else f"device={args.device} ({torch.cuda.get_device_name()})")
-                    print(f"\n{model.cfg.model_type} {args.model.rstrip('/').split('/')[-1]} | "
+                    print(f"\n{model.cfg.model_type} {name or args.model.rstrip('/').split('/')[-1]} | "
                           f"dtype={dtype} quant={quant} prefill={prefill} {where}")
                     if args.batch:
                         bench.run_batch(model, [int(b) for b in args.batch.split(",")],
@@ -306,7 +309,7 @@ def cmd_ppl(args):
     from .model import Transformer
     from .hub import ModelError, resolve
     from .tokenizer import Tokenizer
-    args.model = resolve(args.model or no_model("ppl --model"))[0]
+    args.model, name = resolve(args.model or no_model("ppl --model"))
     if args.text is None:
         raise ModelError("which text? --text FILE")
     torch.set_num_threads(DEFAULT_THREADS)
@@ -318,7 +321,7 @@ def cmd_ppl(args):
         for prefill in args.prefill.split(","):
             prefill = model.set_prefill(prefill)
             r = perplexity(model, ids, window=args.window)
-            print(f"{Path(args.model).name} dtype={args.dtype} quant={quant} prefill={prefill}: "
+            print(f"{name or Path(args.model).name} dtype={args.dtype} quant={quant} prefill={prefill}: "
                   f"perplexity {r['ppl']:.3f} over {r['tokens']} tokens "
                   f"(weights {model.weight_bytes() / 1e9:.2f} GB)")
         del model
