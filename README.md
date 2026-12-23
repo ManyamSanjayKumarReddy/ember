@@ -235,6 +235,9 @@ Medians of interleaved runs (5 for the one-user reply and the prompts, 2 for the
 Where Ember is behind: the first token when many long prompts arrive together, the first token of short 4-bit prompts,
 and (by 2%) 4-bit at 128 users.
 
+**Since then (Steps 100 and 101, 2026-12-23):** 4-bit weights lie on the GPU once instead of three times (the 7B awake: 18.5 -> 9.6 GB). It costs the 1.5B with one user
+about 8%: 191 tok/s now, still ahead of vLLM's 172. The table was not measured again with it.
+
 ### gpt-oss-20b
 
 Both servers in turns on one L4, over HTTP, medians (Ember four runs, vLLM two), BUILD_LOG Step 105, 2026-12-22.
@@ -261,12 +264,12 @@ runs, everything else is one run.
 | Sleeping 7B, 4-bit | **0.54** | 0.73 | 4.5 |
 | Next turn of an 8,000-token chat after its model slept, 1.5B | **0.18** | 0.86 | 4.1 |
 | The same, 7B | **0.61** | 3.27 | 7.1 |
-| Three models that vLLM can keep awake together, busy, p95 | 1.82 | **0.27** (sleep mode: 3.79) | 1.40 |
+| Three models that fit awake together, busy, p95 (Step 100; Ollama: Step 97) | 0.44 (1.65 before) | **0.28** (sleep mode: 3.79, Step 97) | 1.40 |
 | RAM held by three sleeping models | **12.7 GB** | 17.6 GB | none kept |
 | Three bf16 models larger than the GPU, busy, p95 | **3.38** | did not fit in RAM (16.9 on a box with 72 GB, Step 102, where Ember takes 3.19) | 102.8 |
 
-Where Ember is behind: **when all models fit, keeping them awake wins**, and Ember's 4-bit 7B takes 18.7 GB awake (three layouts of its weights),
-so models must take turns. The 4-bit 7B with one user makes 39 tok/s, vLLM 53, Ollama 51.
+Where Ember is behind: with all three models awake its slowest answers still take longer (p95 0.44 s, vLLM 0.28; the median is 0.05 s for both). The 4-bit 7B with
+one user makes 51.5 tok/s (39 before Step 100), vLLM 53, Ollama 51 (both measured in Step 97, on another box).
 
 ## Current speed on a CPU (i5-1334U laptop, 2 performance-core threads)
 
@@ -344,7 +347,7 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   ahead of llama.cpp ✓, batched 4-bit decode and paged KV built ✓; left: measuring them on the laptop, and a
   comparison with vLLM's CPU backend)
 - [x] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU, on the CPU too
-  (a sleeping 7B answers in 0.54 s, vLLM 0.73; open: a smaller awake 7B)
+  (a sleeping 7B answers in 0.54 s, vLLM 0.73; three models awake on one 24 GB GPU since Step 100)
 - [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU, gpt-oss-20b also on the GPU: 7% faster than vLLM for one user, 25% slower for 32;
   open: that, and stronger speculative decoding)
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
