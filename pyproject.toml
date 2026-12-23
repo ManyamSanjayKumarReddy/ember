@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "rust/THIRD_PARTY_LICENSES.txt"]
 requires-python = ">=3.10"
 classifiers = [
     "Operating System :: POSIX :: Linux",
@@ -33,7 +33,7 @@ ember = "ember.__main__:main"
 
 [project.optional-dependencies]
 gpu = ["ziglang>=0.13"]  # a C compiler for Triton's launchers, where there is no gcc (Step 116)
-dev = ["transformers", "openai", "pytest", "httpx"]
+dev = ["transformers", "openai", "pytest", "httpx", "gguf"]
 
 # The Rust kernels become ember/ember_rs.abi3.so; the C++ and CUDA kernels are built before (build_wheel.sh) and only packed.
 [tool.maturin]

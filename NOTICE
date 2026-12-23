@@ -1,2 +1,41 @@
 Ember
-Copyright 2026 the Ember authors
+Copyright 2026 Sanjay Kumar Reddy Manyam and the Ember authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Code that follows the work of others
+------------------------------------
+
+* Q4_K, Q6_K and Q8_0, the weight formats of GGUF files, and the trick that reads Q4_K's packed scales (rust/src/kquants.rs,
+  rust/src/x8.rs, ember/ggml_quants.py) follow llama.cpp / ggml, https://github.com/ggml-org/llama.cpp, under this license:
+
+    MIT License
+
+    Copyright (c) 2023-2026 The ggml authors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+    files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+    modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+    WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+    COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+    ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+* The 4-bit CUDA kernel (ember/kernels/q4_marlin.cu) was written for Ember after the idea of Marlin (Elias Frantar, Roberto L.
+  Castro, Jiale Chen, Torsten Hoefler, Dan Alistarh, https://github.com/IST-DASLab/marlin, Apache License 2.0): weights that lie
+  ready in the order the tensor cores read them. vLLM (https://github.com/vllm-project/vllm, Apache License 2.0) is what Ember is
+  measured against. No code of either is in Ember.
+
+* ember/gpu_q4.py can hand a matrix to the 4-bit kernel "tinygemm" that is part of PyTorch (BSD-3-Clause,
+  https://github.com/pytorch/pytorch). It is called, not copied.
+
+In the wheel
+------------
+
+* ember/ember_rs.abi3.so contains the Rust crates listed with their licenses in rust/THIRD_PARTY_LICENSES.txt.
+* ember/kernels/prebuilt/ember_q4_marlin.so contains NVIDIA's CUDA runtime (libcudart_static), which the CUDA Toolkit's license
+  agreement (attachment A) allows to distribute: This software contains source code provided by NVIDIA Corporation.

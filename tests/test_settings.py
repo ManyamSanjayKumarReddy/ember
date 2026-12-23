@@ -116,3 +116,9 @@ def test_command_line_model(tmp_path):
     with pytest.raises(SettingsError, match="0.5"):
         settings.split_model("m,max-seq=0.5")
     assert "port" not in PER_MODEL and BY_NAME["port"].env == "EMBER_PORT"
+
+
+def test_docs_show_the_default_file():
+    from pathlib import Path
+    page = (Path(__file__).resolve().parents[1] / "docs/configuration.md").read_text()
+    assert default_file().strip() in page, "docs/configuration.md is old: put in what `ember config` prints"
