@@ -44,7 +44,9 @@ class KVStore:
         _, layers, _, heads, dim = pool.k.shape
         self.host = BlockPool(SimpleNamespace(n_layers=layers, n_kv_heads=heads, head_dim=dim),
                               max(1, max_bytes // pool.block_bytes()), pool.k.dtype,
-                              arena=_Pinned(pool.k.device.type == "cuda"))
+                              arena=_Pinned(pool.k.device.type == "cuda"),
+                              h_width=0 if pool.h is None else pool.h.shape[-1])
+        self.names = ("k", "v") if pool.h is None else ("k", "v", "h")      # h: a drafter's hidden states (Step 110)
         self.image = None                               # the file behind the blocks, in deep sleep and after it
         self._set_sides()
         self.stream = torch.cuda.Stream(pool.k.device) if pool.k.device.type == "cuda" else None
@@ -53,8 +55,7 @@ class KVStore:
 
     def _set_sides(self) -> None:
         # (GPU, RAM) for keys and values, as 8-byte numbers: packing moves whole words
-        self.sides = [(a.view(torch.int64), b.view(torch.int64)) for a, b in
-                      ((self.pool.k, self.host.k), (self.pool.v, self.host.v))]
+        self.sides = [(getattr(self.pool, x).view(torch.int64), getattr(self.host, x).view(torch.int64)) for x in self.names]
 
     # ------------------------------------------------------------------ RAM <-> file (Step 95)
     def ram_bytes(self) -> int:
@@ -63,8 +64,16 @@ class KVStore:
             return 0
         return self.nbytes() if self.stream is None else self.host.n_blocks * self.host.block_bytes()
 
-    def _move(self, k: torch.Tensor, v: torch.Tensor) -> None:
-        self.host.k, self.host.v = k, v
+    def _bases(self) -> list[int]:
+        """Where each array starts in the file."""
+        out = [0]
+        for x in self.names:
+            out.append(out[-1] + getattr(self.host, x).nbytes)
+        return out
+
+    def _move(self, arrays: list[torch.Tensor]) -> None:
+        for x, t in zip(self.names, arrays):
+            setattr(self.host, x, t)
         self._set_sides()
 
     def _slots(self):
@@ -77,12 +86,13 @@ class KVStore:
         from .host_memory import Image
         h = self.host
         if self.image is None:
-            image = Image(h.k.nbytes + h.v.nbytes, will_write=self.nbytes())
-            for (_, ram), base in zip(self.sides, (0, h.k.nbytes)):
+            bases = self._bases()
+            image = Image(bases[-1], will_write=self.nbytes())
+            for (_, ram), base in zip(self.sides, bases):
                 for s, n in self._slots():
                     image.write(base + s * ram[0].nbytes, ram[s:s + n])
-            both, nk, shape, dtype = image.mapped(), h.k.nbytes, h.k.shape, h.k.dtype
-            self._move(both[:nk].view(dtype).view(shape), both[nk:].view(dtype).view(shape))
+            whole = image.mapped()
+            self._move([whole[a:b].view(h.k.dtype).view(getattr(h, x).shape) for x, a, b in zip(self.names, bases, bases[1:])])
             self.image = image
         self.image.leave_ram()
 
@@ -94,17 +104,19 @@ class KVStore:
         if self.stream is not None:
             torch.cuda.synchronize(self.pool.k.device)
         arena = _Pinned(self.stream is not None)
-        k, v = arena.empty(h.k.shape, h.k.dtype), arena.empty(h.v.shape, h.v.dtype)
+        old = [getattr(h, x) for x in self.names]
+        new = [arena.empty(t.shape, t.dtype) for t in old]
         for s, n in self._slots():
-            k[s:s + n], v[s:s + n] = h.k[s:s + n], h.v[s:s + n]
-        self._move(k, v)
+            for a, b in zip(new, old):
+                a[s:s + n] = b[s:s + n]
+        self._move(new)
         self.image = None
 
     def _disk_room(self, slots: list[int]) -> bool:
         """With a file behind the blocks: is there disk space for these?"""
         try:
             for s, _, n in _runs(slots, slots):
-                for (_, ram), base in zip(self.sides, (0, self.host.k.nbytes)):
+                for (_, ram), base in zip(self.sides, self._bases()):
                     self.image.reserve(base + s * ram[0].nbytes, n * ram[0].nbytes)
             return True
         except OSError:

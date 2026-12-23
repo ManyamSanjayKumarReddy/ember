@@ -198,12 +198,13 @@ class ModelHost:
 
     def _size(self) -> int:
         e = self.engine
+        models = [e.model] + ([e.drafter.model] if e.drafter is not None and e.drafter.costs_time else [])      # Step 110
+        weights = sum(m.weight_bytes() for m in models)
         if not self.cuda:                       # the KV pool takes RAM only as it fills
-            return e.model.weight_bytes()
+            return weights
         if e.model.sleeper is not None:
             return e.model.sleeper.device_bytes()
-        pool = e.model.kv_pool()
-        return e.model.weight_bytes() + pool.n_blocks * pool.block_bytes()
+        return weights + sum(m.kv_pool().n_blocks * m.kv_pool().block_bytes() for m in models)
 
     def device_bytes(self) -> int:
         """What its weights and KV pool take on the device now."""

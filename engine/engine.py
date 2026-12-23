@@ -30,11 +30,14 @@ import torch
 
 from .batch import Chunk, GenerationStats, Sequence  # noqa: F401  (re-exported)
 from .batch_sampler import SeenTokens, _dev, sample
+from . import eagle
+from .drafters import ModelDrafter, NgramDrafter
 from .host_memory import free_ram_mb
-from .model import BLOCK_SIZE, Transformer
+from .model import BLOCK_SIZE, MAX_LOGIT_ROWS, DecodeGraphs, Transformer
 from .prefix_cache import PrefixCache
-from .sampler import Sampler, SamplingParams
-from .speculative import Acceptance, StepCosts, choose_k, ngram_propose, verify
+from .quant import SMALL_M
+from .sampler import SamplingParams
+from .speculative import Acceptance, RoundCosts, accept, best_plan
 from .tokenizer import Tokenizer
 
 
@@ -143,6 +146,11 @@ PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 
 MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "2048") or 0)
 
 
+SPEC_USERS = 64          # Step 107: with more users than this nobody's text is guessed (a step is then no longer mostly reading)
+PROBE_GAP = (16, 256)    # a drafter that costs time: plain steps before guessing is tried again, doubled up to the second
+PROBE = (3, 4)           # a trial: rounds, and the most users that take part (Step 110)
+
+
 def _common_prefix(a: list[int], b: list[int]) -> int:
     """Length of the common prefix of two token lists (binary search on slice equality, which runs in C)."""
     lo, hi = 0, min(len(a), len(b))
@@ -203,7 +211,7 @@ class Engine:
                  max_seq: int = 4096, threads: int | None = None,
                  prefill_chunk: int | None = None, quant: str = "auto",
                  prefix_cache_mb: int = 512, max_batch: int = 8,
-                 draft: str | None = None, spec_k: int = 4, adaptive: bool = True,
+                 draft: str | None = None, spec_k: int | None = None, adaptive: bool = True,
                  prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu",
                  sleepable: bool = False, kv_ram_mb: int | None = None):
         """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request).
@@ -218,10 +226,21 @@ class Engine:
         self.model = Transformer.load(model_dir, dtype=DTYPES[dtype], max_seq=max_seq,
                                        quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
                                        device=device)
+        draft = None if draft == "none" else draft
+        dm = None                           # the drafter's model
+        if draft and draft != "ngram":
+            if eagle.is_head(draft):        # Step 109; before the KV pool is made: it gets the tap's part
+                dm = eagle.load(draft, self.model)
+            else:
+                dm = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq, quant=quant, prefill=prefill, device=device)
+                # (the models' own vocab_size may differ: Qwen2.5 pads its score table to 151,936 entries, the 7B to 152,064)
+                if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size:
+                    raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")
+            # Step 110: kv_cache_mb is for both, each with room for the same number of tokens
+            a, b = self.model.kv_block_bytes(), dm.kv_block_bytes()
+            self.model.kv_cache_mb, dm.kv_cache_mb = kv_cache_mb * a / (a + b), kv_cache_mb * b / (a + b)
         if sleepable:
-            if draft and draft != "ngram":
-                raise ValueError("a model with a draft model cannot sleep yet")
-            self.model.make_sleepable()
+            self.model.make_sleepable(dm)
         self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         # Prompt tokens per step (with the decode tokens): 256 on a CPU; 2,048 on a GPU, where a step of 2,048 rows
@@ -257,23 +276,37 @@ class Engine:
         self.chained_steps = 0              # steps launched before the last one's tokens were handled
         self._gpu_prev_end = None           # Step 86c: the last traced step's end event (EMBER_GPU_TRACE=1)
 
-        # Speculative decoding (Stage 6): "ngram" (guess by copying earlier text)
-        # or a directory with a smaller model that shares this model's tokenizer.
-        self.draft = draft
-        self.spec_k = spec_k                # max guesses per round
-        # Adaptive: pick 0..spec_k guesses each round from the recent acceptance
-        # rate and the measured step costs (Step 30). False = always spec_k.
+        # Speculative decoding (Stage 6, Step 107): "ngram" (guess by copying earlier text) or a directory with a
+        # smaller model that shares this model's tokenizer.
+        self.drafter = None
+        if draft == "ngram":
+            self.drafter = NgramDrafter()
+        elif dm is not None and isinstance(dm, eagle.EagleHead):
+            self.drafter = eagle.EagleDrafter(dm, self.model, self.seen)
+        elif dm is not None:
+            self.drafter = ModelDrafter(dm, self.seen, self.cfg.vocab_size, prefix_cache_mb // 4, self.prefill_chunk)
+        # Step 110: copying is always there too; each round the plan that promises more wins.
+        self.copier = NgramDrafter() if self.drafter is not None and self.drafter.costs_time else None
+        gpu = self.model.device.type == "cuda"
+        # Most guesses per user and round: 15 copied ones on a GPU, where a check of 16 rows costs little more than one of 2.
+        self.copy_k = 15 if gpu else 8
+        self.spec_k = spec_k or (self.copy_k if draft == "ngram" else (7 if gpu else 4))
+        # Adaptive: how many guesses each round from the recent acceptance rates and the measured times (Steps 30, 107).
+        # False = always spec_k.
         self.adaptive = adaptive
-        self.spec_costs = StepCosts()
-        self.draft_model: Transformer | None = None
-        if draft and draft != "ngram":
-            self.draft_model = Transformer.load(draft, dtype=DTYPES[dtype], max_seq=max_seq,
-                                                quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
-                                                device=device)
-            if Tokenizer(draft).vocab_size != self.tokenizer.vocab_size or \
-                    self.draft_model.cfg.vocab_size != self.cfg.vocab_size:
-                raise ValueError(f"Draft model {draft} doesn't share {self.name}'s tokenizer")
-            self.draft_prefix_cache = PrefixCache(self.draft_model, prefix_cache_mb * 1024 * 1024 // 2)
+        # Rows in one check. On a CPU at most what a plain step's kernel takes: larger steps go through the prompt kernel,
+        # whose 8-bit inputs move the scores (by up to 1.4 in the test model), and the text would no longer be the same.
+        self.spec_rows = MAX_LOGIT_ROWS if gpu else SMALL_M
+        self.spec_costs = RoundCosts(slope=0.02 if gpu else 0.18)
+        self._spec_wanted = False           # guessing looks worth it: don't launch the next plain step ahead
+        self._spec_idle = 0                 # plain steps since the drafter's last check
+        self._spec_gap: dict[int, int] = {}     # per number of users (graph size): how many until a new trial
+        self._spec_rate = Acceptance(prior_weight=1.0, decay=0.98)      # the drafter's rate over all requests
+        self._trial = 0                     # rounds left of a trial
+        self._spec_rounds = 0               # checks in a row
+        self._plain_end: tuple[int, float] | None = None    # (users, time) at the end of the last chained step
+        self._lone_start: float | None = None               # start of a plain step that nothing ran before
+        self._ahead = True                  # the last step was a plain one (then a check breaks the chain)
 
     @property
     def max_seq(self) -> int:
@@ -298,6 +331,8 @@ class Engine:
         elif self.has_work():
             raise RuntimeError("requests are running")
         self.prefix_cache.put_away()
+        for d in self._drafters():
+            d.forget()
         self.model.sleeper.sleep(keep_memory)           # waits for the copies, then frees the memory
         return time.perf_counter() - t0
 
@@ -308,6 +343,9 @@ class Engine:
             self._chain_step(time.perf_counter(), launch=False)
         paused, self.running = self.running, []
         for seq in paused:
+            for d in self._drafters():
+                d.retire(seq)
+            seq.spec_peek = None
             self.seen.give_back(seq.slot)
             seq.slot = None
             self.prefix_cache.release(seq.cache, seq.cached_tokens())
@@ -421,12 +459,12 @@ class Engine:
         # cached_tokens() is exactly what the cache holds, so the stored entry is
         # consistent even if the request was cancelled midway.
         self.prefix_cache.release(seq.cache, seq.cached_tokens())
-        if seq.draft_cache is not None:
-            self.draft_prefix_cache.release(seq.draft_cache, seq.history[:seq.draft_computed])
+        for d in self._drafters():
+            d.retire(seq)
         # The prefix cache (if anything) holds the caches now; dropping the sequence's references
         # lets their blocks go back to the pool when that entry is evicted, even if the caller
         # keeps the Sequence object (Step 53).
-        seq.cache = seq.draft_cache = None
+        seq.cache = None
 
     def warmup(self) -> float:
         """Run every step shape a server will meet once, before the first request (Step 71's fixes): Triton compiles
@@ -458,6 +496,8 @@ class Engine:
                 self.step()
             for s in seqs:
                 s.drain()
+        if self.drafter is not None:
+            self.drafter.warmup()
         autotune_cache.save()
         import sys
         if self.model.device.type == "cuda" and not isinstance(self.model.layers[0].wqkv, torch.Tensor):
@@ -489,8 +529,8 @@ class Engine:
             self._retire(seq)
         if ended:
             self.prefix_cache.trim()
-            if self.draft_model is not None:
-                self.draft_prefix_cache.trim()
+            if self.drafter is not None:
+                self.drafter.trim()
         self.waiting = [s for s in self.waiting if not s.cancelled]
 
     def abort_all(self) -> list[Sequence]:
@@ -522,12 +562,12 @@ class Engine:
         if not self.running:
             return False
 
-        # Alone and decoding: use the spare capacity to check guesses (Stage 6).
-        if (self.draft and len(self.running) == 1 and not self.waiting
-                and not self.running[0].prefilling):
-            self._speculative_step(self.running[0])
-            self._cleanup()
-            return True
+        if self.drafter is not None:        # check guesses instead of taking a plain step? (Stage 6, Step 107)
+            plan = self._spec_plan()
+            if plan is not None:
+                self._spec_step(*plan, t0)
+                self._cleanup()
+                return True
 
         batch: list[tuple[Sequence, list[int]]] = []
         budget = self.prefill_chunk
@@ -555,10 +595,16 @@ class Engine:
             # launching the step that follows (if it can be launched without them).
             seqs = [seq for seq, _ in batch]
             self._chain = _Chain(seqs, self._sample(seqs, logits, due, to_host=False), self._take_events())
+            self._lone_start = t0 if all(len(tokens) == 1 for _, tokens in batch) else None
         elif due:
             seqs = [batch[i][0] for i in due]
             for seq, tok in zip(seqs, self._sample(seqs, logits, due)):
                 seq.take(tok)
+            if self.drafter is not None:
+                if all(len(tokens) == 1 for _, tokens in batch):
+                    self.spec_costs.observe("plain", self._spec_size(len(batch)), time.perf_counter() - t0)
+                self._after_plain_step()
+        self._plain_end = None
         t2 = time.perf_counter()
         for seq, _ in batch:
             # newly completed blocks become findable for other requests right away (Step 54)
@@ -608,13 +654,13 @@ class Engine:
     # ----------------------------------------------- Step 80b: async scheduling
     def _async_ok(self, seqs: list[Sequence]) -> bool:
         """May these sequences' sampled tokens stay on the device for a step (no host-side sampling needed)?"""
-        return (self.async_steps and BATCH_SAMPLING and not self.draft
+        return (self.async_steps and BATCH_SAMPLING
                 and all(s.params.seed is None or s.params.temperature <= 0 for s in seqs))
 
     def _raw_ok(self, seqs: list[Sequence]) -> bool:
         """Step 88: may the forward return the graph's raw logits? Only when this step samples every row greedily on
         the device right away (batch_sampler's fused path), so nothing reads them after the next replay."""
-        return (BATCH_SAMPLING and self.model.device.type == "cuda" and not self.draft
+        return (BATCH_SAMPLING and self.model.device.type == "cuda"
                 and all(s.params.temperature <= 0 for s in seqs))
 
     def _take_events(self) -> tuple | None:
@@ -644,7 +690,7 @@ class Engine:
         nxt = None
         t1 = time.perf_counter()
         t_fwd = 0.0
-        if launch and self._chainable(prev):
+        if launch and not self._spec_wanted and self._chainable(prev):
             seqs = prev.seqs
             if any(s.params.repetition_penalty != 1.0 for s in seqs):       # prev's tokens count as seen now
                 self.seen.mark(_dev([s.slot for s in seqs], self.seen.mask.device), prev.tokens)
@@ -672,6 +718,16 @@ class Engine:
             if s.cache is not None:
                 self.prefix_cache.note(s.cache, s.history, min(s.computed, len(s.history)))
         self._chain = nxt
+        if self.drafter is not None:
+            now, B = time.perf_counter(), len(prev.seqs)
+            # (a step that launched none is shorter: on a CPU its work was done when the one before it launched it)
+            if nxt is not None and self._plain_end is not None and self._plain_end[0] == B:
+                self.spec_costs.observe("plain", self._spec_size(B), now - self._plain_end[1])
+            elif nxt is None and self._lone_start is not None and len(self.running) == B:
+                self.spec_costs.observe("lone", self._spec_size(B), now - self._lone_start)
+            self._lone_start = None
+            self._plain_end = (B, now) if nxt is not None else None
+            self._after_plain_step()
         self._cleanup()
         if TRACE:
             import sys
@@ -682,130 +738,154 @@ class Engine:
                   file=sys.stderr, flush=True)
         return True
 
-    # ----------------------------------------------- speculative decoding
-    def _speculative_step(self, seq: Sequence) -> None:
-        """Draft up to k tokens, verify them with ONE target forward pass, keep the
-        accepted ones (+ one target token), roll back the rest. BUILD_LOG Stage 6."""
-        # Never guess past max_tokens (also keeps every position inside the caches).
-        k_max = min(self.spec_k, seq.max_new - seq.stats.completion_tokens)
-        k = self._choose_k(seq, k_max) if self.adaptive else k_max
-        probe = None
-        if self.draft == "ngram":
-            drafts = ngram_propose(seq.history, k) if k > 0 else []
-            q_rows: list = [None] * len(drafts)
-            if self.adaptive and k == 0 and k_max > 0:
-                # Free probe: would the n-gram guess have been right? For a guess
-                # that is certain, P(target samples d) = p(d) = P(accept d), so
-                # this measures the acceptance rate without paying for a verify.
-                probe = ngram_propose(seq.history, 1)
-        else:
-            drafts, q_rows = self._draft_model_propose(seq, k) if k > 0 else ([], [])
+    # ----------------------------------------------- speculative decoding (Stage 6, Step 107)
+    def _spec_size(self, rows: int) -> int:
+        """The rows a step of `rows` rows really computes: a CUDA graph's size."""
+        return DecodeGraphs.size_for(rows) or rows if self.model.device.type == "cuda" else rows
 
-        old = seq.computed                       # history[old] is the pending token
-        pending = seq.history[-1]
-        t = time.perf_counter()
-        logits = self.model.forward(torch.tensor([pending] + drafts), seq.cache, start=old,
-                                    all_logits=True)          # [len(drafts) + 1, V]
-        self.spec_costs.observe_target(len(drafts) + 1, time.perf_counter() - t)
-        if not drafts:                           # nothing to check: a plain decode step
-            before = len(seq.history)
-            seq.advance(1, logits[-1])
-            if probe and len(seq.history) > before:
-                seq.spec_acc.update(1, int(seq.history[-1] == probe[0]))
-            return
+    def _drafters(self) -> list:
+        return [d for d in (self.drafter, self.copier) if d is not None]
 
-        # The target's distribution at each position, given the guesses before it.
-        p_rows = [seq.sampler.distribution(logits[i], seq.history + drafts[:i])
-                  for i in range(len(drafts) + 1)]
-        tokens, n_accepted = verify(p_rows, q_rows, drafts, seq.sampler.rng)
+    def _spec_plan(self) -> tuple | None:
+        """(drafter, guesses per running sequence, the guesses if they are known already), or None: take a plain step."""
+        run = self.running
+        if not run or len(run) > SPEC_USERS or not BATCH_SAMPLING or any(s.prefilling or s.done for s in run):
+            return None
+        best, best_rate = None, 0.0
+        margin = 1.03 if self._ahead else 1.0       # near the break-even point, don't change sides at every round
+        for d in self._drafters():
+            # The last token needs no guess. None either for a sampled request with a seed: how many draws it takes would
+            # depend on the timing, and its text must not.
+            k = self.spec_k if d is self.drafter else self.copy_k
+            most = [0 if s.params.seed is not None and s.params.temperature > 0 else
+                    max(0, min(k, s.max_new - s.stats.completion_tokens - 1)) for s in run]
+            known = None
+            if d is self.drafter:
+                most_of_drafter = most
+            if not d.costs_time:
+                known = d.propose(run, most)
+                most = [len(g) for g in known]
+                for s, g in zip(run, known):
+                    s.spec_peek = (len(s.history), g) if g else None
+            if not self.adaptive:
+                if d is self.drafter:
+                    room = max(0, self.spec_rows - len(run))
+                    ks, rate = [min(k, room // len(run)) for k in most], 1.0
+                else:
+                    continue
+            else:
+                ks, rate = best_plan([s.spec_acc.near(self._spec_rate) if d.costs_time else s.copy_acc.alpha for s in run], most,
+                                     self.spec_costs, self._spec_size, self.spec_rows, d.costs_time, margin,
+                                     running_ahead=self._ahead and self.async_steps, at_once=d.at_once)
+            if any(ks) and rate > best_rate:
+                best, best_rate = (d, ks, [g[:k] for g, k in zip(known, ks)] if known is not None else None), rate
+        if best is None and self._trial > 0 and self.adaptive:      # find out what guesses are worth now, with a few users
+            n = 0
+            ks = [0] * len(run)
+            for i, s in enumerate(run):
+                if n < PROBE[1] and most_of_drafter[i] > 0:
+                    ks[i], n = min(most_of_drafter[i], self.spec_k if self.drafter.at_once else 3), n + 1
+            if n:
+                return self.drafter, ks, None
+        return best
 
-        # Hand the kept tokens to the normal output path (stop strings, streaming,
-        # max_tokens). It may finish early, e.g. on a stop token.
-        before = len(seq.history)
-        for t in tokens:
-            if seq.done:
-                break
-            seq._accept(t)
-        appended = len(seq.history) - before
+    def _judge_peek(self, s) -> None:
+        """The free guess of the last round: how much of it was right?"""
+        if s.spec_peek is not None:
+            at, g = s.spec_peek
+            new = s.history[at:at + len(g)]
+            if new:
+                right = next((i for i, (a, b) in enumerate(zip(new, g)) if a != b), len(new))
+                s.copy_acc.update(len(new), right)
+            s.spec_peek = None
 
-        # Rollback: the cache holds [pending, d1..dk]; only pending and the accepted
-        # guesses that made it into history are valid. Later writes overwrite the rest.
-        valid = old + 1 + min(n_accepted, appended)
-        seq.computed = seq.cache.length = valid
-        self.prefix_cache.note(seq.cache, seq.history, seq.computed)
-        if seq.draft_cache is not None:
-            # The draft cache holds history up to `pending` plus d1..d(k-1).
-            seq.draft_computed = min(seq.draft_computed, old + 1 + min(n_accepted, appended))
-            seq.draft_cache.length = seq.draft_computed
+    def _after_plain_step(self) -> None:
+        """Was the free guess right? And is guessing worth it from here on?"""
+        for s in self.running:
+            self._judge_peek(s)
+        self._ahead = True
+        if self.drafter.costs_time and self.running:
+            users = self._spec_size(len(self.running))
+            gap = self._spec_gap.get(users, PROBE_GAP[0])
+            self._spec_idle, self._spec_rounds = self._spec_idle + 1, 0
+            if self._spec_idle >= gap:
+                # Try again: the text may have changed (prose -> code), and without guesses nobody would notice. A few rounds with
+                # a few users, whatever the plan says, and only what they show counts. (One guess now and then was not enough to
+                # win the rate back: Step 108. All users: a draft model then has to read all their texts first: Step 110.)
+                self._spec_idle, self._spec_gap[users], self._trial = 0, min(2 * gap, PROBE_GAP[1]), PROBE[0]
+                self._spec_rate.forget()
+                for s in self.running:
+                    s.spec_acc.forget()
+        self._spec_wanted = self._spec_plan() is not None
 
-        seq.stats.spec_rounds += 1
-        seq.stats.spec_drafted += len(drafts)
-        seq.stats.spec_accepted += n_accepted
-        if seq.spec_acc is not None:
-            seq.spec_acc.update(len(drafts), n_accepted)
+    def _spec_step(self, drafter, ks: list[int], drafts: list[list[int]] | None, t_start: float) -> None:
+        """One round: guess, check every guess of every sequence with ONE forward pass, keep the right ones and one
+        token of the model's own, roll back the rest."""
+        run, costs = self.running, self.spec_costs
+        users = self._spec_size(len(run))
+        t0 = time.perf_counter()
+        if any(s.params.repetition_penalty != 1.0 for s in run):
+            done = self.seen.update([s.slot for s in run], [s.history for s in run], [s.seen_done for s in run])
+            for s, d in zip(run, done):
+                s.seen_done = d
+        if drafts is None:
+            drafts = drafter.propose(run, ks)
+            if drafter.caught_up:
+                costs.observe("draft", self._spec_size(sum(k > 0 for k in ks)), (time.perf_counter() - t0) / (1 if drafter.at_once else max(ks)))
+            self._spec_idle, self._spec_rounds = 0, self._spec_rounds + 1
+            if self._spec_rounds >= 16:
+                self._spec_gap[users] = PROBE_GAP[0]    # it pays: when it stops paying, try again soon
+        t_draft = time.perf_counter() - t0
+        rows = [(s, g[:i]) for s, g in zip(run, drafts) for i in range(len(g) + 1)]
+        logits = self.model.forward_batch([([s.history[-1]] + g, s.cache, s.computed) for s, g in zip(run, drafts)],
+                                          all_logits=True, on_device=True, raw=self._raw_ok(run))
+        toks = self._sample_check(rows, logits)
+        at = 0
+        for s, g in zip(run, drafts):
+            tokens, right = accept(toks[at:at + len(g) + 1], g)
+            at += len(g) + 1
+            old = len(s.history)
+            for t in tokens:                            # the normal output path; it may finish early (stop, length)
+                if s.done or s.cancelled:
+                    break
+                s.take(t)
+            # Rollback: the cache holds the last token and all its guesses, but only those that made it into the history
+            # are valid. Later steps overwrite the rest.
+            valid = old + min(right, len(s.history) - old)
+            s.computed = s.cache.length = valid
+            for d in self._drafters():
+                d.keep(s, valid)
+            self.prefix_cache.note(s.cache, s.history, valid)
+            if drafter.costs_time:
+                self._judge_peek(s)
+            s.spec_peek = None
+            if g:
+                s.stats.spec_rounds += 1
+                s.stats.spec_drafted += len(g)
+                s.stats.spec_accepted += right
+                if drafter.costs_time:
+                    s.spec_acc.update(len(g), right)
+                    self._spec_rate.update(len(g), right)
+                else:
+                    s.copy_acc.update(len(g), right)
+        self._spec_wanted, self._plain_end, self._ahead = False, None, False
+        if drafter.costs_time:
+            self._trial = max(0, self._trial - 1)
+        # everything but the drafter's part: planning and handling the tokens belong to the price
+        costs.observe("check", self._spec_size(len(rows)), time.perf_counter() - t_start - t_draft)
 
-    PROBE_GAP = (8, 64)  # model drafter: rounds without guessing before a 1-guess probe
-
-    def _choose_k(self, seq: Sequence, k_max: int) -> int:
-        if seq.spec_acc is None:
-            seq.spec_acc = Acceptance()
-            seq.spec_probe_gap = self.PROBE_GAP[0]
-        if k_max <= 0 or self.spec_costs.target_time(1) is None:
-            return 0                             # first, measure a plain decode step
-        model_draft = self.draft != "ngram"
-        k = choose_k(seq.spec_acc.alpha, k_max, self.spec_costs, model_draft=model_draft)
-        if k > 0:
-            seq.spec_idle = 0
-            seq.spec_probe_gap = self.PROBE_GAP[0]     # guessing pays: probe eagerly again
-        elif model_draft:
-            # Guessing looks unprofitable. Still try 1 guess now and then: the text
-            # may have changed (prose -> code) and we'd never notice otherwise. A
-            # probe isn't free (the draft must catch up first), so if probes keep
-            # failing, wait twice as long before the next one.
-            seq.spec_idle += 1
-            if seq.spec_idle >= seq.spec_probe_gap:
-                seq.spec_idle = 0
-                seq.spec_probe_gap = min(2 * seq.spec_probe_gap, self.PROBE_GAP[1])
-                k = 1
-        return k
-
-    def _draft_model_propose(self, seq: Sequence, k: int) -> tuple[list[int], list]:
-        dm = self.draft_model
-        if seq.draft_cache is None:
-            # Speculation runs for a lone request only, so the draft pool just needs room for it.
-            dpool = dm.kv_pool()
-            if not self._has_room(dpool, dpool.blocks_for(len(seq.prompt) + seq.max_new)):
-                raise RuntimeError("the draft model's KV pool is too small for this request")
-            seq.draft_cache, seq.draft_computed = self.draft_prefix_cache.acquire(
-                seq.history, len(seq.prompt) + seq.max_new)
-            seed = None if seq.params.seed is None else seq.params.seed + 1
-            seq.draft_sampler = Sampler(SamplingParams(**{**seq.params.__dict__, "seed": seed}))
-
-        # Catch up on tokens the draft hasn't seen (the prompt on the first round,
-        # or tokens produced by normal batched steps), ending with the pending token.
-        t_start = time.perf_counter()
-        hist = seq.history
-        todo = torch.tensor(hist[seq.draft_computed:])
-        for s in range(0, len(todo), self.prefill_chunk):
-            logits = dm.forward(todo[s:s + self.prefill_chunk], seq.draft_cache,
-                                start=seq.draft_computed + s)
-        seq.draft_computed = len(hist)
-
-        drafts, q_rows = [], []
-        for i in range(k):
-            q = seq.draft_sampler.distribution(logits[-1], hist + drafts)
-            d = seq.draft_sampler.draw(q)
-            drafts.append(d)
-            q_rows.append(q)
-            if d in self.stop_ids or i == k - 1:
-                break                            # no point guessing past an end token
-            logits = dm.forward(torch.tensor([d]), seq.draft_cache, start=len(hist) + i)
-            seq.draft_computed += 1
-        # Cost per guess, overheads included (Step 30): the whole call / guesses.
-        # Skip calls that first caught up on a backlog (the prompt, idle rounds).
-        if len(todo) <= 2:
-            self.spec_costs.observe_draft((time.perf_counter() - t_start) / len(drafts))
-        return drafts, q_rows
+    def _sample_check(self, rows: list[tuple[Sequence, list[int]]], logits: torch.Tensor) -> list[int]:
+        """A token for every row of a check. Row (s, g): what sequence s says after its history and the guesses g, so
+        its repetition penalty has to count g as well."""
+        params = [s.params for s, _ in rows]
+        mask = None
+        if any(p.repetition_penalty != 1.0 for p in params):
+            mask = self.seen.mask[_dev([s.slot for s, _ in rows], logits.device)]          # a copy, one line per row
+            extra = [(r, t) for r, (_, g) in enumerate(rows) for t in g]
+            if extra:
+                r, t = zip(*extra)
+                mask.index_put_((_dev(r, mask.device), _dev(t, mask.device)), self.seen.true)
+        return sample(logits, params, mask, self.gen, [s.sampler for s, _ in rows], [s.history for s, _ in rows])
 
     # ------------------------------------------------ single-request API
     def generate(self, prompt_ids: list[int], params: SamplingParams) -> Iterator[Chunk]:

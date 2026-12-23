@@ -1349,3 +1349,16 @@ machine: mistakes and too much shared memory show up for free.
 - **Blocks decide how often inputs are read:** a program that computes 64 output columns reads its rows of x whole. Twice as wide a block, half as many readings.
 - **A power limit moves the bottleneck:** an L4 may draw 72 W. At that limit the clock falls. A part that did little work was a rest for the card; without it, the other parts run at a lower clock. Compare whole steps, not parts.
 - **Warm and cold weights:** a benchmark that repeats one layer finds its weights in the cache. A real step never does. Measure all layers in turn.
+
+### EAGLE-3 head
+A drafter that is not a model of its own but a small layer on top of the big one. The big model has just computed hidden states for the last token, which hold much of what it "is about to say". The head
+reads them (from three depths) and guesses the next tokens. So it can be far smaller than a draft model and still guess well, but it is trained for exactly one big model.
+
+### P-EAGLE
+An EAGLE head that gives all its guesses in one pass. Placeholder tokens stand where the unknown earlier guesses would be. The usual head needs one pass per guess, because each guess is the input of the next.
+
+### Acceptance length
+Average tokens per round of guessing and checking, the big model's own token included. 1 means no guess was ever right. Speed-up = acceptance length x time of a plain step / time of a round.
+
+### Why guesses cost more with a mixture of experts
+In a dense model all tokens use the same weights, so checking 8 costs about as much as computing 1. With experts each token may choose others, and their weights must be read too. gpt-oss-20b: 15.8 ms for one row, 27.9 for eight.

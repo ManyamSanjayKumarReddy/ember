@@ -257,6 +257,43 @@ def test_exact_pinned_ram():
     assert _run(e, [[10, 11, 12]]) == want
 
 
+def test_with_a_drafter():
+    """Step 110: a draft model, or a head with its tap, sleeps with its model. After it, and after deep sleep, the same text and
+    the same guesses, also for a conversation that was in RAM meanwhile (with its hidden states)."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_eagle import random_head
+    prompt = [list(range(100, 160)), list(range(300, 345))]
+    want = _run(_engine(prefix_cache_mb=32, kv_ram_mb=32), prompt)
+    for draft in (str(PATH), random_head(576, 49152), random_head(576, 49152, parallel=True)):
+        e = _engine(prefix_cache_mb=32, kv_ram_mb=32, draft=draft)
+        e.adaptive, e.spec_k = False, 3
+        made, real = [], e.drafter.propose
+
+        def propose(seqs, ks):
+            out = real(seqs, ks)
+            made.append([list(g) for g in out])
+            return out
+        e.drafter.propose = propose
+        first, seen = _run(e, prompt), []
+        for deep in (False, True):
+            again = _run(e, prompt)                     # starts from the cached prompt
+            seen.append(list(made))
+            assert again == first == want
+            pool = e.drafter.model.kv_pool()
+            assert pool.n_blocks <= e.model.kv_pool().n_blocks + 1 and len(e.model.sleeper.kvs) == 2
+            e.sleep()
+            if deep:
+                e.deepen()
+            restored = e.prefix_cache.store.restored
+            made.clear()
+            after = _run(e, prompt)
+            assert e.prefix_cache.store.restored > restored, "the conversation did not come back from RAM"
+            assert after == want and made == seen[-1][-len(made):], "other guesses after waking"
+            made.clear()
+        print(f"  {Path(draft).name}: the same text and {sum(len(g) for r in seen[0] for g in r)} guesses after sleep and deep sleep; "
+              f"{e.model.sleeper.device_bytes() / 1e6:.0f} MB")
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

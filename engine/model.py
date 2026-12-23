@@ -153,8 +153,9 @@ class BlockPool:
     """
 
     def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype,
-                 device: torch.device | str = "cpu", arena=None):
-        """arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep),
+                 device: torch.device | str = "cpu", arena=None, h_width: int = 0):
+        """h_width (Step 109): also a vector of this width per position, h: [blocks, BLOCK_SIZE, h_width] (engine/eagle.py).
+        arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep),
         or pinned RAM (engine/kv_store.py)."""
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
@@ -163,6 +164,7 @@ class BlockPool:
         empty = arena.empty if arena is not None else lambda s, d: torch.empty(s, dtype=d, device=device)
         self.k = empty(shape, dtype)
         self.v = empty(shape, dtype)
+        self.h = empty((n_blocks, BLOCK_SIZE, h_width), dtype) if h_width else None
         # Step 92: called with the cached blocks about to be evicted (KVStore.save). Step 93b: it may return a CUDA event;
         # until that has passed, the blocks are still being copied away and wait here.
         self.spill = None
@@ -184,7 +186,7 @@ class BlockPool:
         return -(-n_positions // BLOCK_SIZE)
 
     def block_bytes(self) -> int:
-        return 2 * self.k[0].nbytes
+        return 2 * self.k[0].nbytes + (self.h[0].nbytes if self.h is not None else 0)
 
     @property
     def n_free(self) -> int:
@@ -375,6 +377,8 @@ class KVCache:
                 own = pool.alloc()
                 pool.k[own] = pool.k[b]
                 pool.v[own] = pool.v[b]
+                if pool.h is not None:
+                    pool.h[own] = pool.h[b]
                 pool.release(b)
                 self.blocks[i] = own
                 self._table = None
@@ -564,11 +568,13 @@ class DecodeGraphs:
         return host_t, buf, logits, graph
 
     def run(self, seqs: list, on_device: bool = False, tokens_dev: torch.Tensor | None = None,
-            raw: bool = False) -> torch.Tensor:
+            raw: bool = False, out_rows: list[int] | None = None) -> torch.Tensor:
         """One step for seqs (any new tokens each, caches prepared); float32 logits of each sequence's last token
-        [len(seqs), V] on the host, or on the device (a copy: the graph's output buffer is reused next step)."""
-        B = len(seqs)
-        n = self.size_for(sum(len(t) for t, _, _ in seqs), B)
+        [len(seqs), V] on the host, or on the device (a copy: the graph's output buffer is reused next step).
+        out_rows (Step 107): the logits of these rows instead."""
+        rows = sum(len(t) for t, _, _ in seqs)
+        B = len(seqs) if out_rows is None else len(out_rows)     # rows of logits
+        n = self.size_for(rows, B)
         if n not in self.runs:
             t0 = time.perf_counter()
             self.runs[n] = self._setup(n)
@@ -580,13 +586,16 @@ class DecodeGraphs:
             self.copied.synchronize()    # the last step's input copy has left the host buffer (on_device steps)
             self.copied = None
         self._fill(host_t.numpy(), n, seqs)
+        if out_rows is not None:
+            at = 5 * n + n * self.W
+            host_t.numpy()[at:at + B] = out_rows
         ev0 = None
         if self.timing:
             ev0 = torch.cuda.Event(enable_timing=True)
             ev0.record()
         buf.copy_(host_t, non_blocking=self.record)
         if tokens_dev is not None:      # Step 80b: the tokens come from the last step's samples, on the device
-            buf[:B].copy_(tokens_dev)
+            buf[:rows].copy_(tokens_dev)
         if on_device and self.record:
             # The next step may refill the host buffer once this copy has left it. Step 80b: recorded here, right after
             # the copy, not after the replay: the next step's inputs can then be prepared and queued while this step
@@ -901,22 +910,30 @@ class Transformer:
 
     kv_cache_mb = 2048    # size of the KV block pool (Step 53); Transformer.load sets it
 
+    def kv_block_bytes(self) -> int:
+        c, width = self.cfg, self.tap.width if self.tap else 0
+        return BLOCK_SIZE * (2 * c.n_layers * c.n_kv_heads * c.head_dim + width) * torch.tensor([], dtype=self.dtype).element_size()
+
     def kv_pool(self) -> BlockPool:
         """This model's KV block pool, made on first use."""
         if getattr(self, "_kv_pool", None) is None:
-            per_block = 2 * self.cfg.n_layers * BLOCK_SIZE * self.cfg.n_kv_heads * self.cfg.head_dim \
-                * torch.tensor([], dtype=self.dtype).element_size()
-            n = max(1, self.kv_cache_mb * 2**20 // per_block)
+            width, per_block = self.tap.width if self.tap else 0, self.kv_block_bytes()
+            n = max(1, int(self.kv_cache_mb * 2**20 / per_block))
             self._kv_pool = BlockPool(self.cfg, n, self.dtype, self.device,
-                                      self.sleeper.kv_arena(n * per_block) if self.sleeper else None)
+                                      self.sleeper.kv_arena(n * per_block) if self.sleeper else None, h_width=width)
         return self._kv_pool
 
+    tap = None            # Step 109: engine.eagle.Tap, keeps hidden states for a drafter
     sleeper = None        # Step 91: engine.sleep.Sleeper once make_sleepable was called
 
-    def make_sleepable(self) -> None:
-        """Let this model leave the device and come back at the same addresses. Before its first step."""
+    extra_weights: tuple = ()       # names of weights only a subclass has (engine/eagle.py)
+
+    def make_sleepable(self, drafter: "Transformer | None" = None) -> None:
+        """Let this model (and its drafter's) leave the device and come back at the same addresses. Before its first step."""
         from .sleep import Sleeper
-        self.sleeper = Sleeper(self)
+        self.sleeper = Sleeper(self, drafter)
+        if drafter is not None:
+            drafter.sleeper = self.sleeper
 
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         """An empty cache for up to max_seq positions (default: the model's). Takes no memory
@@ -1055,13 +1072,33 @@ class Transformer:
             else:
                 y = linear(h, self.lm_head)
             return y if n is None or n == y.shape[0] else y[:n]
-        ones = [1] * x.shape[0]
+        ones, states = [1] * x.shape[0], []
         for i, L in enumerate(self.layers):
+            if self.tap is not None and i in self.tap.layers:
+                states.append(x)
             x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        if states:
+            self.tap.write(states, self.kv_pool(), meta.write_block, meta.write_slot)
         if out_rows is not None:
             x = x[out_rows]
         return linear(rms_norm(x, self.final_norm, eps), self.lm_head)
+
+    def _pick_mm(self, n: int):
+        """The matrix product of a fused step with n rows."""
+        if n == 1 and self._use_gemv():         # Step 60 (bf16), Step 61 (4-bit)
+            from .gpu_gemv import gemv
+            from .gpu_q4 import Q4Weight, q4_gemv
+            skip = self.gemv_skip
+
+            def mm(v, w, b=None):
+                if isinstance(w, Q4Weight):
+                    return w(v, b) if w.single else q4_gemv(v, w, b)
+                return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
+            return mm
+        if 2 <= n <= 16 and self._use_small_gemm():      # Step 78
+            return _small_mm
+        return linear
 
     def _decode_layers_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                              meta: "DecodeMeta") -> torch.Tensor:
@@ -1072,20 +1109,12 @@ class Transformer:
         from .gpu_fused import add_rms_norm, rope_kv_write, silu_mul
         cfg, pool, eps = self.cfg, self.kv_pool(), self.cfg.rms_norm_eps
         n, H, KVH, D = x.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
-        mm = linear
-        if n == 1 and self._use_gemv():         # Step 60 (bf16), Step 61 (4-bit)
-            from .gpu_gemv import gemv
-            from .gpu_q4 import Q4Weight, q4_gemv
-            skip = self.gemv_skip
-
-            def mm(v, w, b=None):
-                if isinstance(w, Q4Weight):
-                    return w(v, b) if w.single else q4_gemv(v, w, b)
-                return linear(v, w, b) if tuple(w.shape) in skip else gemv(v, w, b)
-        elif 2 <= n <= 16 and self._use_small_gemm():      # Step 78
-            mm = _small_mm
+        mm = self._pick_mm(n)
+        tap, states = self.tap, []
         x, h = add_rms_norm(x, None, self.layers[0].attn_norm, eps)
         for i, L in enumerate(self.layers):
+            if tap is not None and i in tap.layers:
+                states.append(x)
             q = rope_kv_write(mm(h, L.wqkv, L.bqkv), cos, sin, pool.k, pool.v, i,
                               meta.write_block, meta.write_slot, H, KVH)
             a = self._kernel_attention(q, i, meta)
@@ -1093,6 +1122,8 @@ class Transformer:
             m = L.moe(h) if L.moe is not None else mm(silu_mul(mm(h, L.w_gate_up)), L.w_down)
             nxt = self.layers[i + 1].attn_norm if i + 1 < len(self.layers) else self.final_norm
             x, h = add_rms_norm(x, m, nxt, eps)
+        if tap is not None:
+            tap.write(states, pool, meta.write_block, meta.write_slot)
         return h
 
     # Step 67: prompt chunks, mixed batches and speculative checks (more than one new token per sequence) as rows
@@ -1250,6 +1281,20 @@ class Transformer:
         gate, up = linear(x, L.w_gate_up).chunk(2, dim=-1)
         return linear(F.silu(gate) * up, L.w_down)
 
+    def _plain_layers(self, x: torch.Tensor, seqs: list, lens: list[int], cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """All layers with PyTorch's operations, attention sequence by sequence (the reference path)."""
+        eps, states = self.cfg.rms_norm_eps, []
+        for i, L in enumerate(self.layers):
+            if self.tap is not None and i in self.tap.layers:
+                states.append(x)
+            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
+            x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+        if states:
+            at = torch.tensor([(c.blocks[p // BLOCK_SIZE], p % BLOCK_SIZE) for (_, c, s), T in zip(seqs, lens)
+                               for p in range(s, s + T)], device=x.device)
+            self.tap.write(states, self.kv_pool(), at[:, 0], at[:, 1])
+        return x
+
     # --------------------------------------------------------------- forward
     @torch.inference_mode()
     def forward(self, tokens: torch.Tensor, cache: KVCache, start: int,
@@ -1264,7 +1309,8 @@ class Transformer:
     @torch.inference_mode()
     def forward_batch(self, seqs: list[tuple[torch.Tensor, KVCache, int]],
                       all_logits: bool = False, on_device: bool = False,
-                      tokens_dev: torch.Tensor | None = None, raw: bool = False) -> torch.Tensor:
+                      tokens_dev: torch.Tensor | None = None, raw: bool = False,
+                      out_rows: list[int] | None = None) -> torch.Tensor:
         """Run new tokens of several sequences together (continuous batching).
 
         seqs: (tokens [T_i], that sequence's KV cache, position of its first new token).
@@ -1272,7 +1318,9 @@ class Transformer:
         while others decode a single token each.
 
         Returns float32 logits for the last new token of each sequence: [len(seqs), V].
-        With all_logits (single sequence only): logits for every token, [T, V].
+        With all_logits: logits for every token, [sum T_i, V], sequence after sequence (on_device as one graph step,
+        if it has at most MAX_LOGIT_ROWS rows: a check of guesses, Step 107).
+        out_rows (Step 109b): logits for these rows of the stacked tokens instead, in this order.
         on_device (Step 71): leave them on the model's device (the engine samples there, all rows at once);
         otherwise they are copied to the host.
         tokens_dev (Step 80b): one token per sequence, already on the device (the last step's samples, not yet seen by
@@ -1282,6 +1330,8 @@ class Transformer:
         """
         out = (lambda t: t.float()) if on_device else (lambda t: t.float().cpu())
         lens = [len(t) for t, _, _ in seqs]
+        if all_logits:
+            out_rows = range(sum(lens))
         pool = self.kv_pool()
         for (_, cache, start), T in zip(seqs, lens):
             if start + T > cache.max_seq:
@@ -1295,10 +1345,12 @@ class Transformer:
         for (_, cache, start), T in zip(seqs, lens):
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
-        if not all_logits and self._use_attention_kernel(lens) and self._use_graphs(sum(lens), len(seqs)):
+        if (on_device or not all_logits) and self._use_attention_kernel(lens) and \
+                self._use_graphs(sum(lens), len(seqs) if out_rows is None else len(out_rows)):
             # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
             # prompt chunks and mixed batches (rows, not users).
-            logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev, raw=raw)
+            logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev, raw=raw,
+                                               out_rows=out_rows)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
             return logits
@@ -1332,27 +1384,22 @@ class Transformer:
         elif self._use_attention_kernel(lens):
             # Step 67: any rows through the kernel (and the fused ops), eagerly: more rows or sequences than a graph.
             meta = self._decode_meta(seqs, lens)
-            out_rows = None if all_logits else _to_dev(torch.tensor(lens), self.device).cumsum(0) - 1
-            logits = self._rows_forward(x, cos, sin, meta, out_rows)
+            pick = None if all_logits else _to_dev(torch.tensor(lens), self.device).cumsum(0) - 1 if out_rows is None \
+                else _to_dev(torch.tensor(out_rows), self.device)
+            logits = self._rows_forward(x, cos, sin, meta, pick)
             for (_, cache, start), T in zip(seqs, lens):
                 cache.length = start + T
-            if all_logits:
-                assert len(seqs) == 1, "all_logits is only supported for a single sequence"
             return out(logits)
         else:
-            meta = None
-            for i, L in enumerate(self.layers):
-                x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin, meta)
-                x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
+            x = self._plain_layers(x, seqs, lens, cos, sin)
         for (_, cache, start), T in zip(seqs, lens):
             cache.length = start + T
 
-        if all_logits:
-            assert len(seqs) == 1, "all_logits is only supported for a single sequence"
-        else:
+        if out_rows is None:
             # Row index of each sequence's last token in the stacked matrix.
-            last = torch.tensor(lens, device=self.device).cumsum(0) - 1
-            x = x[last]
+            x = x[torch.tensor(lens, device=self.device).cumsum(0) - 1]
+        elif not all_logits:
+            x = x[torch.tensor(out_rows, device=self.device)]
         x = rms_norm(x, self.final_norm, eps)
         # Logits go back to the host unless the caller samples on the device (a no-op on the CPU).
         return out(linear(x, self.lm_head))

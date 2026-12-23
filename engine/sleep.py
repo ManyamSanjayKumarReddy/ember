@@ -5,6 +5,7 @@ Three arenas (engine/gpu_memory.py) hold everything big a model has on the devic
 - derived: the other layouts of the 4-bit matrices (tinygemm's, our CUDA kernel's), rebuilt from `base`. Since Step 100 only
   where our CUDA kernel is missing: else `base` holds its layout and there is no other;
 - kv: the KV block pool.
+A drafter (Step 110) lives in the same arenas, with a KV arena of its own: it sleeps and wakes with its model.
 Weights never change, so their copy in pinned RAM is made once, when the model is loaded. Sleeping then copies nothing:
 it unmaps. Waking maps, copies `base` layer by layer on a second stream, and rebuilds the derived layouts of each layer
 once it has arrived. Recorded CUDA graphs, compiled kernels and small buffers stay on the GPU (the warm process, M2).
@@ -74,32 +75,41 @@ def _put_parts(w, new: list) -> None:
 
 
 class Sleeper:
-    def __init__(self, model):
-        """Moves the model's weights into arenas. Call before anything recorded their addresses, and before the KV
-        pool exists."""
+    def __init__(self, model, drafter=None):
+        """Moves the model's weights into arenas, and those of the drafter's model. Call before anything recorded their
+        addresses, and before the KV pools exist."""
         from .gpu_q4 import Q4Weight
-        if getattr(model, "_kv_pool", None) is not None or getattr(model, "_graphs", None) is not None:
+        models = [model] if drafter is None else [model, drafter]
+        if any(getattr(m, "_kv_pool", None) is not None or getattr(m, "_graphs", None) is not None for m in models):
             raise RuntimeError("make a model sleepable before its first step")
         self.model, self.device = model, model.device
         self.cuda = self.device.type == "cuda"
         self.asleep = False
         self._wake: tuple | None = None                 # the last wake: (host seconds, start event, end event)
-        tied = model.lm_head is model.embed             # one matrix, two uses: stays one
-        owners = [(model, ["embed"])]
-        for L in model.layers:
-            owners.append((L, [n for n in vars(L) if n not in ("moe", "window")]))
-            if L.moe is not None:
-                owners.append((L.moe, list(L.moe.ARRAYS)))
-                owners += [(e, list(vars(e))) for e in getattr(L.moe, "experts", ())]
-        owners.append((model, ["final_norm"] if tied else ["final_norm", "lm_head"]))
+        # one matrix, two uses: stays one
+        tied = [m for m in models if m.lm_head is m.embed]
+        borrowed = drafter is not None and drafter.embed is model.embed
+        owners = []
+        for m in models:
+            if not (borrowed and m is drafter):
+                owners.append((m, ["embed"]))
+            for L in m.layers:
+                owners.append((L, [n for n in vars(L) if n not in ("moe", "window")]))
+                if L.moe is not None:
+                    owners.append((L.moe, list(L.moe.ARRAYS)))
+                    owners += [(e, list(vars(e))) for e in getattr(L.moe, "experts", ())]
+            owners.append((m, (["final_norm"] if m in tied else ["final_norm", "lm_head"]) + list(m.extra_weights)))
+            if m.tap is not None:
+                owners.append((m.tap, ["norm", "fc"]))
         weights = [getattr(o, name) for o, names in owners for name in names if getattr(o, name) is not None]
         size = sum(_total(_parts(w)) for w in weights)
         del weights
-        model._rust_args = model._rust_layers_obj = None        # hold addresses too
+        for m in models:
+            m._rust_args = m._rust_layers_obj = None            # hold addresses too
         self.base = Arena(size, self.device)
         self._placed: dict = {}
         self.derived: Arena | None = None
-        self.kv: Arena | None = None
+        self.kvs: list[Arena] = []                      # the model's, the drafter's
         self.units: list[tuple[int, int, list]] = []    # (first byte, end, 4-bit matrices), in layer order
         for o, names in owners:
             start, q4s = self.base.used, []
@@ -112,8 +122,10 @@ class Sleeper:
                         q4s.append(w)
                 elif w is not None:
                     setattr(o, name, self.base.place(w))
-                    if tied and name == "embed":
-                        model.lm_head = model.embed
+                    if name == "embed" and o in tied:
+                        o.lm_head = o.embed
+                    if name == "embed" and borrowed:
+                        drafter.embed = o.embed
             self.units.append((start, self.base.used, q4s))
             del w
             if self.cuda:
@@ -162,12 +174,12 @@ class Sleeper:
 
     def kv_arena(self, nbytes: int) -> Arena:
         from .gpu_memory import ALIGN
-        self.kv = Arena(nbytes + 2 * ALIGN, self.device)
-        return self.kv
+        self.kvs.append(Arena(nbytes + 3 * ALIGN, self.device))
+        return self.kvs[-1]
 
     @property
     def arenas(self) -> list[Arena]:
-        return [a for a in (self.base, self.derived, self.kv) if a is not None]
+        return [a for a in (self.base, self.derived, *self.kvs) if a is not None]
 
     def device_bytes(self) -> int:
         """What sleeping frees (or, asleep, what waking needs)."""

@@ -40,7 +40,7 @@ def model_default_params(model_dir: str):
 
 # What --model DIR,key=value can set for one of several models (Step 94)
 PER_MODEL = ("quant", "dtype", "max-seq", "max-batch", "kv-cache-mb", "kv-ram-mb", "prefix-cache-mb", "sleep-after",
-             "temperature", "top-k", "top-p", "min-p", "repetition-penalty", "max-tokens")
+             "temperature", "top-k", "top-p", "min-p", "repetition-penalty", "max-tokens", "draft", "spec-k")
 
 
 def add_common(ap: argparse.ArgumentParser, several: bool = False):
@@ -71,10 +71,11 @@ def add_common(ap: argparse.ArgumentParser, several: bool = False):
                     help="prompt tokens processed per step (default: 8192 on cuda since Step 79, 256 on cpu)")
     ap.add_argument("--max-batch", type=int, default=None,
                     help="max requests processed together (continuous batching); default 128 on cuda, 8 on cpu")
-    ap.add_argument("--draft", default=None,
-                    help="speculative decoding: 'ngram', or a smaller model dir with the same tokenizer")
-    ap.add_argument("--spec-k", type=int, default=4,
-                    help="max tokens guessed per speculative round (n-gram: try 8)")
+    ap.add_argument("--draft", default="ngram",
+                    help="who guesses the next tokens (speculative decoding, when it pays): 'ngram' (default: copies from the text), the "
+                         "directory of a smaller model with the same tokenizer or of an EAGLE-3 / P-EAGLE head (both copy too), or 'none'")
+    ap.add_argument("--spec-k", type=int, default=None,
+                    help="max tokens guessed per speculative round (default: n-gram 15 on cuda, 8 on cpu; draft model 7, 4)")
     ap.add_argument("--fixed-k", action="store_true",
                     help="always guess --spec-k tokens (default: adapt k to the acceptance rate)")
     ap.add_argument("--temperature", type=float)
@@ -142,7 +143,8 @@ def build(args, sleepable: bool = False):
             setattr(p, key, val)
     p.max_tokens = args.max_tokens
     print(f"Loaded {eng.name}: {eng.model.weight_bytes() / 1e9:.2f} GB of weights, "
-          f"{eng.cfg.n_layers} layers, context {eng.max_seq}", file=sys.stderr)
+          f"{eng.cfg.n_layers} layers, context {eng.max_seq}"
+          + (f"; drafter {Path(args.draft).name}, {eng.drafter.model.weight_bytes() / 1e9:.2f} GB" if eng.copier else ""), file=sys.stderr)
     return eng, p
 
 
@@ -227,12 +229,9 @@ def cmd_serve(args):
     from .server import create_app
     models, hosts = per_model(args, args.parser), []
     for a in models:
-        # Step 93, on a CPU since Step 95: a model sleeps when idle, unless --sleep-after off. Not yet: a draft model.
-        can = a.draft in (None, "ngram")
+        # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless --sleep-after off.
         if a.sleep_after == -1.0:
-            a.sleep_after = 300.0 if can else None
-        if a.sleep_after is not None and not can:
-            sys.exit("--sleep-after does not work with a draft model yet; use --sleep-after off")
+            a.sleep_after = 300.0
     share = [a for a in models if a.sleep_after is not None and a.kv_ram_mb is None]
     if len(share) > 1:                           # Step 94: one budget of RAM for conversations
         from .engine import free_ram_mb

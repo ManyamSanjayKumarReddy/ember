@@ -1,20 +1,22 @@
-"""Speculative decoding (BUILD_LOG Stage 6).
+"""Speculative decoding (BUILD_LOG Stage 6; for several users and on a GPU since Step 107).
 
-A cheap *drafter* guesses k tokens; the target model checks all of them in one
-forward pass; we keep the longest correct run plus one token of the target's
-own. This file holds the two pieces that don't depend on the engine:
+A cheap *drafter* (engine/drafters.py) guesses k tokens; the target model checks all of them in one
+forward pass; we keep the longest correct run plus one token of the target's own. This file holds the
+pieces that need neither a model nor the engine:
 
-  verify()        the accept/reject rule that makes the output *lossless*
-  ngram_propose() a drafter that needs no model: copy what followed the same
-                  words earlier in the text ("prompt lookup decoding")
-  Acceptance, StepCosts, choose_k()
-                  adaptive speculation (Step 30): guess only as many tokens as
-                  are expected to pay off, given the recent acceptance rate and
-                  the measured cost of drafting and verifying on this machine
+  verify()        the general accept/reject rule that makes the output *lossless*. The engine uses its
+                  special case since Step 107: the drafter names one token, so sampling the target's row
+                  and comparing is the same rule (`accept`)
+  NgramText       a drafter that needs no model: copy what followed the same words earlier in the text
+                  ("prompt lookup decoding")
+  Acceptance, RoundCosts, plan_guesses()
+                  adaptive speculation (Steps 30, 107): guess only as many tokens as are expected to pay
+                  off, given the recent acceptance rates and the measured times on this machine
 """
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 
@@ -58,26 +60,59 @@ def verify(p_rows: list[torch.Tensor], q_rows: list[torch.Tensor | None],
     return out, len(drafts)
 
 
-def ngram_propose(tokens: list[int], k: int, max_n: int = 4, min_n: int = 2,
-                  search_window: int = 4096) -> list[int]:
-    """Guess the next k tokens by finding the last n tokens earlier in the text.
+def accept(sampled: list[int], drafts: list[int]) -> tuple[list[int], int]:
+    """verify() for guesses without probabilities. sampled[i] was drawn from the target's distribution after
+    drafts[:i], as in any plain step (k + 1 of them). Returns (tokens to append, number of guesses accepted).
 
-    E.g. if the text ends with "... def foo(x" and "def foo(x" appeared before,
-    followed by "): return x", guess "): return x". Tries the longest n first
-    (a longer match is a stronger hint). Returns [] if nothing matches.
-    """
-    lo = max(0, len(tokens) - search_window)
-    for n in range(max_n, min_n - 1, -1):
-        if len(tokens) < n + 1:
-            continue
-        tail = tokens[-n:]
-        # Search backwards: the most recent occurrence is usually the best guess.
-        for start in range(len(tokens) - n - 1, lo - 1, -1):
-            if tokens[start:start + n] == tail:
-                follow = tokens[start + n:start + n + k]
-                if follow:
-                    return follow
-    return []
+    A guess d must be kept with probability p(d), and otherwise replaced by a draw from p without d. One draw t
+    from p does both: t == d has probability p(d), and a t that is not d is a draw from p without d."""
+    n = 0
+    while n < len(drafts) and sampled[n] == drafts[n]:
+        n += 1
+    return sampled[:n + 1], n
+
+
+class NgramText:
+    """One sequence's text, searchable for the last place where its current ending appeared before.
+
+    E.g. if the text ends with "... def foo(x" and "def foo(x" appeared before, followed by "): return x",
+    guess "): return x". The longest match (2 to 4 tokens) wins, then the most recent. The text is a numpy
+    array that grows with the sequence, so a search is two comparisons over it, not a Python loop."""
+
+    def __init__(self):
+        self.buf, self.n = np.empty(1024, dtype=np.int64), 0
+
+    def propose(self, tokens: list[int], k: int, max_n: int = 4) -> list[int]:
+        """Up to k guesses for what follows `tokens` (which only ever grows between calls); [] if nothing matches."""
+        n = len(tokens)
+        if n > len(self.buf):
+            grown = np.empty(max(n, 2 * len(self.buf)), dtype=np.int64)
+            grown[:self.n] = self.buf[:self.n]
+            self.buf = grown
+        self.buf[self.n:n] = tokens[self.n:]
+        self.n = n
+        if n < 3 or k <= 0:
+            return []
+        a = self.buf[:n]
+        ends = np.flatnonzero((a[1:-1] == a[-1]) & (a[:-2] == a[-2])) + 1      # last index of each earlier match
+        for back in range(2, max_n):                                          # keep the longer matches, if any
+            if not len(ends) or n <= back + 1:
+                break
+            longer = ends[(ends >= back) & (a[ends - back] == a[-1 - back])]
+            if not len(longer):
+                break
+            ends = longer
+        if not len(ends):
+            return []
+        at = int(ends[-1]) + 1
+        out = a[at:at + k].tolist()
+        while len(out) < k:                       # the match reaches the text's end: a repetition, so go on repeating
+            out.append(out[len(out) - (n - at)])
+        return out
+
+
+def ngram_propose(tokens: list[int], k: int) -> list[int]:
+    return NgramText().propose(tokens, k)
 
 
 # ------------------------------------------------------------- adaptive k
@@ -100,9 +135,18 @@ class Acceptance:
     """
 
     def __init__(self, prior: float = 0.75, prior_weight: float = 4.0, decay: float = 0.85):
-        self.hits = prior * prior_weight
-        self.trials = prior_weight
+        self.prior = (prior * prior_weight, prior_weight)
+        self.hits, self.trials = self.prior
         self.decay = decay
+
+    def forget(self) -> None:
+        """Back to the start: the text may have changed while nobody guessed."""
+        self.hits, self.trials = self.prior
+
+    def near(self, others: "Acceptance", weight: float = 4.0) -> float:
+        """This text's rate, as if `weight` more guesses had gone as they do in all texts (Step 110): one text's last few
+        rounds are a small sample, and a new text has none."""
+        return (self.hits + weight * others.alpha) / (self.trials + weight)
 
     def update(self, n_drafted: int, n_accepted: int) -> None:
         if n_drafted <= 0:
@@ -115,65 +159,96 @@ class Acceptance:
         return self.hits / self.trials
 
 
-class StepCosts:
-    """Measured time of a target forward pass per chunk size (1 = plain decode,
-    k+1 = verifying k guesses) and of one draft guess (the drafter's whole time
-    per guess, overheads included), as running averages, so the cost model fits
-    whatever machine and model pair we run on."""
+class RoundCosts:
+    """Measured times, as running averages, so the policy fits whatever machine and models we run on:
+    plain[n]  one plain step for n users (whole step, everything included)
+    check[n]  one check of n rows, from the finished guesses to the kept tokens
+    draft[n]  the drafter's time per guess and round, for n users that get guesses (one that makes all guesses at once: per round)
+    lone[n]   a plain step that nothing ran ahead of or behind (Step 80b), from its launch to its tokens on the host
+    A size's first measurement is dropped: it may include compiling a kernel."""
 
-    def __init__(self, weight: float = 0.2):
-        self.target: dict[int, float] = {}
-        self.draft: float | None = None
-        self.weight = weight
+    def __init__(self, slope: float = 0.18, weight: float = 0.2):
+        """slope: before anything is measured, each row more costs this share of a plain step (0.18: Step 29b, a CPU;
+        0.02 on a GPU, Step 101)."""
+        self.plain: dict[int, float] = {}
+        self.check: dict[int, float] = {}
+        self.draft: dict[int, float] = {}
+        self.lone: dict[int, float] = {}
+        self.slope, self.weight = slope, weight
+        self.met: set = set()
 
-    def _avg(self, old: float | None, new: float) -> float:
-        return new if old is None else old + self.weight * (new - old)
+    def observe(self, kind: str, n: int, seconds: float) -> None:
+        if (kind, n) not in self.met:
+            self.met.add((kind, n))
+            return
+        d = getattr(self, kind)
+        old = d.get(n)
+        # one very slow round (another process, a recording) must not switch guessing off for long
+        d[n] = seconds if old is None else old + self.weight * (min(seconds, 3 * old) - old)
 
-    def observe_target(self, n_tokens: int, seconds: float) -> None:
-        self.target[n_tokens] = self._avg(self.target.get(n_tokens), seconds)
+    def check_time(self, rows: int, users: int) -> float:
+        """Measured, or between the nearest measured sizes, or beyond them as steeply as they grow (never steeper than
+        the guess: a size that looks too expensive to try would never be measured)."""
+        if rows in self.check:
+            return self.check[rows]
+        base = self.plain[users]
+        known = sorted([(users, base)] + [(n, t) for n, t in self.check.items() if n > users])
+        above = next((k for k in known if k[0] > rows), None)
+        lo_n, lo = [k for k in known if k[0] <= rows][-1]
+        if above is not None:
+            return lo + (above[1] - lo) * (rows - lo_n) / (above[0] - lo_n)
+        slope = self.slope * base
+        if len(known) > 1:
+            slope = min(slope, max(0.0, (known[-1][1] - base) / (known[-1][0] - users)))
+        return lo + slope * (rows - lo_n)
 
-    def observe_draft(self, seconds: float) -> None:
-        self.draft = self._avg(self.draft, seconds)
+    def switch_time(self, users: int) -> float:
+        """What it costs to stop running ahead for a check and start again: a lone step is longer than one in a chain."""
+        return max(0.0, self.lone.get(users, 0.0) - self.plain[users])
 
-    def target_time(self, n_tokens: int) -> float | None:
-        """Measured time for n tokens; unmeasured sizes are interpolated from the
-        nearest measured ones (time grows roughly linearly with n here)."""
-        if n_tokens in self.target:
-            return self.target[n_tokens]
-        known = sorted(self.target)
-        if len(known) < 2:
-            return None
-        lo = max([n for n in known if n < n_tokens], default=known[0])
-        hi = min([n for n in known if n > n_tokens], default=known[-1])
-        if lo == hi:                       # outside the measured range: extrapolate
-            lo, hi = (known[-2], known[-1]) if n_tokens > hi else (known[0], known[1])
-        slope = (self.target[hi] - self.target[lo]) / (hi - lo)
-        return max(self.target[lo] + slope * (n_tokens - lo), 1e-9)
-
-
-# Before anything is measured: verifying n tokens ~ 1 + 0.18 (n - 1) decode steps
-# (Step 29b, Qwen-1.5B int8 on the i5 laptop).
-DEFAULT_VERIFY_SLOPE = 0.18
-# and one draft-model guess ~ 0.45 decode steps (Step 30: 41 ms vs 90 ms).
+    def draft_time(self, users: int) -> float:
+        if not self.draft:
+            return 0.2 * self.plain[users]
+        return self.draft[min(self.draft, key=lambda n: abs(n - users))]
 
 
-def choose_k(alpha: float, k_max: int, costs: StepCosts, model_draft: bool) -> int:
-    """The number of guesses (0..k_max) with the most expected tokens per unit of
-    time. 0 means "don't speculate this round, just decode one token".
+def plan_guesses(alphas: list[float], limits: list[int], costs: RoundCosts, size=lambda n: n,
+                 max_rows: int = 128, drafting: bool = True, margin: float = 1.03, running_ahead: bool = False,
+                 at_once: bool = False) -> list[int]:
+    return best_plan(alphas, limits, costs, size, max_rows, drafting, margin, running_ahead, at_once)[0]
 
-    cost(k) = k * draft_guess + target(k + 1), all relative to one plain decode
-    step (target(1)). The n-gram drafter costs ~0. A model drafter's guess costs
-    one draft forward pass plus overheads (k - 1 passes now, plus catching up on
-    the last guess and the target's token next round).
-    """
-    t1 = costs.target_time(1)
-    draft = (costs.draft / t1 if (model_draft and costs.draft and t1) else
-             (0.45 if model_draft else 0.0))
-    best_k, best_rate = 0, 1.0                    # k = 0: 1 token per decode step
-    for k in range(1, k_max + 1):
-        tv = costs.target_time(k + 1)
-        verify_cost = tv / t1 if (tv and t1) else 1.0 + DEFAULT_VERIFY_SLOPE * k
-        rate = expected_tokens(alpha, k) / (k * draft + verify_cost)
-        if rate > best_rate:
-            best_k, best_rate = k, rate
-    return best_k
+
+def best_plan(alphas: list[float], limits: list[int], costs: RoundCosts, size=lambda n: n,
+              max_rows: int = 128, drafting: bool = True, margin: float = 1.03, running_ahead: bool = False,
+              at_once: bool = False) -> tuple[list[int], float]:
+    """How many tokens to guess for each user (0..limits[i]) so that expected tokens per second are highest, and that number;
+    all 0: take a plain step.
+
+    User i's j-th guess is kept with probability alphas[i]^j: that is what it adds. A round takes the check of
+    users + guesses rows (rounded up by `size`, as CUDA graphs are); with a drafter that costs time (`drafting`), one
+    drafter step for each guess of the user with most (at_once: one step for all, Step 109b); and if plain steps are running ahead now, the switch. So: for every
+    possible most, take guesses in the order of what they add, and remember the best point. Numpy, because it runs before
+    every round: 32 users took 1.7 ms in plain Python, a quarter of a step (Step 108)."""
+    B, K = len(alphas), max(limits, default=0)
+    users = size(B)
+    if users not in costs.plain or K <= 0 or max_rows <= B:
+        return [0] * B, 0.0
+    j = np.arange(1, K + 1)[:, None]                                    # row j - 1: everybody's j-th guess
+    gains = np.where(j <= np.asarray(limits)[None, :], np.asarray(alphas, dtype=np.float64)[None, :] ** j, -1.0)
+    extra = costs.switch_time(users) if running_ahead else 0.0
+    best_rate, best = margin * B / costs.plain[users], None
+    for depth in (range(1, K + 1) if drafting and not at_once else (K,)):
+        flat = gains[:depth].ravel()
+        order = np.argsort(-flat, kind="stable")                        # stable: a user's earlier guess comes first
+        n = min(int((flat >= 0).sum()), max_rows - B)
+        total = np.cumsum(flat[order[:n]])
+        who = np.cumsum(order[:n] < B)                                  # users with at least one guess: the drafter's batch
+        m = 0
+        while m < n:
+            rows = size(B + m + 1)
+            m = min(rows - B, n)                                        # guesses up to a graph's size are free
+            draft = costs.draft_time(size(int(who[m - 1]))) * (1 if at_once else depth) if drafting else 0.0
+            rate = (B + total[m - 1]) / (costs.check_time(rows, users) + draft + extra)
+            if rate > best_rate:
+                best_rate, best = rate, order[:m]
+    return ([0] * B if best is None else np.bincount(best % B, minlength=B).tolist()), best_rate

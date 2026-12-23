@@ -21,6 +21,7 @@ import torch
 
 from .model import KVCache
 from .sampler import Sampler, SamplingParams
+from .speculative import Acceptance
 from .tokenizer import Tokenizer
 
 
@@ -52,7 +53,7 @@ class GenerationStats:
         if self.spec_drafted:
             spec = (f" | speculative: {self.spec_accepted}/{self.spec_drafted} guesses accepted "
                     f"({self.spec_accepted / self.spec_drafted:.0%}), "
-                    f"{(self.completion_tokens - 1) / max(self.spec_rounds, 1):.1f} tok/round")
+                    f"{1 + self.spec_accepted / max(self.spec_rounds, 1):.1f} tok/round")
         return (f"prompt {self.prompt_tokens} tok{cached} @ {self.prefill_tps:.1f} tok/s "
                 f"(TTFT {self.prefill_seconds * 1000:.0f} ms) | "
                 f"output {self.completion_tokens} tok @ {self.decode_tps:.1f} tok/s{spec}")
@@ -90,16 +91,11 @@ class Sequence:
         self.cache: KVCache | None = None
         self.computed = 0
         self.fill = len(prompt_ids)        # history[:fill] is read as a prompt (more after a pause, Step 94)
-        # Draft model state for speculative decoding (Stage 6): its own KV cache
-        # holding history[:draft_computed], and its own sampler.
-        self.draft_cache: KVCache | None = None
-        self.draft_computed = 0
-        self.draft_sampler: Sampler | None = None
-        # Adaptive speculation (Step 30): recent acceptance rate, and how many
-        # rounds in a row we chose not to guess (to probe again now and then).
-        self.spec_acc = None               # speculative.Acceptance, created on first use
-        self.spec_idle = 0
-        self.spec_probe_gap = 8
+        # Speculative decoding (Steps 30, 107): the drafter's own state for this sequence, the recent acceptance
+        # rate, and the guess for one position (length of the history then, token), compared without a check.
+        self.draft = self.copy = None
+        self.spec_acc, self.copy_acc = Acceptance(prior_weight=0.0), Acceptance()       # of the model's guesses, of copied ones (Step 110)
+        self.spec_peek: tuple[int, list[int]] | None = None             # (tokens so far, the free guess)
 
         self.text, self.sent = "", 0       # generated text / how much was emitted
         self.stops = [s for s in params.stop if s]
