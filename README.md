@@ -189,7 +189,7 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `engine/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
 | `engine/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
 | `engine/moe.py` | **Mixture of experts** (Stage 11): routing, tokens grouped by expert; float and int8 |
-| `engine/mxfp4.py`, `gpu_mxfp4.py` | gpt-oss's 4-bit floating-point experts: C++ on the CPU, Triton on the GPU, where the routing never waits for the CPU |
+| `engine/mxfp4.py`, `gpu_mxfp4.py` | gpt-oss's 4-bit floating-point experts: C++ on the CPU, CUDA (`kernels/mxfp4_mm.cu`, Step 106) or Triton on the GPU, where the routing never waits for the CPU |
 | `engine/gpu_memory.py`, `engine/sleep.py` | **Sleep and wake** (Stage 10): GPU memory exchanged behind addresses that stay, so recorded CUDA graphs survive; weights copied back in layer order |
 | `engine/kv_store.py` | Conversations in RAM: blocks saved when they leave the GPU, brought back per conversation |
 | `engine/host_memory.py` | How much RAM is left; the unnamed file a model sleeps in without it |
@@ -240,18 +240,18 @@ and (by 2%) 4-bit at 128 users.
 
 ### gpt-oss-20b
 
-Both servers in turns on one L4, over HTTP, medians (Ember four runs, vLLM two), BUILD_LOG Step 105, 2026-12-22.
+Both servers in turns on one L4, over HTTP, medians of two runs each, BUILD_LOG Step 106, 2026-12-23.
 
 | | Ember | vLLM 0.35 |
 |---|---|---|
-| 1 user, long reply (tok/s) | **63.7** | 59.7 |
-| 8 users, total tok/s | 188 | **239** |
-| 32 users, total tok/s | 494 | **655** |
-| 1,024-token prompt, first token | 302 ms | **190 ms** |
-| 4,096-token prompt, first token | 1,305 ms | **756 ms** |
+| 1 user, long reply (tok/s) | **62.6** | 60.0 |
+| 8 users, total tok/s | **241** | 238 |
+| 32 users, total tok/s | **680** | 665 |
+| 32 users, first token, p95 | 810 ms | **763 ms** |
+| 1,024-token prompt, first token | 191 ms | 191 ms |
+| 4,096-token prompt, first token | **723 ms** | 767 ms |
 
-Where Ember is behind: everything with many rows at once. A third of a prompt's time in the experts goes into unpacking their 4-bit weights again for every
-64 rows.
+With 8 and 32 users the two are within 1-2%, about as much as runs differ. Where Ember is behind: the first token when 32 users arrive together.
 
 ### Sleeping models, and several on one GPU
 
@@ -348,8 +348,8 @@ Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
   comparison with vLLM's CPU backend)
 - [x] **Stage 10:** Sleep/wake on by default (keeping the KV cache) and several models sharing one GPU, on the CPU too
   (a sleeping 7B answers in 0.54 s, vLLM 0.73; three models awake on one 24 GB GPU since Step 100)
-- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU, gpt-oss-20b also on the GPU: 7% faster than vLLM for one user, 25% slower for 32;
-  open: that, and stronger speculative decoding)
+- [ ] **Stage 11:** Mixture-of-experts models and gpt-oss-20b (both work on the CPU, gpt-oss-20b also on the GPU, level with vLLM or ahead except for the first token of 32 users at once;
+  open: stronger speculative decoding)
 - [ ] **Stage 12:** Release v0.1: `pip install ember-llm`, `ember` command, Docker images
 
 Details and the reasons for this order are in [docs/VISION.md](docs/VISION.md).

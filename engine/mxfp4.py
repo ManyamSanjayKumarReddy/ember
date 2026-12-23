@@ -46,7 +46,7 @@ class MxExperts:
     down_bias: torch.Tensor
     top_k: int
     limit: float
-    interleaved: bool = False       # q and e are in the GPU kernels' order (engine/gpu_mxfp4.py)
+    order: str = "file"             # of q and e; "slices": Triton's kernels, "lanes": the CUDA kernel (engine/gpu_mxfp4.py)
     static = True                   # no size in a step depends on which experts were chosen
 
     ARRAYS = ("router", "router_bias", "gu_q", "gu_e", "gu_bias", "down_q", "down_e", "down_bias")
@@ -55,14 +55,21 @@ class MxExperts:
     def nbytes(self) -> int:
         return sum(getattr(self, a).nbytes for a in self.ARRAYS)
 
-    def interleave(self) -> "MxExperts":
-        from .gpu_mxfp4 import interleave
-        if not self.interleaved:
-            if max(int(self.gu_e.max()), int(self.down_e.max())) > 192:
-                raise ValueError("MXFP4 scales above 2^65: the GPU kernels cannot hold them")
-            self.gu_q, self.gu_e = interleave(self.gu_q, self.gu_e)
-            self.down_q, self.down_e = interleave(self.down_q, self.down_e)
-            self.interleaved = True
+    def for_gpu(self, order: str | None = None) -> "MxExperts":
+        """The weights into the order the GPU's kernels read, in place: the CUDA kernel's where it can run."""
+        from . import gpu_mxfp4 as gpu
+        order = order or gpu.best_order(self)
+        if self.order != "file":
+            raise ValueError(f"the weights are in the order {self.order!r} already")
+        if max(int(self.gu_e.max()), int(self.down_e.max())) > 192:
+            raise ValueError("MXFP4 scales above 2^65: the GPU kernels cannot hold them")
+        if order == "slices":
+            self.gu_q, self.gu_e = gpu.interleave(self.gu_q, self.gu_e)
+            self.down_q, self.down_e = gpu.interleave(self.down_q, self.down_e)
+        else:
+            gpu.to_lanes(self.gu_q, self.gu_e)
+            gpu.to_lanes(self.down_q, self.down_e)
+        self.order = order
         return self
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -81,7 +88,7 @@ class MxExperts:
     kernels = "auto"                # "on": the GPU's kernels on the CPU too (Triton's interpreter, tests)
 
     def one_by_one(self, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Tensor:
-        if self.interleaved:
+        if self.order != "file":
             raise ValueError("one_by_one reads the file's order")
         out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
         for i in which.unique().tolist():
@@ -111,4 +118,4 @@ def take(weights: dict, p: str, cfg) -> MxExperts | None:
                   w("experts.gate_up_proj_blocks").flatten(-2), w("experts.gate_up_proj_scales"), w("experts.gate_up_proj_bias"),
                   w("experts.down_proj_blocks").flatten(-2), w("experts.down_proj_scales"), w("experts.down_proj_bias"),
                   cfg.experts_per_token, cfg.swiglu_limit)
-    return m.interleave() if m.gu_q.device.type == "cuda" else m
+    return m.for_gpu() if m.gu_q.device.type == "cuda" else m

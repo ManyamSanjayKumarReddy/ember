@@ -27,41 +27,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "tensor_core.cuh"
 
 namespace {
-
-
-__device__ __forceinline__ uint32_t smem_addr(const void* p) {
-  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
-// 16-byte global -> shared copy that does not wait; valid = false fills the 16 bytes with zeros.
-__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
-  int n = valid ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(n));
-}
-// 8-byte variant (the row sums when a chunk holds 2 groups); .ca: the 8-byte form must go through L1.
-__device__ __forceinline__ void cp_async8(void* dst, const void* src, bool valid) {
-  int n = valid ? 8 : 0;
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(n));
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_addr(p)));
-}
-
-__device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-      "{%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
 // Fragment register i of a shuffled word: the bf16 pair (q, q') (exact: 128 + q, minus 128).
 __device__ __forceinline__ uint32_t dequant(uint32_t w, int i) {
@@ -375,4 +343,16 @@ void mm(torch::Tensor x, torch::Tensor xsum, torch::Tensor wp, torch::Tensor sp,
   }
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("mm", &mm, "Ember's Marlin-style 4-bit matmul (Step 82)"); }
+// engine/kernels/mxfp4_mm.cu, in the same module: one file to build and to ship
+void mx_mm(torch::Tensor x, torch::Tensor q, torch::Tensor e, torch::Tensor b, torch::Tensor y, torch::Tensor tiles,
+           torch::Tensor from, torch::Tensor to, torch::Tensor p, double limit, int64_t cfg, bool glu);
+void mx_mv(torch::Tensor x, torch::Tensor q, torch::Tensor e, torch::Tensor b, torch::Tensor y, torch::Tensor experts,
+           torch::Tensor p, double limit, int64_t top_k, bool glu);
+void mx_sort(torch::Tensor which, torch::Tensor order, torch::Tensor token, torch::Tensor counts, torch::Tensor first, int64_t top_k);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("mm", &mm, "Ember's Marlin-style 4-bit matmul (Step 82)");
+  m.def("mx_mm", &mx_mm, "gpt-oss's experts, tiles of rows (Step 106)");
+  m.def("mx_mv", &mx_mv, "gpt-oss's experts, one row at a time (Step 106)");
+  m.def("mx_sort", &mx_sort, "the pairs of a routing, sorted by expert (Step 106)");
+}

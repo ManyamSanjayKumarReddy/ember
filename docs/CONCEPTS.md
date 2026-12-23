@@ -1342,3 +1342,10 @@ answer as `content` and the thinking as `reasoning_content`; the thinking is lef
 ### Compiling GPU kernels without a GPU
 A compiler needs to know the GPU's type, not have one. `gpu/compile_check.py` compiles Ember's newer Triton kernels for an L4 on any
 machine: mistakes and too much shared memory show up for free.
+
+### Step 106: why a kernel is slow when the multiplication is not
+
+- **The floor first:** count the multiplications and divide by what the card can do. gpt-oss's experts need 1.7 ms per layer for 1,024 tokens; Ember took 9.9. So the time was in what surrounds the multiplication.
+- **Blocks decide how often inputs are read:** a program that computes 64 output columns reads its rows of x whole. Twice as wide a block, half as many readings.
+- **A power limit moves the bottleneck:** an L4 may draw 72 W. At that limit the clock falls. A part that did little work was a rest for the card; without it, the other parts run at a lower clock. Compare whole steps, not parts.
+- **Warm and cold weights:** a benchmark that repeats one layer finds its weights in the cache. A real step never does. Measure all layers in turn.

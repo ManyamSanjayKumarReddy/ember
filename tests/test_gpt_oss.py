@@ -82,10 +82,10 @@ def test_experts_on_the_cpu():
 def test_plan():
     """Every pair is in exactly one tile, with its own expert, for any routing: also all tokens to the same experts. The
     kernels and PyTorch give the same plan."""
-    from engine import gpu_mxfp4
+    from engine import gpu_mxfp4, q4_marlin
     from engine.gpu_mxfp4 import plan
     g = torch.Generator().manual_seed(1)
-    for T, E, bm in ((1, 8, 16), (3, 8, 16), (40, 8, 16), (200, 32, 64), (64, 32, 16), (128, 32, 32)):
+    for T, E, bm in ((1, 8, 16), (3, 8, 16), (40, 8, 16), (200, 32, 64), (64, 32, 16), (128, 32, 32), (1500, 32, 64)):
         some = torch.rand(T, E, generator=g).topk(4, dim=-1).indices
         for which in (some, some[:1].expand(T, 4)):
             got = [t.cpu() for t in plan(which.to(DEV), E, bm)]
@@ -95,6 +95,10 @@ def test_plan():
             real = tiles[:, 2] > 0
             assert torch.equal(got[0][:, 2], tiles[:, 2]) and torch.equal(got[0][real], tiles[real])
             assert torch.equal(got[1], order) and torch.equal(got[2], token)
+            if GPU and q4_marlin.available() is None:           # Step 106: the CUDA sort
+                again = [t.cpu() for t in plan(which.to(DEV), E, bm, cuda=True)]
+                assert torch.equal(again[0][:, 2], tiles[:, 2]) and torch.equal(again[0][real], tiles[real])
+                assert torch.equal(again[1], order) and torch.equal(again[2], token)
             seen = []
             for e, a, n in tiles.tolist():
                 assert 0 <= n <= bm
@@ -108,7 +112,7 @@ def test_expert_kernels():
     _expert_kernels(_experts())
     _expert_kernels(_experts(e=(115, 137)))         # gpt-oss-20b's own range: weights above 1 too (Step 105)
     try:
-        _experts(e=(193, 194)).interleave()
+        _experts(e=(193, 194)).for_gpu("slices")
         raise AssertionError("scales the kernels cannot hold were taken")
     except ValueError:
         pass
@@ -121,15 +125,61 @@ def _expert_kernels(m):
         want = [_exact(m, x, dtype) for x in xs]
         on = mxfp4.MxExperts(**{a: getattr(m, a).to(DEV) if getattr(m, a).dtype == torch.uint8 else getattr(m, a).to(DEV, dtype)
                                 for a in m.ARRAYS}, top_k=4, limit=7.0)
-        for order in ("file's order", "interleaved"):
+        for order in ("file's order", "slices"):
             for x, y in zip(xs, want):
                 p, which = (t.to(DEV) for t in m.route(x))
                 err = ((run(on, x.to(DEV, dtype), p, which).cpu() - y).abs().max() / y.abs().max()).item()
                 print(f"  {x.shape[0]} tokens, {str(dtype)[6:]}, {order}: {err:.1e}")
                 assert err < bar
-            on.interleave()
+            if on.order == "file":
+                on.for_gpu("slices")
         back = interleave(on.gu_q, on.gu_e, back=True)
         assert torch.equal(back[0].cpu(), m.gu_q) and torch.equal(back[1].cpu(), m.gu_e)
+
+
+def test_lanes():
+    """The CUDA kernels' order of the weights, taken apart again by the PTX manual's map (q4_marlin.unshuffle_q)."""
+    from engine.gpu_mxfp4 import to_lanes
+    from engine.q4_marlin import unshuffle_q
+    m = _experts(inter=128)
+    q, e = m.gu_q.clone(), m.gu_e.clone()
+    to_lanes(q, e)
+    E, N, NG = e.shape
+    for i in range(E):
+        back = unshuffle_q(q[i].reshape(-1).view(torch.int32).view(N // 32, NG, 32, 4))
+        assert torch.equal(back, torch.stack([m.gu_q[i] & 15, m.gu_q[i] >> 4], -1).flatten(1).long())
+        for col in (0, 5, 8, 31, 32, 77):
+            assert torch.equal(e[i].view(N // 32, NG, 8, 4)[col // 32, :, col % 8, col % 32 // 8], m.gu_e[i, col])
+
+
+def test_cuda_kernels():
+    """Step 106: every configuration, for few and many rows, full and nearly empty tiles, one expert for all."""
+    from engine import gpu_mxfp4 as gpu, q4_marlin
+    if not GPU or q4_marlin.available() is not None:
+        return print("  skipped: no GPU, or the CUDA file cannot be built")
+    for d, inter in ((64, 96), (320, 288)):                     # 2, 3, 10 and 9 groups; 6 and 2 slices, 18 and 10
+        m = _experts(d=d, inter=inter, e=(115, 137))
+        on = mxfp4.MxExperts(**{a: getattr(m, a).to(DEV) if getattr(m, a).dtype == torch.uint8 else getattr(m, a).to(DEV, torch.bfloat16)
+                                for a in m.ARRAYS}, top_k=4, limit=7.0).for_gpu("lanes")
+        keep = gpu.CUDA_TILES, gpu.cuda_rows_per_tile
+        try:
+            for T in (1, 3, 9, 70, 300):
+                x = torch.randn(T, d, generator=torch.Generator().manual_seed(T))
+                want = _exact(m, x, torch.bfloat16)
+                p, which = (t.to(DEV) for t in m.route(x))
+                ways = [(1, 0)] if T < 10 else []
+                ways += [(bm, c) for c, (bm, _) in enumerate(gpu.CUDA_MM)]
+                errs = []
+                for bm, c in ways:
+                    gpu.cuda_rows_per_tile = lambda *a: bm
+                    gpu.CUDA_TILES = {bm: c}
+                    y = gpu.run(on, x.to(DEV, torch.bfloat16), p, which)
+                    errs.append(((y.cpu() - want).abs().max() / want.abs().max()).item())
+                    assert errs[-1] < 2e-2, (d, T, bm, c, errs[-1])
+                    assert torch.equal(y, gpu.run(on, x.to(DEV, torch.bfloat16), p, which)), "another result the second time"
+                print(f"  d {d}, {T} tokens, {len(ways)} configurations: {min(errs):.1e} to {max(errs):.1e}")
+        finally:
+            gpu.CUDA_TILES, gpu.cuda_rows_per_tile = keep
 
 
 def test_attention_with_sinks_and_window():
@@ -227,7 +277,8 @@ def test_pieces_batches_and_kernels():
             m.attention_kernel = m.cuda_graphs = m.fused_ops = "on"
             for L in m.layers:
                 L.moe.kernels = "on"
-                L.moe.interleave()
+                if L.moe.order == "file":
+                    L.moe.for_gpu()
         c = m.new_cache()
         for a, b in ((0, 30), (30, 31), (31, 148), (148, 149), (149, 150)):
             err = (m.forward(torch.tensor(ids[a:b]), c, a)[0].cpu() - whole[b - 1]).abs().max().item()

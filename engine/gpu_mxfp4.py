@@ -20,9 +20,14 @@ without a leading 1 down there, as MXFP4 has). Times the power of two, the upper
 2^126 times a power of two above 1 would not fit in an fp32, so the kernel's weights are 2^64 too small and its sums get that back at
 the end: exact for scale bytes from 65 to 192 (gpt-oss-20b has 115 to 136).
 
+Step 106: bf16 models on a GPU use kernels in CUDA instead (engine/kernels/mxfp4_mm.cu), with their own order of the weights ("lanes",
+that of engine/q4_marlin.py). The kernels here remain for float32, and where that file cannot be built (or EMBER_MXFP4=triton).
+
 Debug without a GPU: TRITON_INTERPRET=1 (set before importing).
 """
 from __future__ import annotations
+
+import os
 
 import torch
 import triton
@@ -140,6 +145,37 @@ def interleave(q: torch.Tensor, e: torch.Tensor, back: bool = False) -> tuple[to
     return out[0].view(torch.uint8), out[1]
 
 
+# The CUDA kernels' configurations: rows and columns of a block, as in the switch of mxfp4_mm.cu; then the ones to use, by rows of a tile
+# (Step 106 on an L4: gpu/sweep106.py, gpu/tune106.py).
+CUDA_MM = [(16, 128), (32, 128), (32, 256), (64, 128), (64, 256)]
+CUDA_TILES = {16: 0, 32: 2, 64: 4}
+
+
+def cuda_rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
+    """As `rows_per_tile`, for the CUDA kernels (gpu/tune106.py: all layers in turn, so that no weights are in the cache)."""
+    if tokens <= 2:
+        return 1
+    average = tokens * top_k / experts
+    return 16 if average < 4 else 32 if average <= 16 else 64
+
+
+def best_order(moe) -> str:
+    from . import q4_marlin
+    if moe.gu_bias.dtype != torch.bfloat16 or os.environ.get("EMBER_MXFP4") == "triton" or q4_marlin.available() is not None:
+        return "slices"
+    return "lanes"
+
+
+def to_lanes(q: torch.Tensor, e: torch.Tensor) -> None:
+    """uint8 q [experts, N, K / 2] and e [experts, N, K / 32] from the file's order into the CUDA kernels', in place, one expert at a time:
+    q as in engine/q4_marlin.py; e per slice of 32 columns and group of 32 k as 8 x 4 bytes, [column % 8][column // 8]."""
+    from .q4_marlin import shuffle_q
+    E, N, NG = e.shape
+    for i in range(E):
+        q[i] = shuffle_q(q[i]).reshape(-1).view(torch.uint8).view(N, -1)
+        e[i] = e[i].reshape(N // 32, 4, 8, NG).permute(0, 3, 2, 1).reshape(N, NG)
+
+
 def rows_per_tile(tokens: int, top_k: int, experts: int) -> int:
     """Pairs per tile: 1 for very few tokens, else 16 to 64, the more an expert gets on average."""
     if tokens <= ONE_BY_ONE:
@@ -182,18 +218,22 @@ def _plan_tiles(counts_ptr, first_ptr, tiles_ptr, n, E: tl.constexpr, BM: tl.con
 SMALL_PLAN = 512                # pairs up to which `plan` is two small kernels instead of ~25 of PyTorch's
 
 
-def plan(which: torch.Tensor, experts: int, bm: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def plan(which: torch.Tensor, experts: int, bm: int, cuda: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """which: [T, k], the experts of each token. Returns int32 (tiles [n, 3]: expert, first pair, pairs (0: no tile);
     order [P]: the pairs sorted by expert, as places in the flattened `which`; token [P]: whose they are)."""
     k = which.shape[1]
     e = which.flatten()
     P, dev = e.numel(), e.device
     most = min(P, (P + (bm - 1) * experts) // bm)
-    if P <= SMALL_PLAN and experts & (experts - 1) == 0:
+    if (P <= SMALL_PLAN or cuda) and experts & (experts - 1) == 0:
         order, token = torch.empty(2, P, dtype=torch.int32, device=dev)
         counts, first = torch.empty(2, experts, dtype=torch.int32, device=dev)
         tiles = torch.empty(most, 3, dtype=torch.int32, device=dev)
-        _plan_order[(experts,)](e.contiguous(), order, token, counts, first, P, TOP_K=k, BP=triton.next_power_of_2(P), num_warps=1)
+        if cuda:                                        # Step 106: any number of pairs
+            from .q4_marlin import ext
+            ext().mx_sort(e.contiguous(), order, token, counts, first, k)
+        else:
+            _plan_order[(experts,)](e.contiguous(), order, token, counts, first, P, TOP_K=k, BP=triton.next_power_of_2(P), num_warps=1)
         _plan_tiles[(triton.cdiv(most, 32),)](counts, first, tiles, most, E=experts, BM=bm, BT=32, num_warps=1)
         return tiles, order, token
     ids = torch.arange(P, device=dev)
@@ -218,6 +258,8 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
     """x: [T, d]; p, which: [T, k] from moe.route. The experts' weighted sum [T, d]."""
     T, d = x.shape
     k, E = which.shape[1], moe.gu_q.shape[0]
+    if moe.order == "lanes":
+        return _run_cuda(moe, x, p, which)
     bm = rows_per_tile(T, k, E)
     if bm == 1:                                         # the sizes say it all: nothing to sort
         tiles = order = token = ids = which.contiguous().view(-1)
@@ -231,11 +273,34 @@ def run(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Ten
     h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(N, cfg["BN"]))](
         x.contiguous(), moe.gu_q.view(torch.int32), moe.gu_e, moe.gu_bias, h, tiles, token, ids, p, moe.limit, N, d // 8,
-        GLU=True, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.interleaved else 1, **cfg)
+        GLU=True, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.order == "slices" else 1, **cfg)
     y = torch.empty(T * k, d, dtype=torch.float32, device=x.device)
     _mx_mm[(tiles.shape[0], triton.cdiv(d, cfg["BN"]))](
         h, moe.down_q.view(torch.int32), moe.down_e, moe.down_bias, y, tiles, ids, order, p, moe.limit, d, N // 16,
-        GLU=False, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.interleaved else 1, **cfg)
+        GLU=False, IEEE=ieee, BM=bm, TOP_K=k, SLICE=SLICE if moe.order == "slices" else 1, **cfg)
+    out = torch.empty_like(x)
+    _sum_pairs[(T, triton.cdiv(d, 1024))](y, out, d, TOP_K=k, BLOCK=1024)
+    return out
+
+
+def _run_cuda(moe, x: torch.Tensor, p: torch.Tensor, which: torch.Tensor) -> torch.Tensor:
+    from .q4_marlin import ext
+    T, d = x.shape
+    k, E, N = which.shape[1], moe.gu_q.shape[0], moe.gu_q.shape[1]
+    bm = cuda_rows_per_tile(T, k, E)
+    x, p = x.contiguous(), p.float().contiguous().view(-1)
+    h = torch.empty(T * k, N // 2, dtype=x.dtype, device=x.device)
+    y = torch.empty(T * k, d, dtype=torch.float32, device=x.device)
+    if bm == 1:
+        experts = which.contiguous().view(-1)
+        ext().mx_mv(x, moe.gu_q, moe.gu_e, moe.gu_bias, h, experts, p, moe.limit, k, True)
+        ext().mx_mv(h, moe.down_q, moe.down_e, moe.down_bias, y, experts, p, moe.limit, k, False)
+    else:
+        tiles, order, token = plan(which, E, bm, cuda=True)
+        ids = torch.arange(T * k, dtype=torch.int32, device=x.device)
+        cfg = CUDA_TILES[bm]
+        ext().mx_mm(x, moe.gu_q, moe.gu_e, moe.gu_bias, h, tiles, token, ids, p, moe.limit, cfg, True)
+        ext().mx_mm(h, moe.down_q, moe.down_e, moe.down_bias, y, tiles, ids, order, p, moe.limit, cfg, False)
     out = torch.empty_like(x)
     _sum_pairs[(T, triton.cdiv(d, 1024))](y, out, d, TOP_K=k, BLOCK=1024)
     return out

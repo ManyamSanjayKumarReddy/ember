@@ -22,6 +22,7 @@ from pathlib import Path
 import torch
 
 SRC = Path(__file__).resolve().parent / "kernels" / "q4_marlin.cu"
+SOURCES = [SRC, SRC.with_name("mxfp4_mm.cu")]             # one module; Step 106 added gpt-oss's experts
 NAME = "ember_q4_marlin"
 FLAGS = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"]
 # Step 85: the GPUs the prebuilt file covers (mma.sync bf16 and cp.async need 8.0+); +PTX lets newer GPUs JIT it.
@@ -64,7 +65,7 @@ def _cuda_home() -> str | None:
 
 def source_sha256() -> str:
     import hashlib
-    return hashlib.sha256(SRC.read_bytes()).hexdigest()
+    return hashlib.sha256(b"".join(f.read_bytes() for f in (*SOURCES, SRC.with_name("tensor_core.cuh")))).hexdigest()
 
 
 def prebuilt_dir() -> Path:
@@ -104,7 +105,7 @@ def build(out: Path | None = None, archs: str | None = None, verbose: bool = Fal
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
         kw["build_directory"] = str(out)
-    return ce.load(name=NAME, sources=[str(SRC)], verbose=verbose, extra_cuda_cflags=FLAGS, **kw)
+    return ce.load(name=NAME, sources=[str(f) for f in SOURCES], verbose=verbose, extra_cuda_cflags=FLAGS, **kw)
 
 
 @functools.cache
