@@ -51,7 +51,7 @@ class ModelHost:
         self.expected: float | None = None          # when a request was announced that has not arrived yet
         self.paused_at: float | None = None
         self.active_since = time.perf_counter()
-        self.gpu_time, self.stepping = 0.0, False   # pool.ModelPool.next_to_step
+        self.gpu_time, self.head_start, self.stepping = 0.0, 0.0, False   # pool.ModelPool.next_to_step
         self._bytes = self._size()
         self.last_used = time.time()
         self.idle_since = time.perf_counter()

@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -20,6 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from engine import gpu_memory  # noqa: E402
 from engine.engine import Engine  # noqa: E402
 from engine.lifecycle import ModelHost  # noqa: E402
+from engine.pool import ModelPool  # noqa: E402
 from engine.sampler import SamplingParams  # noqa: E402
 from engine.server import create_app  # noqa: E402
 
@@ -147,6 +149,35 @@ def test_busy_models_take_turns():
     pauses = [h.metrics.pauses for h in pool.hosts.values()]
     assert most == 1 and sum(pauses) >= 2, (most, pauses)
     print(f"  12 requests to 3 models, {sum(pauses)} pauses in the middle, same texts")
+
+
+def test_joining_is_fair():
+    """Whatever the models used before and whoever starts first, busy models get equal steps. No model needed."""
+    for first in ("a", "b", "ab"):
+        hosts = {n: SimpleNamespace(gpu_time=t, head_start=0.0, stepping=False, state="active", work=False)
+                 for n, t in (("a", 60.0), ("b", 0.0))}
+        for h in hosts.values():
+            h.engine = SimpleNamespace(has_work=lambda h=h: h.work)
+        pool = ModelPool.__new__(ModelPool)
+        pool.hosts = hosts
+
+        def steps(n):
+            got = dict.fromkeys(hosts, 0)
+            for _ in range(n):
+                h = pool.next_to_step()
+                h.gpu_time += 0.02
+                got[next(k for k, v in hosts.items() if v is h)] += 1
+            return got
+
+        for n in first:
+            hosts[n].work = True
+        steps(10)
+        for h in hosts.values():
+            h.work = True
+        got = steps(1000)
+        assert abs(got["a"] - got["b"]) <= 2, (first, got)
+        used = sum(h.gpu_time for h in hosts.values())      # the counter of /metrics holds only time that was used
+        assert abs(used - 60 - 1010 * 0.02) < 1e-6, used
 
 
 def test_fair_steps():

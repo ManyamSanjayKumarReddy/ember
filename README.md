@@ -21,6 +21,8 @@ and stage plan.
 📓 **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**: the step-by-step journal of how it was built and why.
 📖 **[docs/CONCEPTS.md](docs/CONCEPTS.md)**: every term explained in plain language, by stage
 (read a stage's section before that stage in the build log).
+🗂️ **[docs/STAGE_10_AND_11.md](docs/STAGE_10_AND_11.md)**: everything since Stage 10 in one place: what was built, results, losses, how to use it.
+🎓 **[docs/LEARN_STAGE_10_AND_11.md](docs/LEARN_STAGE_10_AND_11.md)**: the same steps as a study guide: every concept from the basics, the night agent's work, questions to test yourself.
 
 ## Quick start
 

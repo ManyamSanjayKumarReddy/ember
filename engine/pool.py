@@ -142,11 +142,15 @@ class ModelPool:
         busy = [h for h in self.hosts.values() if h.state == "active" and h.engine.has_work()]
         if not busy:
             return None
-        # A model that was idle does not get to make up for that time: it joins at the others' level.
-        old = [h.gpu_time for h in busy if h.stepping]
+        # The one with the lowest level goes next. What a model used, or left unused, before it joined does not count:
+        # it joins at the lowest level of those already busy.
+        def level(h):
+            return h.gpu_time + h.head_start
+
+        join = min((level(h) for h in busy if h.stepping), default=0.0)
         for h in busy:
             if not h.stepping:
-                h.gpu_time = max(h.gpu_time, min(old, default=h.gpu_time))
+                h.head_start = join - h.gpu_time
         for h in self.hosts.values():
             h.stepping = h in busy
-        return min(busy, key=lambda h: h.gpu_time)
+        return min(busy, key=level)
