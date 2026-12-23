@@ -218,6 +218,10 @@ class Engine:
         kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default if
         sleepable: a quarter of the free RAM, at most 4096, on a CPU at most prefix_cache_mb; else 0: they are
         forgotten)."""
+        if device == "cuda":                # Step 116
+            from .compiler import missing
+            if missing():
+                raise RuntimeError(missing())
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name

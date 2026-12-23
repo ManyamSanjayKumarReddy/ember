@@ -1,10 +1,24 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
 [project]
-name = "ember"
+name = "ember-llm"          # `ember` is somebody else's on PyPI; the command and the package are called ember
 version = "0.1.0"
-description = "Ember: a readable LLM inference engine for CPU and GPU, built from scratch for learning"
+description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "torch>=2.2",
+    "torch>=2.7",
+    "numpy",
     "safetensors",
     "tokenizers>=0.21,<0.22",  # a newer release dropped Tokenizer.token_to_id (Step 69)
     "jinja2",
@@ -12,11 +26,22 @@ dependencies = [
     "uvicorn",
     "huggingface_hub>=0.30",  # models by name (Step 113); `tokenizers` installs it anyway
     "pyyaml>=5.1",  # settings file (Step 114); `huggingface_hub` installs it anyway
-    "ninja",  # builds the C++ kernel on first use
 ]
 
 [project.scripts]
 ember = "ember.__main__:main"
 
 [project.optional-dependencies]
-dev = ["transformers", "openai", "pytest"]
+gpu = ["ziglang>=0.13"]  # a C compiler for Triton's launchers, where there is no gcc (Step 116)
+dev = ["transformers", "openai", "pytest", "httpx"]
+
+# The Rust kernels become ember/ember_rs.abi3.so; the C++ and CUDA kernels are built before (build_wheel.sh) and only packed.
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+module-name = "ember.ember_rs"
+python-source = "."
+features = ["python", "pyo3/extension-module"]
+include = [{ path = "ember/kernels/prebuilt/*", format = "wheel" }]
+
+[tool.maturin.sbom]
+rust = false                # it would hold the build machine's paths

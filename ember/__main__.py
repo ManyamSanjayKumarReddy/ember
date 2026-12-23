@@ -25,6 +25,14 @@ _IN_REPO = ROOT / "models/Qwen2.5-0.5B-Instruct"         # when working in Ember
 DEFAULT_MODEL = os.environ.get("EMBER_MODEL") or (str(_IN_REPO) if _IN_REPO.exists() else None)
 
 
+def version() -> str:
+    from importlib import metadata
+    try:
+        return f"ember {metadata.version('ember-llm')}"
+    except metadata.PackageNotFoundError:
+        return "ember (source tree)"
+
+
 def no_model(cmd: str):
     from .hub import ModelError
     raise ModelError(f"which model? For example: ember {cmd} Qwen/Qwen2.5-1.5B-Instruct")
@@ -356,6 +364,7 @@ def cmd_config(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ember", description=__doc__.split(". ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=version())
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("chat", help="interactive chat")

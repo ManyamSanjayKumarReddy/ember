@@ -81,6 +81,22 @@ def sizes(folder: str | Path) -> tuple[int, int, bool]:
 def choose(model: str | Path, device: str = "auto", dtype: str = "auto", quant: str = "auto", kv_cache_mb: int = 2048,
            gpu: Gpu | str | None = None, reserve: int = 0) -> Choice:
     """Values that are not "auto" are kept as they are. reserve: bytes on the GPU for something else (a draft model)."""
+    c = _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve)
+    from .hub import ModelError
+    if c.device == "cuda":                              # Step 116: say it before gigabytes are loaded
+        from .compiler import missing
+        if isinstance(gpu or find_gpu(), Gpu) and missing():
+            raise ModelError(missing())
+    elif c.device == "cpu":
+        from .kernels import cpu_too_old
+        if cpu_too_old() and quant == "auto" and c.quant == "int8":
+            return Choice(c.device, c.dtype, "none", f"on the CPU, {c.dtype}: {cpu_too_old()}")
+        if cpu_too_old() and (c.quant == "int8" or Path(model).suffix == ".gguf"):
+            raise ModelError(cpu_too_old())
+    return c
+
+
+def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve) -> Choice:
     from . import q4file
     model = Path(model)
     gb = lambda n: f"{n / 1e9:.1f} GB"  # noqa: E731
