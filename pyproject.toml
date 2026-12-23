@@ -11,6 +11,7 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "huggingface_hub>=0.30",  # models by name (Step 113); `tokenizers` installs it anyway
+    "pyyaml>=5.1",  # settings file (Step 114); `huggingface_hub` installs it anyway
     "ninja",  # builds the C++ kernel on first use
 ]
 

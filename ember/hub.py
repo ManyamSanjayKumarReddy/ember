@@ -162,6 +162,9 @@ def fetch(name: str) -> Path:
                 raise ModelError(f"{name} needs {todo / 1e9:.1f} GB more on disk, {disk} has {free / 1e9:.1f} GB free. "
                                  "HF_HOME=/other/disk moves the cache")
             print(f"Downloading {name}: {todo / 1e9:.2f} GB to {cache}", file=sys.stderr)
+        else:
+            from huggingface_hub.utils import disable_progress_bars
+            disable_progress_bars()                         # nothing to wait for
         folder = Path(snapshot_download(repo, revision=branch, allow_patterns=[re.sub(r"([\[*?])", r"[\1]", f) for f in want]))
     except ModelError:
         raise

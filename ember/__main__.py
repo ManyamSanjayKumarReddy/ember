@@ -3,6 +3,7 @@
     ember chat  MODEL                    interactive chat
     ember run   "prompt" --model MODEL   one-shot generation
     ember serve MODEL [--port 8000]      OpenAI-compatible API server
+    ember config                         a file with every setting, for `ember serve --config FILE`
     ember bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
     ember bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
     ember ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
@@ -17,13 +18,11 @@ import os
 import sys
 from pathlib import Path
 
+from . import settings
+
 ROOT = Path(__file__).resolve().parents[1]
 _IN_REPO = ROOT / "models/Qwen2.5-0.5B-Instruct"         # when working in Ember's own repo
 DEFAULT_MODEL = os.environ.get("EMBER_MODEL") or (str(_IN_REPO) if _IN_REPO.exists() else None)
-# Defaults a Docker image can set (Step 69), so `docker run … serve --model X` keeps them; flags still win.
-DEFAULT_HOST = os.environ.get("EMBER_HOST", "127.0.0.1")
-DEFAULT_DEVICE = os.environ.get("EMBER_DEVICE", "auto")
-DEFAULT_DTYPE = os.environ.get("EMBER_DTYPE", "auto")
 
 
 def no_model(cmd: str):
@@ -44,95 +43,15 @@ def model_default_params(model_dir: str):
     return p
 
 
-# What --model DIR,key=value can set for one of several models (Step 94)
-PER_MODEL = ("quant", "dtype", "max-seq", "max-batch", "kv-cache-mb", "kv-ram-mb", "prefix-cache-mb", "sleep-after",
-             "temperature", "top-k", "top-p", "min-p", "repetition-penalty", "max-tokens", "draft", "spec-k")
-
-
-def add_common(ap: argparse.ArgumentParser, several: bool = False):
+def add_model_flag(ap: argparse.ArgumentParser, several: bool = False) -> None:
+    what = "a name from huggingface.co (ORG/NAME), a folder or a .gguf file"
     if several:
-        ap.add_argument("models", nargs="*", metavar="MODEL[,name=NAME][,OPTION=VALUE...]",
-                        help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file; several to serve them together "
-                             "(requests name one in `model`). Options for that model alone: " + ", ".join(PER_MODEL))
+        ap.add_argument("models", nargs="*", metavar="MODEL[,name=NAME][,SETTING=VALUE...]",
+                        help=f"{what}; several to serve them together (requests name one in `model`). Settings for that model alone: "
+                             + ", ".join(settings.PER_MODEL))
         ap.add_argument("--model", action="append", default=None, metavar="MODEL...", help="the same as a flag, can be repeated")
     else:
-        ap.add_argument("--model", default=None, help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file")
-    ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["auto", "float32", "bfloat16", "float16"],
-                    help="numbers the model computes with; auto = bfloat16 on a GPU, float32 on a CPU")
-    ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
-                    help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
-                         "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember/q4.safetensors "
-                         "(made at the first start; for GPUs); none = as --dtype says; auto = on a GPU none, or q4 if that "
-                         "does not fit; on a CPU int8; gguf for .gguf files")
-    ap.add_argument("--prefill", default="auto", choices=["auto", "w8a16", "w8a8"],
-                    help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
-                         "w8a16 = exact; auto = w8a8 when the Rust module is installed")
-    ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
-    ap.add_argument("--device", default=DEFAULT_DEVICE,
-                    help="cpu or cuda; auto = cuda if there is a GPU and the model fits")
-    ap.add_argument("--threads", type=int, default=None)
-    ap.add_argument("--prefix-cache-mb", type=int, default=512,
-                    help="RAM for reusing KV caches across requests/turns (0 = off)")
-    ap.add_argument("--kv-cache-mb", type=int, default=2048,
-                    help="KV cache pool for running requests and the prefix cache (paged, Step 53); "
-                         "memory is only used as it fills")
-    ap.add_argument("--prefill-chunk", type=int, default=None,
-                    help="prompt tokens processed per step (default: 8192 on cuda since Step 79, 256 on cpu)")
-    ap.add_argument("--max-batch", type=int, default=None,
-                    help="max requests processed together (continuous batching); default 128 on cuda, 8 on cpu")
-    ap.add_argument("--draft", default="ngram",
-                    help="who guesses the next tokens (speculative decoding, when it pays): 'ngram' (default: copies from the text), the "
-                         "directory of a smaller model with the same tokenizer or of an EAGLE-3 / P-EAGLE head (both copy too), or 'none'")
-    ap.add_argument("--spec-k", type=int, default=None,
-                    help="max tokens guessed per speculative round (default: n-gram 15 on cuda, 8 on cpu; draft model 7, 4)")
-    ap.add_argument("--fixed-k", action="store_true",
-                    help="always guess --spec-k tokens (default: adapt k to the acceptance rate)")
-    ap.add_argument("--temperature", type=float)
-    ap.add_argument("--top-k", type=int)
-    ap.add_argument("--top-p", type=float)
-    ap.add_argument("--min-p", type=float)
-    ap.add_argument("--repetition-penalty", type=float)
-    ap.add_argument("--max-tokens", type=int, default=512)
-    ap.add_argument("--seed", type=int)
-    ap.add_argument("--stats", action="store_true", help="print speed after each reply")
-
-
-def _sleep_after(text: str) -> float | None:
-    """--sleep-after: seconds, or off."""
-    if text == "off":
-        return None
-    try:
-        s = float(text)
-    except ValueError:
-        s = -1
-    if not 0 <= s < float("inf"):
-        raise argparse.ArgumentTypeError("seconds, or off")
-    return s
-
-
-def per_model(args, parser: argparse.ArgumentParser) -> list[argparse.Namespace]:
-    """One set of arguments per --model (Step 94)."""
-    import copy
-    out = []
-    for spec in [*args.models, *(args.model or [])] or [DEFAULT_MODEL or no_model("serve")]:
-        path, *options = spec.split(",")
-        a = copy.copy(args)
-        a.model, a.name = path, None
-        for opt in options:
-            key, eq, value = opt.partition("=")
-            if key == "name" and value:
-                a.name = value
-                continue
-            if key not in PER_MODEL or not eq:
-                parser.error(f"--model {spec}: {opt!r} is not one of name=..., " + ", ".join(k + "=..." for k in PER_MODEL))
-            act = parser._option_string_actions["--" + key]
-            try:
-                value = parser._get_values(act, [value])         # the option's own type and choices
-            except argparse.ArgumentError as e:
-                parser.error(f"--model {spec}: {e}")
-            setattr(a, act.dest, value)
-        out.append(a)
-    return out
+        ap.add_argument("--model", default=None, help=what)
 
 
 def make_q4(model_dir: str, device: str, dtype: str, *, method: str = "search_w", group: int = 32, lm_head: bool = True,
@@ -191,7 +110,7 @@ def prepare(args) -> None:
 
 def build(args, sleepable: bool = False):
     from .engine import Engine
-    print(f"Loading {args.model} ...", file=sys.stderr)
+    print(f"Loading {getattr(args, 'name', None) or args.model} ...", file=sys.stderr)
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
                  max_batch=args.max_batch or (128 if args.device == "cuda" else 8), draft=args.draft,
@@ -212,6 +131,7 @@ def build(args, sleepable: bool = False):
 
 
 def cmd_chat(args):
+    args = settings.layers(args)
     args.model = args.model_name or args.model or DEFAULT_MODEL or no_model("chat")
     prepare(args)
     eng, params = build(args)
@@ -254,6 +174,7 @@ def cmd_chat(args):
 
 
 def cmd_run(args):
+    args = settings.layers(args)
     args.model = args.model or DEFAULT_MODEL or no_model('run "Why is the sky blue?" --model')
     prepare(args)
     eng, params = build(args)
@@ -292,15 +213,27 @@ def _sync_debug() -> None:
 
 def cmd_serve(args):
     import uvicorn
+    from .hub import ModelError
     from .lifecycle import ModelHost
     from .server import create_app
-    models, hosts = per_model(args, args.parser), []
+    path = args.config or os.environ.get("EMBER_CONFIG")
+    file = settings.read_file(path) if path else None
+    models, hosts = settings.for_models(args, [*args.models, *(args.model or [])], file), []
+    if not models:
+        models = settings.for_models(args, [DEFAULT_MODEL or no_model("serve")], file)
+    args = settings.layers(args, file)
     for a in models:
         prepare(a)
-    for a in models:
-        # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless --sleep-after off.
-        if a.sleep_after == -1.0:
-            a.sleep_after = 300.0
+        # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless sleep-after is off.
+        a.sleep_after = None if a.sleep_after == float("inf") else a.sleep_after
+    names = [a.name or Path(a.model).name for a in models]
+    twice = next((n for n in names if names.count(n) > 1), None)
+    if twice:
+        raise ModelError(f"two models would be called {twice!r}: give one another name (MODEL,name=NAME, or `name:` in the file)")
+    if len({a.device for a in models}) > 1:
+        cpu = [a.name or a.model for a in models if a.device == "cpu"]
+        raise ModelError(f"{', '.join(cpu)} would run on the CPU, the others on the GPU, but one server uses one device. "
+                         "Start two servers, or choose for all with --device")
     share = [a for a in models if a.sleep_after is not None and a.kv_ram_mb is None]
     if len(share) > 1:                           # Step 94: one budget of RAM for conversations
         from .engine import free_ram_mb
@@ -410,6 +343,13 @@ def cmd_quantize(args):
             window=args.window, out=args.out, by_layer=by_layer)
 
 
+def cmd_config(args):
+    if args.file is None:
+        print(settings.default_file(), end="")
+    else:
+        print(settings.describe(settings.read_file(args.file)))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ember", description=__doc__.split(". ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -417,39 +357,28 @@ def main(argv=None):
 
     p = sub.add_parser("chat", help="interactive chat")
     p.add_argument("model_name", nargs="?", metavar="MODEL", help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file")
-    add_common(p)
+    add_model_flag(p)
+    settings.add_flags(p, serve=False)
+    p.add_argument("--stats", action="store_true", help="print speed after each reply")
     p.add_argument("--system", help="system prompt")
     p.set_defaults(func=cmd_chat)
 
     p = sub.add_parser("run", help="generate a reply to one prompt")
-    add_common(p)
+    add_model_flag(p)
+    settings.add_flags(p, serve=False)
     p.add_argument("prompt")
     p.add_argument("--raw", action="store_true", help="no chat template (plain text completion)")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("serve", help="OpenAI-compatible HTTP server")
-    add_common(p, several=True)
-    p.add_argument("--host", default=DEFAULT_HOST, help="use 0.0.0.0 to allow other devices")
-    p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
-                   help="run every step shape once before serving (default: on for cuda)")
-    p.add_argument("--sleep-after", type=_sleep_after, default=-1.0,
-                   help="seconds without requests before the model leaves the GPU for RAM (on a CPU: RAM for a file); "
-                        "the next request wakes it. off = never, and nothing is set aside (default: 300)")
-    p.add_argument("--kv-ram-mb", type=int, default=None,
-                   help="RAM for cached conversations that leave the GPU (default: up to 4096 if the model can sleep, "
-                        "on cpu up to --prefix-cache-mb, "
-                        "else 0)")
-    p.add_argument("--gpu-mb", type=int, default=None,
-                   help="with several models: what the weights and KV pools of those awake at once may take "
-                        "(default: all that is free)")
-    p.add_argument("--ram-reserve-mb", type=int, default=None,
-                   help="when less RAM than this is available, sleeping models move to files on disk, the longest "
-                        "unused first (default: a tenth of the RAM; 0 = never)")
-    p.add_argument("--turn", type=float, default=2.0,
-                   help="with several busy models that do not fit together: seconds each holds the GPU while another "
-                        "waits")
-    p.set_defaults(func=cmd_serve, parser=p)
+    add_model_flag(p, several=True)
+    p.add_argument("--config", metavar="FILE", help="a YAML file with settings and models (`ember config` prints one); flags win over it")
+    settings.add_flags(p, serve=True)
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("config", help="print a settings file with every setting and its default, or check one")
+    p.add_argument("file", nargs="?", metavar="FILE", help="check this file and show what it changes")
+    p.set_defaults(func=cmd_config)
 
     p = sub.add_parser("bench", help="measure prefill/decode speed")
     p.add_argument("--model", default=DEFAULT_MODEL)
@@ -498,7 +427,7 @@ def main(argv=None):
     from .hub import ModelError
     try:
         args.func(args)
-    except ModelError as e:
+    except (ModelError, settings.SettingsError) as e:
         sys.exit(f"ember: {e}")
 
 
