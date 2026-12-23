@@ -153,3 +153,30 @@ def group_sums(x: torch.Tensor, group: int) -> torch.Tensor:
     BG = 64
     _group_sums[(M, triton.cdiv(NG, BG))](x, out, NG, GROUP=group, BG=BG, num_warps=4)
     return out
+
+
+# ----------------------------------------------------------------------------- Step 101: the parts of a split 4-bit matmul
+@triton.jit
+def _sum_parts(parts_ptr, b_ptr, out_ptr, n, N, PARTS: tl.constexpr, HAS_BIAS: tl.constexpr, BLOCK: tl.constexpr):
+    """out[i] = parts[0][i] + parts[1][i] + ... (always in this order) + the bias of i's column."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n
+    at = i                                      # 64 bits: 32 parts of a long prompt step are more than 2^31 numbers
+    s = tl.load(parts_ptr + at, mask=ok, other=0.0)
+    for _ in tl.static_range(1, PARTS):
+        at += n
+        s += tl.load(parts_ptr + at, mask=ok, other=0.0)
+    if HAS_BIAS:
+        s += tl.load(b_ptr + i % N, mask=ok, other=0.0).to(tl.float32)
+    tl.store(out_ptr + i, s.to(out_ptr.dtype.element_ty), mask=ok)
+
+
+def sum_parts(parts: torch.Tensor, b: torch.Tensor | None, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """parts: float32 [parts, M, N], b: [N] or None. Their sum as `dtype` [M, N], in one kernel instead of PyTorch's two or three
+    (sum, bias, conversion): between two kernels of a CUDA graph the GPU waits ~4 µs, and a 4-bit step has 56-84 such sums."""
+    S, M, N = parts.shape
+    out = torch.empty(M, N, dtype=dtype, device=parts.device)
+    BLOCK = 1024
+    _sum_parts[(triton.cdiv(M * N, BLOCK),)](parts, b if b is not None else out, out, M * N, N, PARTS=S,
+                                             HAS_BIAS=b is not None, BLOCK=BLOCK, num_warps=4)
+    return out

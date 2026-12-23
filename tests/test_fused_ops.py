@@ -134,6 +134,23 @@ def test_model_fused_step():
     m.attention_kernel, m.cuda_graphs, m.fused_ops = "auto", "auto", "auto"
 
 
+def test_sum_parts():
+    """Step 101: the parts of a split product, their bias and the conversion in one kernel."""
+    from engine.gpu_fused import sum_parts
+    for S, M, N in ((2, 1, 64), (4, 1, 3584), (8, 3, 1536), (5, 2, 1504)):
+        g = torch.Generator().manual_seed(S)
+        parts, b = torch.randn(S, M, N, generator=g).to(DEV), torch.randn(N, generator=g).to(DEV)
+        for bias in (None, b):
+            for dtype in DTYPES:
+                bb = bias.to(dtype) if bias is not None else None
+                want = parts[0].clone()
+                for p in parts[1:]:
+                    want += p
+                want = (want + bb.float() if bb is not None else want).to(dtype)
+                got = sum_parts(parts, bb, dtype)
+                assert got.shape == (M, N) and torch.equal(got, want), (S, M, N, dtype)
+
+
 def test_group_sums():
     """Step 88: the 4-bit matmul's group sums (Triton) against PyTorch's float32 sums."""
     if not torch.cuda.is_available():

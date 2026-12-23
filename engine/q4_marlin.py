@@ -38,6 +38,7 @@ CONFIGS = [(1, 4, 4, 4, 1, 4, False), (2, 4, 4, 4, 1, 4, False), (4, 4, 3, 4, 1,
            (2, 4, 4, 4, 1, 4, True), (4, 2, 4, 4, 1, 4, True), (8, 2, 3, 2, 1, 4, True), (4, 4, 2, 2, 4, 2, True),
            (4, 4, 2, 4, 2, 4, True), (2, 4, 3, 2, 2, 4, True)]
 GROUP = 32
+ONE_SUM = os.environ.get("EMBER_ONE_SUM", "1") != "0"      # Step 101: a split product's parts summed by one kernel of ours
 
 
 def block_rows(cfg: int) -> int:
@@ -258,8 +259,12 @@ def mm(x: torch.Tensor, parts: tuple, N: int, b: torch.Tensor | None, cfg: int, 
         slices = -(-chunks // per)             # as the kernel's grid: every slice is written
         out = torch.empty(slices, M, N, dtype=torch.float32, device=x.device)
         ext().mm(x2, xsum, words, scales, None, out, cfg, split)
-        y = out.sum(0)                          # a fixed order: the same result every run
-        y = (y + b.float()).to(torch.bfloat16) if b is not None else y.to(torch.bfloat16)
+        if ONE_SUM:                             # Step 101
+            from .gpu_fused import sum_parts
+            y = sum_parts(out, b)
+        else:
+            y = out.sum(0)                      # a fixed order: the same result every run
+            y = (y + b.float()).to(torch.bfloat16) if b is not None else y.to(torch.bfloat16)
     else:
         y = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
         ext().mm(x2, xsum, words, scales, b, y, cfg, 1)
