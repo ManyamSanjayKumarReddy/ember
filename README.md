@@ -56,6 +56,23 @@ One NVIDIA L4 (24 GB), both servers in turns on the same card, over HTTP. Median
 
 With 8 and 32 users the two are within 1-2%, as much as runs differ.
 
+**Speculative decoding, each engine with its own** (tokens/s of all users, greedy, 200 tokens; the best number of a row is bold)
+
+| gpt-oss-20b, with the same EAGLE-3 head | Ember | Ember, guessing | vLLM | vLLM, guessing |
+|---|---|---|---|---|
+| chat, 1 / 8 / 32 users | 64 / 275 / 817 | 75 / **412** / 1,149 | 61 / 262 / 786 | **76** / 399 / **1,222** |
+| code | 64 / 249 / 753 | **85** / 392 / 1,182 | 61 / 238 / 727 | 84 / **424** / **1,258** |
+| an edit that repeats its input | 64 / 379 / 1,089 | **166** / **860** / **1,658** | 62 / 273 / 964 | 93 / 511 / 1,576 |
+
+| Qwen2.5-7B, 4 bit, with the 0.5B as draft model | Ember | Ember, guessing | vLLM | vLLM, guessing |
+|---|---|---|---|---|
+| chat, 1 / 8 / 32 users | 53 / 396 / 1,292 | **72** / **507** / 1,306 | 54 / 414 / **1,413** | 63 / 485 / 1,106 |
+| code | 52 / 392 / 1,273 | **136** / **826** / 1,598 | 53 / 408 / 1,376 | 124 / 791 / **1,681** |
+| an edit | 52 / 395 / 1,265 | **424** / **1,655** / **1,948** | 54 / 415 / 1,398 | 133 / 891 / 1,797 |
+
+vLLM's column is the better of 3 and 5 guesses, row by row; Ember chooses the number itself and stops where guessing does not pay. vLLM can also copy from the text (`ngram`) or from earlier replies (`suffix`). `suffix` is faster than
+Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's edit with 32 users. On new questions it is slower than no guessing at all (chat 529, code 630). More in [benchmarks](benchmarks/README.md).
+
 **Sleeping models, and several on one GPU** (seconds to the first token)
 
 | | Ember | vLLM | Ollama |
@@ -70,10 +87,9 @@ With 8 and 32 users the two are within 1-2%, as much as runs differ.
 - the first token when many long prompts arrive together (10-18% later), and for short 4-bit prompts;
 - 4-bit throughput with 128 users (2%);
 - the slowest answers of three awake models that share the GPU (0.44 s against 0.28);
-- the 4-bit 7B with one user: 51.5 tokens/s, vLLM 53;
+- the 4-bit 7B without guessing: 2% with one user, 4% with 8, 9% with 32;
+- speculative decoding of new text for many: 6-8% on gpt-oss-20b (32 users; code from 8 on), 5% on the 7B's code with 32; and 12% against vLLM's `suffix` method when they all edit a text;
 - and vLLM runs many more models, on many GPUs, with tools and structured output. For a large production service, use vLLM.
-
-<!-- speculation -->
 
 ## Documentation
 
