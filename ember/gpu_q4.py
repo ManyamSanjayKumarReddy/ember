@@ -610,9 +610,11 @@ def _q4_matmul4(x, w, bias, b, y, M, N, MB, args):
         _q4_mm4[(triton.cdiv(M, 16), triton.cdiv(N, 32), sp)](x, w.q, w.scale, w.min, bias, y, part, M, N, MB,
                                                               **args, BLOCK_M=16, BLOCK_N=32, BLOCK_KP=bkp, SPLIT=sp)
     else:
-        key = (4, size, w.group, split)
+        f32 = x.dtype == torch.float32
+        key = (4, size, w.group, split) + (("float32",) if f32 else ())
         if key not in _mm_tuned:
-            _mm_tuned[key] = triton.autotune(configs=_mm4_configs(size, w.group, split),
+            cfgs = _mm4_configs(size, w.group, split) + (_small_tiles(w.group, SPLIT=1) if f32 else [])
+            _mm_tuned[key] = triton.autotune(configs=cfgs,
                                              key=["MB", "N", "K", "G"])(_q4_mm4)
             autotune_cache.attach("q4_mm/" + "/".join(map(str, key)), _mm_tuned[key])
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]),  # noqa: E731
@@ -659,6 +661,13 @@ def _mm2_configs(size: str, group: int):
                 for bm in (32, 64) for bk in (32, 64)]
     return [c for c in cfgs if c.kwargs["BLOCK_KP"] % gp == 0] or \
         [triton.Config({**c.kwargs, "BLOCK_KP": gp}, num_warps=c.num_warps, num_stages=c.num_stages) for c in cfgs[:4]]
+
+
+def _small_tiles(group: int, **more):
+    """For float32 only: its tiles take twice the shared memory of bf16's, and with groups of 128 none of the settings
+    above fits on an L4 (Step 77 took the small ones out; found in Step 116)."""
+    return [triton.Config({"BLOCK_M": 16, "BLOCK_N": bn, "BLOCK_KP": max(32, group // 2), **more}, num_warps=4, num_stages=2)
+            for bn in (32, 64)]
 
 
 def _mm2_configs_all(size: str):
@@ -712,9 +721,11 @@ def q4_matmul(x: torch.Tensor, w: Q4Weight, b: torch.Tensor | None = None,
         return y
     size = ("small" if MB <= 16 else "medium" if MB <= 64 and version == 2 else
             "batch" if M <= 256 and version == 2 and large_batch else "large")
-    key = (version, size, w.group)
+    f32 = x.dtype == torch.float32
+    key = (version, size, w.group) + (("float32",) if f32 else ())
     if key not in _mm_tuned:
         cfgs = _mm2_configs(size, w.group) if version == 2 else _mm_configs(size == "small")
+        cfgs = cfgs + (_small_tiles(w.group) if f32 else [])
         _mm_tuned[key] = triton.autotune(configs=cfgs, key=["MB", "N", "K", "G"])(kernel)
         autotune_cache.attach("q4_mm/" + "/".join(map(str, key)), _mm_tuned[key])
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
