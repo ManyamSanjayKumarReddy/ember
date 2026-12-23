@@ -160,7 +160,9 @@ class ModelDrafter:
         m = self.model
         if m.device.type != "cuda":
             return
-        shapes = [[n] for n in GRAPH_SIZES] + [[125] * 6, [125] * 17, [1001], [2048]]
+        full = [1001] * (self.chunk // 1001)            # Step 111: a whole chunk, for the largest row bucket of the 4-bit kernels (32 prompts at once)
+        shapes = [[n] for n in GRAPH_SIZES] + [[125] * 6, [125] * 17, [1001], [2048], full]
         for shape in shapes:
-            if max(shape) < m.max_seq and sum(shape) <= self.chunk:
+            room = m.kv_pool().n_free >= sum(m.kv_pool().blocks_for(n) for n in shape)
+            if shape and room and max(shape) < m.max_seq and sum(shape) <= self.chunk:
                 m.forward_batch([(list(range(10, 10 + n)), m.new_cache(), 0) for n in shape], on_device=True)

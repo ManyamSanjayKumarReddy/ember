@@ -488,6 +488,10 @@ class Engine:
             return [[(i * 31 + j) % 1000 + 10 for j in range(n)] for i in range(min(k, self.max_batch))]
         if self.max_seq > 1100:
             jobs += [prompts(6, 125), prompts(17, 125), prompts(1, 1001)]
+            # Step 111: and a whole chunk (8,192 rows) of several prompts. The 4-bit kernels are timed per power of 2 of the rows,
+            # and one prompt ends at max_seq: 32 users who came together waited 5.6 s for the timing of a bucket nobody had met.
+            if self.prefill_chunk > self.max_seq and self.model.device.type == "cuda":
+                jobs.append(prompts(self.prefill_chunk // 1001 + 1, 1001))
         for prompts in jobs:
             seqs = [self.new_sequence(p, params) for p in prompts]
             for s in seqs:
