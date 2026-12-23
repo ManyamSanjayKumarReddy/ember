@@ -873,6 +873,10 @@ class Engine:
             self._trial = max(0, self._trial - 1)
         # everything but the drafter's part: planning and handling the tokens belong to the price
         costs.observe("check", self._spec_size(len(rows)), time.perf_counter() - t_start - t_draft)
+        if STEP_LOG_MS and (time.perf_counter() - t_start) * 1e3 > STEP_LOG_MS:
+            import sys
+            print(f"[ember step] {(time.perf_counter() - t_start) * 1e3:.0f} ms: a round of {type(drafter).__name__}, {len(run)} seqs, "
+                  f"{len(rows)} rows, guesses {ks} in {t_draft * 1e3:.0f} ms", file=sys.stderr, flush=True)
 
     def _sample_check(self, rows: list[tuple[Sequence, list[int]]], logits: torch.Tensor) -> list[int]:
         """A token for every row of a check. Row (s, g): what sequence s says after its history and the guesses g, so
