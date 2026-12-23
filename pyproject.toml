@@ -10,6 +10,7 @@ dependencies = [
     "jinja2",
     "fastapi",
     "uvicorn",
+    "huggingface_hub>=0.30",  # models by name (Step 113); `tokenizers` installs it anyway
     "ninja",  # builds the C++ kernel on first use
 ]
 
@@ -17,4 +18,4 @@ dependencies = [
 ember = "ember.__main__:main"
 
 [project.optional-dependencies]
-dev = ["transformers", "huggingface_hub", "openai", "pytest"]
+dev = ["transformers", "openai", "pytest"]

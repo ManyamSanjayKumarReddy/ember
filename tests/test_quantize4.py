@@ -43,6 +43,27 @@ def test_methods():
     assert res["gptq"][1] <= 0.8 * res["rtn"][1]
 
 
+MODEL = Path(__file__).resolve().parents[1] / "models/SmolLM2-135M-Instruct"
+
+
+def test_by_layer():
+    """Step 113: one layer at a time gives the matrices the whole model gives (the same sums, up to rounding)."""
+    from ember.model import Transformer
+    from ember.quantize4 import calibration_ids, quantize_by_layer
+    from ember.tokenizer import Tokenizer
+    ids = calibration_ids(Tokenizer(MODEL), 1024)
+    assert len(ids) == 1024
+    model = Transformer.load(MODEL, max_seq=512, kv_cache_mb=64).to_4bit(lm_head=True, calib_ids=ids)
+    names = 0
+    for name, w in quantize_by_layer(MODEL, "cpu", torch.float32, ids):
+        other = model.lm_head if name == "lm_head" else getattr(model.layers[int(name.split(".")[1])], name.split(".")[2])
+        same = (w.q == other.q).float().mean().item()
+        assert w.shape == other.shape and same > 0.999, (name, same)
+        names += 1
+    assert names == 4 * len(model.layers) + 1
+
+
 if __name__ == "__main__":
     test_methods()
+    test_by_layer()
     print("OK")

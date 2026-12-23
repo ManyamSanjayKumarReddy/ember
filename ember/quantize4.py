@@ -193,8 +193,64 @@ def calibrate(model, ids: list[int], window: int = 512, full: bool = True, lm_he
 
 
 def calibration_ids(tokenizer, n: int = 16384) -> list[int]:
-    """Step 62's calibration text: the repo's own docs (CONCEPTS.md + BUILD_LOG.md), never the eval text."""
+    """Step 62's calibration text, never the eval text: docs/CONCEPTS.md, since Step 113 a frozen copy in the package."""
     from pathlib import Path
-    docs = Path(__file__).resolve().parent.parent / "docs"
-    text = (docs / "CONCEPTS.md").read_text() + (docs / "BUILD_LOG.md").read_text()
+    text = Path(__file__).with_name("calibration.txt").read_text()
     return tokenizer.encode(text, add_special_tokens=False)[:n]
+
+
+@torch.inference_mode()
+def quantize_by_layer(model_dir, device: str, dtype: torch.dtype, ids: list[int], group: int = 32, window: int = 512):
+    """Step 113, for a model too large for the device in 16 bits: search_w as `Transformer.to_4bit` does it, but with one
+    layer on the device at a time. The calibration text's hidden states wait there between the layers.
+    Yields (name, Q4Weight) in q4file's names, lm_head last."""
+    import json
+    from dataclasses import replace
+    from pathlib import Path
+
+    from safetensors import safe_open
+
+    from .config import ModelConfig
+    from .gpu_q4 import Q4Weight
+    from .model import Transformer
+    folder = Path(model_dir)
+    cfg = ModelConfig.from_dir(folder)
+    if cfg.n_experts:
+        raise ValueError("4-bit weights for mixture-of-experts models are not there yet")
+    index = folder / "model.safetensors.index.json"
+    files = sorted(set(json.loads(index.read_text())["weight_map"].values())) if index.exists() else ["model.safetensors"]
+    opened = {f: safe_open(folder / f, framework="pt") for f in files}
+    where = {name: f for f, o in opened.items() for name in o.keys()}
+
+    def get(name: str) -> torch.Tensor:
+        return opened[where[name]].get_tensor(name).to(device=device, dtype=dtype).contiguous()
+
+    parts = [torch.tensor(ids[s:s + window]) for s in range(0, len(ids), window)]
+    parts = [p for p in parts if len(p) > 1]
+    embed = opened[where["model.embed_tokens.weight"]].get_tensor("model.embed_tokens.weight")
+    states = [embed[p].to(device=device, dtype=dtype) for p in parts]
+    one, norm = replace(cfg, n_layers=1, windows=[]), get("model.norm.weight")
+    for i in range(cfg.n_layers):
+        p = f"model.layers.{i}."
+        w = {"model.layers.0." + name[len(p):]: get(name) for name in where if name.startswith(p) and "rotary_emb" not in name}
+        w |= {"model.embed_tokens.weight": norm[None, :], "model.norm.weight": norm}         # not used here
+        layer = Transformer(one, w, window, dtype)
+        layer.kv_cache_mb = 64
+        L = layer.layers[0]
+        recs = {n: HessianRecorder(getattr(L, n), full=False) for n in NAMES}
+        for n, r in recs.items():
+            setattr(L, n, r)
+        for k, x in enumerate(states):
+            cache = layer.new_cache(len(x))
+            cache.prepare_write(0, len(x))
+            states[k] = layer._plain_layers(x, [(parts[k], cache, 0)], [len(x)], layer.rope_cos[:len(x)], layer.rope_sin[:len(x)])
+            cache.free()
+        for n, r in recs.items():
+            yield f"layers.{i}.{n}", Q4Weight(r.w, group, "search_w", r.mean())
+        del layer, L, recs, r, w
+    head = HessianRecorder(torch.empty(0, cfg.hidden_size, device=device), full=False, output=False)
+    from .model import rms_norm
+    for x in states:
+        head(rms_norm(x, norm, cfg.rms_norm_eps))
+    name = "lm_head.weight" if "lm_head.weight" in where else "model.embed_tokens.weight"
+    yield "lm_head", Q4Weight(get(name), group, "search_w", head.mean())

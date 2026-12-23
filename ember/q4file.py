@@ -35,9 +35,25 @@ def config_sha(model_dir: str | Path) -> str:
     return hashlib.sha256((Path(model_dir) / "config.json").read_bytes()).hexdigest()
 
 
+def cache_path(model_dir: str | Path) -> Path:
+    """Step 113: for a folder that is not ours to write in: ~/.cache/ember/q4/<model>--<version>.safetensors."""
+    d = Path(model_dir).absolute()
+    if d.parent.name == "snapshots":                # the Hub's cache: models--ORG--NAME/snapshots/<commit>
+        name = f"{d.parent.parent.name.removeprefix('models--')}--{d.name[:12]}"
+    else:
+        name = f"{d.name}--{hashlib.sha256(str(d.resolve()).encode()).hexdigest()[:12]}"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ember" / "q4" / f"{name}.safetensors"
+
+
 def default_path(model_dir: str | Path, reading: bool = False) -> Path:
-    """Where quantize writes; when reading, a file under the old name is found too (with a note)."""
+    """Where quantize writes: next to the model, or in Ember's cache if that is the Hub's cache or read-only (Step 113).
+    When reading, a file under the old name is found too (with a note)."""
     new, old = Path(model_dir) / FILE_NAME, Path(model_dir) / OLD_FILE_NAME
+    cached = cache_path(model_dir)
+    if reading and not new.exists() and not old.exists() and cached.exists():
+        return cached
+    if not reading and (Path(model_dir).absolute().parent.name == "snapshots" or not os.access(model_dir, os.W_OK)):
+        return cached
     if reading and not new.exists() and old.exists():
         import sys
         print(f"note: using {old}; other tools (e.g. vLLM) may try to load it as part of the model. "
@@ -49,24 +65,30 @@ def default_path(model_dir: str | Path, reading: bool = False) -> Path:
 def save(model, model_dir: str | Path, path: str | Path | None = None, calib_tokens: int = 0) -> Path:
     """Writes the 4-bit matrices of `model` (after `to_4bit`). Returns the file's path."""
     from .gpu_q4 import Q4Weight
+
+    def matrices():
+        for i, L in enumerate(model.layers):
+            for n in NAMES:
+                yield f"layers.{i}.{n}", getattr(L, n)
+        if isinstance(model.lm_head, Q4Weight):
+            yield "lm_head", model.lm_head
+    return write(matrices(), model_dir, path, calib_tokens)
+
+
+def write(matrices, model_dir: str | Path, path: str | Path | None = None, calib_tokens: int = 0) -> Path:
+    """matrices: (name, Q4Weight) one after another; only their packed parts are kept, in RAM (Step 113)."""
+    from .gpu_q4 import Q4Weight
     path = Path(path) if path else default_path(model_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tensors, groups, methods = {}, set(), set()
-
-    def put(name: str, w) -> None:
+    tensors, groups, methods, head4 = {}, set(), set(), False
+    for name, w in matrices:
         if not isinstance(w, Q4Weight):
             raise ValueError(f"{name} is not 4-bit: run model.to_4bit() first")
         for part, t in zip(("q", "scale", "min"), w.packed()):
             tensors[f"{name}.{part}"] = t.cpu().contiguous()
         groups.add(w.group)
         methods.add(w.method)
-
-    for i, L in enumerate(model.layers):
-        for n in NAMES:
-            put(f"layers.{i}.{n}", getattr(L, n))
-    head4 = isinstance(model.lm_head, Q4Weight)
-    if head4:
-        put("lm_head", model.lm_head)
+        head4 = head4 or name == "lm_head"
     meta = {"format": FORMAT, "version": VERSION, "group": ",".join(str(g) for g in sorted(groups)),
             "method": ",".join(sorted(methods)), "calib_tokens": str(calib_tokens), "lm_head": "1" if head4 else "0",
             "config_sha256": config_sha(model_dir), "created": time.strftime("%Y-%m-%d %H:%M:%S")}

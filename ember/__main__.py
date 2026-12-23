@@ -1,12 +1,12 @@
-"""Command-line interface.
+"""Command-line interface. MODEL: a name from huggingface.co (Qwen/Qwen2.5-1.5B-Instruct), a folder or a .gguf file.
 
-    ember chat  [--model DIR]            interactive chat
-    ember run   "prompt" [--raw]         one-shot generation
-    ember serve [--port 8000]            OpenAI-compatible API server
+    ember chat  MODEL                    interactive chat
+    ember run   "prompt" --model MODEL   one-shot generation
+    ember serve MODEL [--port 8000]      OpenAI-compatible API server
     ember bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
     ember bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
     ember ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
-    ember quantize --device cuda [--lm-head]  4-bit weights for --quant q4 (GPU)
+    ember quantize MODEL                 4-bit weights for --quant q4 (`serve` makes them itself when they are missing)
 """
 
 from __future__ import annotations
@@ -18,11 +18,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = os.environ.get("EMBER_MODEL", str(ROOT / "models/Qwen2.5-0.5B-Instruct"))
+_IN_REPO = ROOT / "models/Qwen2.5-0.5B-Instruct"         # when working in Ember's own repo
+DEFAULT_MODEL = os.environ.get("EMBER_MODEL") or (str(_IN_REPO) if _IN_REPO.exists() else None)
 # Defaults a Docker image can set (Step 69), so `docker run … serve --model X` keeps them; flags still win.
 DEFAULT_HOST = os.environ.get("EMBER_HOST", "127.0.0.1")
-DEFAULT_DEVICE = os.environ.get("EMBER_DEVICE", "cpu")
-DEFAULT_DTYPE = os.environ.get("EMBER_DTYPE", "float32")
+DEFAULT_DEVICE = os.environ.get("EMBER_DEVICE", "auto")
+DEFAULT_DTYPE = os.environ.get("EMBER_DTYPE", "auto")
+
+
+def no_model(cmd: str):
+    from .hub import ModelError
+    raise ModelError(f"which model? For example: ember {cmd} Qwen/Qwen2.5-1.5B-Instruct")
 
 
 def model_default_params(model_dir: str):
@@ -45,22 +51,25 @@ PER_MODEL = ("quant", "dtype", "max-seq", "max-batch", "kv-cache-mb", "kv-ram-mb
 
 def add_common(ap: argparse.ArgumentParser, several: bool = False):
     if several:
-        ap.add_argument("--model", action="append", default=None, metavar="DIR[,name=NAME][,OPTION=VALUE...]",
-                        help="model directory or .gguf file; repeat it to serve several (requests name one in `model`). "
-                             "Options for that model alone: " + ", ".join(PER_MODEL))
+        ap.add_argument("models", nargs="*", metavar="MODEL[,name=NAME][,OPTION=VALUE...]",
+                        help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file; several to serve them together "
+                             "(requests name one in `model`). Options for that model alone: " + ", ".join(PER_MODEL))
+        ap.add_argument("--model", action="append", default=None, metavar="MODEL...", help="the same as a flag, can be repeated")
     else:
-        ap.add_argument("--model", default=DEFAULT_MODEL, help="model directory or .gguf file")
-    ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["float32", "bfloat16", "float16"])
+        ap.add_argument("--model", default=None, help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file")
+    ap.add_argument("--dtype", default=DEFAULT_DTYPE, choices=["auto", "float32", "bfloat16", "float16"],
+                    help="numbers the model computes with; auto = bfloat16 on a GPU, float32 on a CPU")
     ap.add_argument("--quant", default="auto", choices=["auto", "none", "int8", "gguf", "q4"],
                     help="int8 = 1-byte weights (4x less RAM, faster decode); gguf = keep a .gguf file's "
                          "own formats (e.g. 4-bit); q4 = our 4-bit GPU weights from ember/q4.safetensors "
-                         "(make it with `quantize`; for --device cuda); auto = gguf for .gguf files, none otherwise")
+                         "(made at the first start; for GPUs); none = as --dtype says; auto = on a GPU none, or q4 if that "
+                         "does not fit; on a CPU int8; gguf for .gguf files")
     ap.add_argument("--prefill", default="auto", choices=["auto", "w8a16", "w8a8"],
                     help="int8 prompt processing: w8a8 = Rust AVX-VNNI (2-2.6x faster, +0.5%% perplexity), "
                          "w8a16 = exact; auto = w8a8 when the Rust module is installed")
     ap.add_argument("--max-seq", type=int, default=4096, help="max context length")
     ap.add_argument("--device", default=DEFAULT_DEVICE,
-                    help="cpu, or cuda: the GPU path (Steps 55-66; float weights or --quant q4)")
+                    help="cpu or cuda; auto = cuda if there is a GPU and the model fits")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--prefix-cache-mb", type=int, default=512,
                     help="RAM for reusing KV caches across requests/turns (0 = off)")
@@ -105,7 +114,7 @@ def per_model(args, parser: argparse.ArgumentParser) -> list[argparse.Namespace]
     """One set of arguments per --model (Step 94)."""
     import copy
     out = []
-    for spec in args.model or [DEFAULT_MODEL]:
+    for spec in [*args.models, *(args.model or [])] or [DEFAULT_MODEL or no_model("serve")]:
         path, *options = spec.split(",")
         a = copy.copy(args)
         a.model, a.name = path, None
@@ -124,6 +133,60 @@ def per_model(args, parser: argparse.ArgumentParser) -> list[argparse.Namespace]
             setattr(a, act.dest, value)
         out.append(a)
     return out
+
+
+def make_q4(model_dir: str, device: str, dtype: str, *, method: str = "search_w", group: int = 32, lm_head: bool = True,
+            calib_tokens: int = 16384, window: int = 512, out: str | None = None, by_layer: bool = False) -> Path:
+    """Step 66: 4-bit weights (Step 62's weighted search on a calibration text), saved for later starts.
+    by_layer (Step 113): for a model that does not fit on the device in 16 bits."""
+    import time
+
+    import torch
+    from . import q4file
+    from .engine import DTYPES
+    from .model import Transformer
+    from .quantize4 import calibration_ids, quantize_by_layer
+    from .tokenizer import Tokenizer
+    t0 = time.time()
+    ids = calibration_ids(Tokenizer(model_dir), calib_tokens) if method != "rtn" else None
+    print(f"Making 4-bit weights on {device}{', layer by layer' if by_layer else ''} (once; {len(ids or [])} calibration tokens) ...", file=sys.stderr)
+    if by_layer:
+        path = q4file.write(quantize_by_layer(model_dir, device, DTYPES[dtype], ids, group, window), model_dir, out, len(ids))
+    else:
+        model = Transformer.load(model_dir, dtype=DTYPES[dtype], device=device, max_seq=window, quant="none", kv_cache_mb=256)
+        model.to_4bit(group, lm_head=lm_head, method=method, calib_ids=ids)
+        path = q4file.save(model, model_dir, out, calib_tokens=len(ids or []))
+        del model
+    print(f"Wrote {path} ({path.stat().st_size / 1e6:.0f} MB) in {time.time() - t0:.0f} s", file=sys.stderr)
+    if device == "cuda":
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+    return path
+
+
+def prepare(args) -> None:
+    """Step 113: a model's name becomes a path, `auto` a device and a format, and missing 4-bit weights are made."""
+    from . import choose, eagle, q4file
+    from .hub import resolve
+    args.model, name = resolve(args.model)
+    if name and not getattr(args, "name", None):
+        args.name = name
+    reserve, helper = 0, None
+    if args.draft not in (None, "none", "ngram"):
+        args.draft = resolve(args.draft)[0]
+        if not args.draft.endswith(".gguf"):
+            reserve = choose.sizes(args.draft)[args.quant == "q4"]
+            helper = None if eagle.is_head(args.draft) else args.draft
+    c = choose.choose(args.model, args.device, args.dtype, args.quant, args.kv_cache_mb, reserve=reserve)
+    args.device, args.dtype, args.quant = c.device, c.dtype, c.quant
+    print(f"{getattr(args, 'name', None) or Path(args.model).name}: {c.why}", file=sys.stderr)
+    if c.quant == "q4":
+        # float32 activations, as every 4-bit file so far (Step 66); bf16 where memory is short
+        if c.make_q4:
+            make_q4(args.model, c.device, c.dtype if c.by_layer else "float32", by_layer=c.by_layer)
+        if helper and not q4file.default_path(helper, reading=True).exists():
+            make_q4(helper, c.device, "float32")
 
 
 def build(args, sleepable: bool = False):
@@ -149,6 +212,8 @@ def build(args, sleepable: bool = False):
 
 
 def cmd_chat(args):
+    args.model = args.model_name or args.model or DEFAULT_MODEL or no_model("chat")
+    prepare(args)
     eng, params = build(args)
     messages: list[dict] = []
     if args.system:
@@ -189,6 +254,8 @@ def cmd_chat(args):
 
 
 def cmd_run(args):
+    args.model = args.model or DEFAULT_MODEL or no_model('run "Why is the sky blue?" --model')
+    prepare(args)
     eng, params = build(args)
     if args.raw:
         stream = eng.generate(eng.tokenizer.encode(args.prompt), params)
@@ -229,6 +296,8 @@ def cmd_serve(args):
     from .server import create_app
     models, hosts = per_model(args, args.parser), []
     for a in models:
+        prepare(a)
+    for a in models:
         # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless --sleep-after off.
         if a.sleep_after == -1.0:
             a.sleep_after = 300.0
@@ -258,7 +327,7 @@ def cmd_serve(args):
                                   if after is not None else "stays awake"), file=sys.stderr)
     print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (models: {', '.join(h.name for h in hosts)})",
           file=sys.stderr)
-    if os.environ.get("EMBER_SYNC_DEBUG") == "1" and args.device == "cuda":
+    if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()
     app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
                      ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None)
@@ -270,8 +339,10 @@ def cmd_bench(args):
     from . import bench
     from .engine import DTYPES
     from .model import Transformer
+    from .hub import resolve
     from .sysinfo import print_benchmark_warnings
     print_benchmark_warnings()
+    args.model = resolve(args.model or no_model("bench --model"))[0]
     lens = tuple(int(x) for x in args.prompt_lens.split(","))
     for dtype in args.dtype.split(","):
         from .engine import DEFAULT_THREADS
@@ -300,7 +371,11 @@ def cmd_ppl(args):
     from .engine import DEFAULT_THREADS, DTYPES
     from .evaluate import perplexity
     from .model import Transformer
+    from .hub import ModelError, resolve
     from .tokenizer import Tokenizer
+    args.model = resolve(args.model or no_model("ppl --model"))[0]
+    if args.text is None:
+        raise ModelError("which text? --text FILE")
     torch.set_num_threads(DEFAULT_THREADS)
     ids = Tokenizer(args.model).encode(Path(args.text).read_text(), add_special_tokens=False)
     ids = ids[:args.max_tokens]
@@ -317,34 +392,31 @@ def cmd_ppl(args):
 
 
 def cmd_quantize(args):
-    """Step 66: 4-bit weights (Step 62's weighted search, calibrated on the repo's docs) saved next to the model."""
-    import time
-
-    import torch
-    from . import q4file
-    from .engine import DTYPES
-    from .model import Transformer
-    from .quantize4 import calibration_ids
-    from .tokenizer import Tokenizer
-    t0 = time.time()
-    model = Transformer.load(args.model, dtype=DTYPES[args.dtype], device=args.device, max_seq=args.window,
-                             kv_cache_mb=256)
-    ids = calibration_ids(Tokenizer(args.model), args.calib_tokens) if args.method != "rtn" else None
-    print(f"quantizing {Path(args.model).name} on {args.device}: method {args.method}, groups of {args.group}, "
-          f"lm_head {'4-bit' if args.lm_head else 'kept'}, {len(ids or [])} calibration tokens ...", file=sys.stderr)
-    model.to_4bit(args.group, lm_head=args.lm_head, method=args.method, calib_ids=ids)
-    path = q4file.save(model, args.model, args.out, calib_tokens=len(ids or []))
-    print(f"wrote {path} ({path.stat().st_size / 1e6:.0f} MB) in {time.time() - t0:.0f} s", file=sys.stderr)
-    if args.device == "cuda":
-        torch.cuda.empty_cache()
+    """Step 66: 4-bit weights saved next to the model, or in ~/.cache/ember/q4 for one from the Hub's cache."""
+    from . import choose
+    from .hub import ModelError, resolve
+    path, _ = resolve(args.model or args.model_flag or DEFAULT_MODEL or no_model("quantize"))
+    if path.endswith(".gguf"):
+        raise ModelError("a .gguf file is packed already; quantize needs the original model")
+    gpu = choose.find_gpu() if args.device in ("auto", "cuda") else None
+    device = args.device if args.device != "auto" else "cpu" if isinstance(gpu, str) else "cuda"
+    by_layer = args.by_layer
+    if by_layer is None:                    # float32 activations need the model twice as large as bf16
+        by_layer = isinstance(gpu, choose.Gpu) and device == "cuda" and \
+            choose.sizes(path)[0] * (2 if args.dtype == "float32" else 1) + 2 * choose.OVERHEAD > gpu.free
+    if by_layer and (args.method != "search_w" or not args.lm_head):
+        raise ModelError("--by-layer knows only --method search_w with --lm-head")
+    make_q4(path, device, args.dtype, method=args.method, group=args.group, lm_head=args.lm_head, calib_tokens=args.calib_tokens,
+            window=args.window, out=args.out, by_layer=by_layer)
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="ember", description=__doc__,
+    ap = argparse.ArgumentParser(prog="ember", description=__doc__.split(". ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("chat", help="interactive chat")
+    p.add_argument("model_name", nargs="?", metavar="MODEL", help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file")
     add_common(p)
     p.add_argument("--system", help="system prompt")
     p.set_defaults(func=cmd_chat)
@@ -395,9 +467,12 @@ def main(argv=None):
                    help="cpu or cuda; on cuda use --dtype bfloat16 and --quant none or q4")
     p.set_defaults(func=cmd_bench)
 
-    p = sub.add_parser("quantize", help="make 4-bit weights for --quant q4 (Step 66)")
-    p.add_argument("--model", default=DEFAULT_MODEL)
-    p.add_argument("--device", default="cpu", help="cpu or cuda (much faster)")
+    p = sub.add_parser("quantize", help="make 4-bit weights for --quant q4")
+    p.add_argument("model", nargs="?", metavar="MODEL", help="a name from huggingface.co (ORG/NAME) or a folder")
+    p.add_argument("--model", dest="model_flag", default=None, metavar="MODEL", help="the same as a flag")
+    p.add_argument("--device", default="auto", help="cpu or cuda (much faster); auto = cuda if there is one")
+    p.add_argument("--by-layer", action=argparse.BooleanOptionalAction, default=None,
+                   help="keep one layer at a time on the device (default: when the whole model does not fit)")
     p.add_argument("--dtype", default="float32", help="activations during calibration")
     p.add_argument("--method", default="search_w", choices=["rtn", "search", "search_w"])
     p.add_argument("--group", type=int, default=32)
@@ -410,7 +485,7 @@ def main(argv=None):
 
     p = sub.add_parser("ppl", help="perplexity on a text file (accuracy check)")
     p.add_argument("--model", default=DEFAULT_MODEL)
-    p.add_argument("--text", default=str(ROOT / "data/eval.txt"))
+    p.add_argument("--text", default=str(ROOT / "data/eval.txt") if (ROOT / "data/eval.txt").exists() else None)
     p.add_argument("--dtype", default="float32")
     p.add_argument("--quant", default="auto", help="comma list, e.g. none,int8 (gguf files: gguf)")
     p.add_argument("--prefill", default="auto", help="comma list, e.g. w8a16,w8a8 (int8 only)")
@@ -420,7 +495,11 @@ def main(argv=None):
     p.set_defaults(func=cmd_ppl)
 
     args = ap.parse_args(argv)
-    args.func(args)
+    from .hub import ModelError
+    try:
+        args.func(args)
+    except ModelError as e:
+        sys.exit(f"ember: {e}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,81 @@
+"""Step 113: which device and format `auto` means. No GPU needed: it is described."""
+import json
+import struct
+
+import pytest
+
+from ember import q4file
+from ember.choose import Gpu, choose, sizes
+from ember.hub import ModelError
+
+D, V, LAYERS = 1000, 1000, 10
+CFG = dict(architectures=["LlamaForCausalLM"], vocab_size=V, hidden_size=D, intermediate_size=D, num_attention_heads=10, num_hidden_layers=LAYERS)
+
+
+@pytest.fixture
+def model(tmp_path):
+    """A model of 1000 M weights in 32-bit floats, as far as its headers say: 2 GB in 16 bits, 0.63 in 4."""
+    d = tmp_path / "m"
+    d.mkdir()
+    header, at = {}, 0
+    for name, shape in {"model.embed_tokens.weight": [V, D], "lm_head.weight": [V, D], "model.norm.weight": [D],
+                        **{f"model.layers.{i}.mlp.up_proj.weight": [D, 10**5] for i in range(LAYERS)}}.items():
+        n = 4 * shape[0] * (shape[1] if len(shape) > 1 else 1)
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [at, at + n]}
+        at += n
+    text = json.dumps(header).encode()
+    (d / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+    (d / "config.json").write_text(json.dumps(CFG))
+    return d
+
+
+def gpu(gb: float, cap=(8, 9)) -> Gpu:
+    return Gpu("Test GPU", int(gb * 1e9), cap)
+
+
+def test_choices(model, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    full, small, packed = sizes(model)
+    assert abs(full - 2.004e9) < 1e6 and abs(small - 0.6276e9) < 1e6 and not packed
+
+    def pick(g, **kw):
+        c = choose(model, gpu=g, kv_cache_mb=1000, **kw)
+        return c.device, c.dtype, c.quant
+    assert pick(gpu(24)) == ("cuda", "bfloat16", "none")
+    assert pick(gpu(3.5)) == ("cuda", "bfloat16", "q4")                     # 2.0 + 1.0 + 1.1 do not fit
+    c = choose(model, gpu=gpu(3.5), kv_cache_mb=1000)
+    assert c.by_layer and c.make_q4 and "do not fit" in c.why
+    q4file.default_path(model).parent.mkdir()
+    q4file.default_path(model).write_bytes(b"")
+    assert not choose(model, gpu=gpu(3.5), kv_cache_mb=1000).make_q4
+    assert pick(gpu(2)) == ("cpu", "float32", "int8")
+    assert pick("no NVIDIA GPU") == ("cpu", "float32", "int8")
+    assert pick(gpu(24, (7, 5))) == ("cpu", "float32", "int8")
+    # what the user says is kept
+    assert pick(gpu(24), quant="q4") == ("cuda", "bfloat16", "q4")
+    assert pick(gpu(24), device="cpu") == ("cpu", "float32", "int8")
+    assert pick(gpu(24), quant="int8") == ("cpu", "float32", "int8")
+    assert pick(gpu(3.5), dtype="bfloat16", device="cuda") == ("cuda", "bfloat16", "none")
+    assert pick("none", dtype="float32") == ("cpu", "float32", "none")
+    assert pick("none", quant="none") == ("cpu", "float32", "none")
+    assert pick("none", device="cpu", quant="q4") == ("cpu", "float32", "q4")       # tests and comparisons
+    with pytest.raises(ModelError, match="for GPUs"):
+        pick("no NVIDIA GPU", quant="q4")
+    assert choose(model, gpu=gpu(4.5), kv_cache_mb=1000, reserve=10**9).quant == "q4"      # a draft model needs room too
+
+
+def test_weights_missing(model):
+    (model / "model.safetensors").unlink()
+    with pytest.raises(ModelError, match="model.safetensors is missing"):
+        choose(model, gpu="none")
+
+
+def test_where_4bit_weights_go(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    snap = tmp_path / "hub/models--org--name/snapshots/0123456789abcdef"
+    snap.mkdir(parents=True)
+    want = tmp_path / "cache/ember/q4/org--name--0123456789ab.safetensors"
+    assert q4file.default_path(snap) == want
+    want.parent.mkdir(parents=True)
+    want.write_bytes(b"")
+    assert q4file.default_path(snap, reading=True) == want
