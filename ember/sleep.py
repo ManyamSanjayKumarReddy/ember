@@ -39,13 +39,18 @@ def _total(ts) -> int:
     return sum(t.nbytes + ALIGN for t in ts)
 
 
+def _is_q4(w) -> bool:
+    """A Q4Weight? Asked without importing gpu_q4: that needs Triton, and a machine without a GPU has none (Step 117)."""
+    q4 = sys.modules.get(f"{__package__}.gpu_q4")
+    return q4 is not None and isinstance(w, q4.Q4Weight)
+
+
 def _parts(w) -> list:
     """The arrays a weight consists of."""
-    from .gpu_q4 import Q4Weight
     from .quant import GGUFEmbedding, GGUFLinear, Int8Embedding, Int8Linear
     if isinstance(w, torch.Tensor):
         return [w]
-    if isinstance(w, Q4Weight):
+    if _is_q4(w):
         return list(w._marlin) if w.single else [w.q, w.scale, w.min]
     if isinstance(w, (Int8Linear, Int8Embedding)):
         return [w.q, w.scale]
@@ -57,8 +62,7 @@ def _parts(w) -> list:
 
 
 def _put_parts(w, new: list) -> None:
-    from .gpu_q4 import Q4Weight
-    if isinstance(w, Q4Weight) and w.single:
+    if _is_q4(w) and w.single:
         w._marlin = tuple(new)
         return
     from .quant import GGUFEmbedding, GGUFLinear, Int8Linear
@@ -78,7 +82,6 @@ class Sleeper:
     def __init__(self, model, drafter=None):
         """Moves the model's weights into arenas, and those of the drafter's model. Call before anything recorded their
         addresses, and before the KV pools exist."""
-        from .gpu_q4 import Q4Weight
         models = [model] if drafter is None else [model, drafter]
         if any(getattr(m, "_kv_pool", None) is not None or getattr(m, "_graphs", None) is not None for m in models):
             raise RuntimeError("make a model sleepable before its first step")
@@ -117,7 +120,7 @@ class Sleeper:
                 w = getattr(o, name)
                 if w is not None and not isinstance(w, torch.Tensor):
                     _put_parts(w, [self._place(t) for t in _parts(w)])
-                    if isinstance(w, Q4Weight) and not w.single:
+                    if _is_q4(w) and not w.single:
                         w.keep = self._keep
                         q4s.append(w)
                 elif w is not None:

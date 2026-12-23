@@ -22,7 +22,7 @@ def missing() -> str | None:
             return ("Ember's GPU kernels need a C compiler on first use, and this machine has none. Install one with "
                     "`pip install ziglang` or `apt install gcc`")
         cc = cache_dir() / "bin" / "cc"
-        text = f'#!/bin/sh\nexec {shlex.join(zig())} cc "$@"\n'
+        text = f'#!/bin/sh\nexec {shlex.join(zig())} cc -w "$@"\n'
         if not cc.exists() or cc.read_text() != text:
             cc.parent.mkdir(parents=True, exist_ok=True)
             tmp = cc.with_name(f"cc.{os.getpid()}")

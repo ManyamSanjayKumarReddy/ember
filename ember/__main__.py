@@ -269,7 +269,8 @@ def cmd_serve(args):
         hosts.append(host)
         print(f"{host.name}: " + (f"sleeps after {after:g} s without requests (--sleep-after off: never)"
                                   if after is not None else "stays awake"), file=sys.stderr)
-    print(f"OpenAI-compatible API at http://{args.host}:{args.port}/v1  (models: {', '.join(h.name for h in hosts)})"
+    here = f"http://{'localhost' if args.host in ('0.0.0.0', '127.0.0.1', '::') else args.host}:{args.port}"
+    print(f"Chat page: {here}   OpenAI-compatible API: {here}/v1   (models: {', '.join(h.name for h in hosts)})"
           + (f", {len(keys)} API key{'s' * (len(keys) > 1)}" if keys else ""), file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()

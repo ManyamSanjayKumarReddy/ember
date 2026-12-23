@@ -8,7 +8,9 @@ Then use any OpenAI client with base_url="http://127.0.0.1:8000/v1".
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
+import hashlib
 import json
 import queue
 import sys
@@ -16,12 +18,13 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
 from fastapi import FastAPI, HTTPException, Request as HTTPRequest
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -312,6 +315,17 @@ def _text_content(content: Any) -> str:
     return content or ""
 
 
+def chat_page() -> tuple[str, dict]:
+    """Step 117: chat.html and its headers. The browser runs only the script in the file (by its hash) and talks only to this server, even
+    if a model's text found a way into the page as HTML."""
+    page = Path(__file__).with_name("chat.html").read_text(encoding="utf-8")
+    script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+    sha = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    return page, {"Content-Security-Policy": f"default-src 'none'; script-src 'sha256-{sha}'; style-src 'unsafe-inline'; connect-src 'self'; "
+                                             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                  "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
+
+
 # ---------------------------------------------------------------------------
 class SleepAfterBody(BaseModel):
     seconds: float | None = Field(ge=0)          # null: never by itself
@@ -488,6 +502,12 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                 "kv_pool": {"blocks": kv.n_blocks, "used": kv.n_blocks - kv.n_free,
                             "mb_used": round((kv.n_blocks - kv.n_free) * kv.block_bytes() / 2**20, 1),
                             "mb_total": round(kv.n_blocks * kv.block_bytes() / 2**20, 1)}}
+
+    page, page_headers = chat_page()
+
+    @app.get("/", response_class=HTMLResponse)
+    async def chat():
+        return HTMLResponse(page, headers=page_headers)
 
     @app.get("/health")
     async def health():

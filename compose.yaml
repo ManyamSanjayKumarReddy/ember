@@ -1,0 +1,52 @@
+# docker compose --profile cpu up          Ember on the CPU,  http://localhost:8000
+# docker compose --profile gpu up          Ember on an NVIDIA GPU
+# add --profile webui                      and Open WebUI,    http://localhost:3000
+#
+# EMBER_MODEL=Qwen/Qwen2.5-1.5B-Instruct   which model
+# EMBER_API_KEY=...                        set it before the server can be reached from other machines, and change the
+#                                          127.0.0.1 below: Ember then listens on all addresses of this machine
+x-ember: &ember
+  environment:
+    EMBER_API_KEY: ${EMBER_API_KEY:-}
+    HF_TOKEN: ${HF_TOKEN:-}                # for models with a licence to accept
+  ports: ["127.0.0.1:8000:8000"]
+  volumes: ["ember-cache:/home/ember/.cache"]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+    interval: 10s
+    start_period: 10m                      # the first start downloads the model
+  restart: unless-stopped
+  networks: {default: {aliases: [ember]}}
+
+services:
+  ember-cpu:
+    <<: *ember
+    profiles: [cpu]
+    image: ember:cpu
+    build: .
+    command: [serve, "${EMBER_MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"]
+
+  ember-gpu:
+    <<: *ember
+    profiles: [gpu]
+    image: ember:cuda
+    build: {context: ., dockerfile: Dockerfile.cuda}
+    command: [serve, "${EMBER_MODEL:-Qwen/Qwen2.5-1.5B-Instruct}"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+
+  webui:
+    profiles: [webui]
+    image: ghcr.io/open-webui/open-webui:main
+    environment:
+      OPENAI_API_BASE_URL: http://ember:8000/v1
+      OPENAI_API_KEY: ${EMBER_API_KEY:-none}
+      ENABLE_OLLAMA_API: "false"
+    ports: ["127.0.0.1:3000:8080"]
+    volumes: ["webui-data:/app/backend/data"]
+
+volumes:
+  ember-cache:
+  webui-data:

@@ -730,6 +730,9 @@ class Transformer:
         model_dir = Path(model_dir)
         device = torch.device(device)
         if device.type != "cpu":
+            from .compiler import missing           # Step 116: also finds the compiler for Triton
+            if missing():
+                raise RuntimeError(missing())
             if quant == "auto":
                 quant = "none"
             if quant not in ("none", "q4"):
