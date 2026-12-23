@@ -4,19 +4,20 @@
 the map); `mm(x, parts, bias, cfg, split)` multiplies. Which configuration and split-K to use is chosen by timing
 (ember/gpu_q4.py, `Q4Weight._marlin_wins`).
 
-Step 85: the images ship it prebuilt (`python -m ember.build_kernels`, in Dockerfile.cuda's `kernels` stage), in
-ember/kernels/prebuilt/ (or $EMBER_KERNELS_DIR), with the torch version it was built against. That file is used when
-the running torch is the same version; otherwise, or when there is none, the kernel is built on first use with PyTorch's
-JIT loader (nvcc and ninja needed; ~1 min, then cached in ~/.cache/torch_extensions). nvcc must match the CUDA version
-PyTorch was built for: if CUDA_HOME is not set, Ember uses /usr/local/cuda-<that version> when it exists (the score
-image also has SGLang's CUDA 13.0 at /usr/local/cuda).
+Step 85: shipped prebuilt, in ember/kernels/prebuilt/ (or $EMBER_KERNELS_DIR). Since Step 116 the file does not depend on
+PyTorch's or Python's version: the .cu files are compiled against a stand-in for PyTorch's headers (kernels/standalone), and called
+with ctypes. It is used when it was made from these sources; otherwise (the source tree) it is built on first use with nvcc
+(~1 min) and kept in ~/.cache/ember. nvcc: $CUDA_HOME's, /usr/local/cuda-<PyTorch's version>'s, or the one in the PATH.
 """
 from __future__ import annotations
 
+import ctypes
 import functools
-import importlib.util
 import json
 import os
+import shutil
+import struct
+import subprocess
 from pathlib import Path
 
 import torch
@@ -24,7 +25,9 @@ import torch
 SRC = Path(__file__).resolve().parent / "kernels" / "q4_marlin.cu"
 SOURCES = [SRC, SRC.with_name("mxfp4_mm.cu")]             # one module; Step 106 added gpt-oss's experts
 NAME = "ember_q4_marlin"
-FLAGS = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"]
+STANDALONE = SRC.with_name("standalone")
+FLAGS = ["-O3", "-std=c++17", "--expt-relaxed-constexpr", "-shared",
+         "-Xcompiler", "-fPIC,-fvisibility=hidden"]
 # Step 85: the GPUs the prebuilt file covers (mma.sync bf16 and cp.async need 8.0+); +PTX lets newer GPUs JIT it.
 PREBUILT_ARCHS = "8.0;8.6;8.9;9.0+PTX"
 
@@ -68,55 +71,132 @@ def source_sha256() -> str:
     return hashlib.sha256(b"".join(f.read_bytes() for f in (*SOURCES, SRC.with_name("tensor_core.cuh")))).hexdigest()
 
 
+def binding_sha256() -> str:
+    """Of the stand-in headers and the exported functions."""
+    import hashlib
+    return hashlib.sha256(b"".join(f.read_bytes() for f in sorted(STANDALONE.rglob("*")) if f.is_file())).hexdigest()
+
+
 def prebuilt_dir() -> Path:
     return Path(os.environ.get("EMBER_KERNELS_DIR") or Path(__file__).resolve().parent / "kernels" / "prebuilt")
 
 
-def _load_prebuilt():
-    """The shipped module, if there is one built against this exact torch (the C++ ABI is per torch version)."""
-    d = prebuilt_dir()
-    so, meta = d / f"{NAME}.so", d / f"{NAME}.json"
+def _prebuilt() -> Path | None:
+    """The shipped file, if it was made from these sources."""
+    so, meta = prebuilt_dir() / f"{NAME}.so", prebuilt_dir() / f"{NAME}.json"
     if not so.exists() or not meta.exists():
         return None
     m = json.loads(meta.read_text())
-    if m.get("torch") != torch.__version__ or m.get("source_sha256") != source_sha256():
-        return None                  # another torch (ABI), or the .cu changed since it was built
-    spec = importlib.util.spec_from_file_location(NAME, so)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return so if (m.get("source_sha256"), m.get("binding_sha256")) == (source_sha256(), binding_sha256()) else None
 
 
-def build(out: Path | None = None, archs: str | None = None, verbose: bool = False):
-    """Compile with PyTorch's JIT loader; into `out` (the prebuilt directory) when given. No GPU needed with archs."""
+def nvcc_command(archs: str, out: str, nvcc: str = "nvcc", folder: Path = SRC.parent) -> list[str]:
+    """archs: "8.0;8.9;9.0+PTX" as PyTorch's TORCH_CUDA_ARCH_LIST; +PTX: newer GPUs can compile it themselves."""
+    gen = []
+    for arch in archs.split(";"):
+        n = arch.removesuffix("+PTX").replace(".", "")
+        gen += ["-gencode", f"arch=compute_{n},code=sm_{n}"]
+        if arch.endswith("+PTX"):
+            gen += ["-gencode", f"arch=compute_{n},code=compute_{n}"]
+    files = [*(f.name for f in SOURCES), "standalone/exports.cu"]
+    return [nvcc, *FLAGS, *gen, "-I", f"{folder}/standalone", "-I", str(folder), *(f"{folder}/{f}" for f in files), "-o", out]
+
+
+def build(out: Path, archs: str | None = None) -> None:
+    """Compile with nvcc. No GPU needed with archs."""
     home = _cuda_home()
-    if home:
-        os.environ["CUDA_HOME"] = home
-        os.environ["PATH"] = f"{home}/bin:" + os.environ.get("PATH", "")
-    import torch.utils.cpp_extension as ce
-    if home:
-        ce.CUDA_HOME = home          # read when the module was imported; may have been imported before
-    if archs:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = archs
-    else:
-        major, minor = torch.cuda.get_device_capability()
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
-    kw = {}
-    if out is not None:
-        out.mkdir(parents=True, exist_ok=True)
-        kw["build_directory"] = str(out)
-    return ce.load(name=NAME, sources=[str(f) for f in SOURCES], verbose=verbose, extra_cuda_cflags=FLAGS, **kw)
+    nvcc = f"{home}/bin/nvcc" if home else shutil.which("nvcc")
+    if not nvcc or not Path(nvcc).exists():
+        raise RuntimeError("no prebuilt CUDA kernels for this source, and no nvcc to build them")
+    if archs is None:
+        archs = "{}.{}".format(*torch.cuda.get_device_capability())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.so")
+    p = subprocess.run(nvcc_command(archs, str(tmp), nvcc), capture_output=True, text=True)
+    if p.returncode or os.environ.get("EMBER_BUILD_VERBOSE") == "1":
+        print(p.stdout + p.stderr)
+    if p.returncode:
+        raise RuntimeError(f"nvcc failed: {p.stderr[-300:]}")
+    tmp.replace(out)
+
+
+_TYPES = {torch.bfloat16: 0, torch.float32: 1, torch.int64: 2}
+_NONE = (0, 0, 3, -1, 1, 0, 0, 0, 0)
+_PAD = ((0, 0, 0, 0), (0, 0, 0), (0, 0), (0,), ())
+_PACK = {n: struct.Struct(f"{9 * n}q").pack for n in (5, 6, 7, 9)}
+
+
+_streams: dict[tuple, int] = {}
+
+
+def _stream(device: int) -> int:
+    """The handle of PyTorch's current stream. torch.cuda.current_stream() takes 15 us, its number 0.2 us, and PyTorch never frees
+    its streams: the handle is kept by number."""
+    key = torch._C._cuda_getCurrentStream(device)
+    if key not in _streams:
+        _streams[key] = torch.cuda.current_stream(device).cuda_stream
+    return _streams[key]
+
+
+def _args(*tensors: torch.Tensor | None):
+    """PyTorch's current stream (while a graph is recorded: the graph's) and the tensors as the C functions take them (EmberTensor in
+    kernels/standalone/torch/extension.h). One flat list of numbers: ctypes structures took 20 us per call."""
+    n = []
+    for t in tensors:
+        if t is None:
+            n += _NONE
+        else:
+            shape = t.shape
+            d = len(shape)
+            n += (t.data_ptr(), d, _TYPES.get(t.dtype, 3), t.get_device(), t.is_contiguous(), *shape, *_PAD[d])
+    return _stream(tensors[0].get_device()), _PACK[len(tensors)](*n)
+
+
+class _Kernels:
+    """The library's functions, with the arguments the PyTorch extension had before Step 116."""
+
+    def __init__(self, path: Path):
+        lib = ctypes.CDLL(str(path))
+        P, I, D, B = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double, ctypes.c_int32
+        for name, kinds in (("mm", (I, I)), ("mx_mm", (D, I, B)), ("mx_mv", (D, I, B)), ("mx_sort", (I,))):
+            f = getattr(lib, "ember_" + name)
+            f.argtypes, f.restype = [P, P, *kinds], ctypes.c_char_p
+            setattr(self, "_" + name, f)
+
+    @staticmethod
+    def _ok(error: bytes | None) -> None:
+        if error is not None:
+            raise RuntimeError(error.decode(errors="replace"))
+
+    def mm(self, x, xsum, words, scales, bias, out, cfg, split):
+        self._ok(self._mm(*_args(x, xsum, words, scales, bias, out), cfg, split))
+
+    def mx_mm(self, x, q, e, b, y, tiles, from_, to, p, limit, cfg, glu):
+        self._ok(self._mx_mm(*_args(x, q, e, b, y, tiles, from_, to, p), limit, cfg, glu))
+
+    def mx_mv(self, x, q, e, b, y, experts, p, limit, top_k, glu):
+        self._ok(self._mx_mv(*_args(x, q, e, b, y, experts, p), limit, top_k, glu))
+
+    def mx_sort(self, which, order, token, counts, first, top_k):
+        self._ok(self._mx_sort(*_args(which, order, token, counts, first), top_k))
 
 
 @functools.cache
-def ext():
-    """The compiled module: the prebuilt one when it matches this torch, else built now (first call only)."""
-    return _load_prebuilt() or build(verbose=os.environ.get("EMBER_BUILD_VERBOSE") == "1")
+def ext() -> _Kernels:
+    """The prebuilt kernels when they fit these sources, else built now (first call only)."""
+    path = _prebuilt()
+    if path is None:
+        from .kernels import cache_dir
+        arch = "{}{}".format(*torch.cuda.get_device_capability())
+        path = cache_dir() / "kernels" / f"cuda-{source_sha256()[:12]}-{binding_sha256()[:12]}-{arch}.so"
+        if not path.exists():
+            build(path)
+    return _Kernels(path)
 
 
 def source() -> str:
     """Where ext() came from, for logs and tests: 'prebuilt' or 'jit'."""
-    return "prebuilt" if _load_prebuilt() is not None else "jit"
+    return "prebuilt" if _prebuilt() is not None else "jit"
 
 
 @functools.cache

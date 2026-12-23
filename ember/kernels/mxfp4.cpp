@@ -4,12 +4,13 @@
 //
 // q: two codes per byte, the first in the low half. Twice every value is a small integer (0 1 2 3 4 6 8 12 and the
 // negatives), so one byte shuffle looks up 16 codes. A row is unpacked once and used for all inputs while it is in L1;
-// for many inputs (prompts) a tile of rows is unpacked and the BLAS multiplies.
+// for many inputs (prompts) a tile of rows is unpacked and the BLAS multiplies (kernels/__init__.py).
 
-#include <torch/extension.h>
-#include <ATen/Parallel.h>
 #include <immintrin.h>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include "parallel.h"
 
 namespace {
 
@@ -51,49 +52,20 @@ inline float dot(const float* w, const float* x, int64_t K) {       // K is a mu
 
 }  // namespace
 
-torch::Tensor mxfp4_unpack(torch::Tensor q, torch::Tensor e) {
-    TORCH_CHECK(q.is_contiguous() && e.is_contiguous() && q.size(1) == 16 * e.size(1), "q [N, K/2], e [N, K/32]");
-    const int64_t N = q.size(0), K = 2 * q.size(1);
-    auto out = torch::empty({N, K}, torch::kFloat32);
-    float* op = out.data_ptr<float>();
-    const uint8_t *qp = q.data_ptr<uint8_t>(), *ep = e.data_ptr<uint8_t>();
-    at::parallel_for(0, N, 16, [&](int64_t a, int64_t b) {
-        for (int64_t n = a; n < b; ++n) unpack_row(qp + n * K / 2, ep + n * K / 32, K, op + n * K);
+extern "C" void mxfp4_unpack(const uint8_t* q, const uint8_t* e, float* out, int64_t N, int64_t K) {
+    parallel_for(N, 16, [=](int64_t a, int64_t b) {
+        for (int64_t n = a; n < b; ++n) unpack_row(q + n * K / 2, e + n * K / 32, K, out + n * K);
     });
-    return out;
 }
 
-torch::Tensor mxfp4_linear(torch::Tensor x, torch::Tensor q, torch::Tensor e) {
-    TORCH_CHECK(x.dim() == 2 && x.scalar_type() == torch::kFloat32, "x must be [M, K] float32");
-    TORCH_CHECK(q.is_contiguous() && e.is_contiguous() && 2 * q.size(1) == x.size(1) && 32 * e.size(1) == x.size(1),
-                "q [N, K/2], e [N, K/32]");
-    x = x.contiguous();
-    const int64_t M = x.size(0), K = x.size(1), N = q.size(0);
-    auto outT = torch::empty({N, M}, torch::kFloat32);
-    if (M > 16) {
-        constexpr int64_t TILE = 256;
-        auto xT = x.t();
-        for (int64_t n0 = 0; n0 < N; n0 += TILE) {
-            const int64_t n = std::min(TILE, N - n0);
-            auto dst = outT.narrow(0, n0, n);
-            at::mm_out(dst, mxfp4_unpack(q.narrow(0, n0, n), e.narrow(0, n0, n)), xT);
-        }
-        return outT.t().contiguous();
-    }
-    const float* xp = x.data_ptr<float>();
-    float* op = outT.data_ptr<float>();
-    const uint8_t *qp = q.data_ptr<uint8_t>(), *ep = e.data_ptr<uint8_t>();
-    at::parallel_for(0, N, 16, [&](int64_t a, int64_t b) {
-        std::vector<float> row(K);
+// out [N, M]
+extern "C" void mxfp4_small(const float* x, const uint8_t* q, const uint8_t* e, float* out, int64_t M, int64_t N, int64_t K) {
+    parallel_for(N, 16, [=](int64_t a, int64_t b) {
+        float* row = static_cast<float*>(std::malloc(K * sizeof(float)));
         for (int64_t n = a; n < b; ++n) {
-            unpack_row(qp + n * K / 2, ep + n * K / 32, K, row.data());
-            for (int64_t m = 0; m < M; ++m) op[n * M + m] = dot(row.data(), xp + m * K, K);
+            unpack_row(q + n * K / 2, e + n * K / 32, K, row);
+            for (int64_t m = 0; m < M; ++m) out[n * M + m] = dot(row, x + m * K, K);
         }
+        std::free(row);
     });
-    return outT.t().contiguous();
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("linear", &mxfp4_linear, "x [M, K] f32, q uint8 [N, K/2], e uint8 [N, K/32] -> [M, N]");
-    m.def("unpack", &mxfp4_unpack, "q uint8 [N, K/2], e uint8 [N, K/32] -> f32 [N, K]");
 }
