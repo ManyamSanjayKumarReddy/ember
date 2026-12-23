@@ -4,7 +4,7 @@
 
 Several servers take turns (A, B, B, A, ...), so that a card that gets slower takes the same from all. Prompts are pieces of a text
 and begin with a number of their own, so that no prefix cache helps. Replies have a fixed length (`ignore_eos`, which vLLM, SGLang and
-Ember know). Needs: pip install httpx tokenizers huggingface_hub
+Ember know). The servers need room for the longest prompt and its reply: `ember serve MODEL --max-seq 8192`. Needs: pip install httpx tokenizers huggingface_hub
 """
 from __future__ import annotations
 
@@ -44,7 +44,8 @@ async def one(client: httpx.AsyncClient, url: str, headers: dict, model: str, pr
             "stream_options": {"include_usage": True}}
     t0, first, last, tokens = time.perf_counter(), None, None, 0
     async with client.stream("POST", f"{url}/v1/completions", json=body, headers=headers) as r:
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise SystemExit(f"{url}: {r.status_code} {(await r.aread()).decode(errors='replace')[:300]}")
         async for line in r.aiter_lines():
             if line.startswith("data: ") and line != "data: [DONE]":
                 d = json.loads(line[6:])
