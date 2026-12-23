@@ -71,7 +71,7 @@ With 8 and 32 users the two are within 1-2%, as much as runs differ.
 | an edit | 52 / 395 / 1,265 | **424** / **1,655** / **1,948** | 54 / 415 / 1,398 | 133 / 891 / 1,797 |
 
 vLLM's column is the better of 3 and 5 guesses, row by row; Ember chooses the number itself and stops where guessing does not pay. vLLM can also copy from the text (`ngram`) or from earlier replies (`suffix`). `suffix` is faster than
-Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's edit with 32 users. On new questions it is slower than no guessing at all (chat 529, code 630). More in [benchmarks](benchmarks/README.md).
+Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's edit with 32 users. Where nothing repeats it is slower than no guessing at all (chat 529, code 630). More in [benchmarks](benchmarks/README.md).
 
 **Sleeping models, and several on one GPU** (seconds to the first token)
 

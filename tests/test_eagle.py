@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
@@ -203,6 +204,16 @@ def compare(eng, ref, params, tokens: int = 40, tie: float = 0.0) -> tuple[int, 
     for o in off[:5]:
         print("   ", o)
     return len(off), same
+
+
+def test_eagle3():
+    one(False if not HEAD else None)
+
+
+def test_p_eagle():
+    if HEAD:
+        pytest.skip("the head named by HEAD is tested in test_eagle3")
+    one(True)
 
 
 def main():
