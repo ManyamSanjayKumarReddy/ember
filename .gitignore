@@ -8,3 +8,5 @@ rust/target/
 ember/kernels/prebuilt/
 docs/trailer/
 dist/
+ember/*.so
+env/
