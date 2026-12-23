@@ -1,10 +1,8 @@
 # Key Concepts
 
 Plain-language definitions of every term used in this project, grouped by the stage where
-it first matters. Read a stage's section **before** reading that stage in
-[BUILD_LOG.md](BUILD_LOG.md). Each stage there starts with a short box pointing back here.
-
-Stages 6–8 are not built yet; their sections are here so you can read ahead.
+it first matters. "Step 68" or "BUILD_LOG Step 68", here and in the code's comments, is an entry
+of the project's working log, which is not part of the public repository.
 
 **Contents:** [The big picture](#the-big-picture) ·
 [Stage 1](#stage-1-a-working-engine) · [Stage 2](#stage-2-measuring-speed) ·
@@ -48,7 +46,7 @@ Its behaviour is set by millions or billions of numbers called **weights** (also
 **parameters**), learned during training. "Qwen2.5-1.5B" has about 1.5 billion of them.
 *Running* the model (**inference**) means doing the math with fixed weights; changing them is training,
 which we never do.
-→ On disk: `model.safetensors`. In code: loaded in `Transformer.load` (`engine/model.py`).
+→ On disk: `model.safetensors`. In code: loaded in `Transformer.load` (`ember/model.py`).
 
 ### Inference engine
 The program that loads a model's weights and runs it efficiently to generate text. Ours is this
@@ -59,7 +57,7 @@ Models don't read letters or words; they read **tokens**, which are chunks of te
 `" world"`, `"ing"` or `"!"`. The **tokenizer** converts text → token IDs (integers) and back. The
 **vocabulary** is the full list of tokens the model knows (151,936 for Qwen; 49,152 for SmolLM).
 A rough rule: 1 token ≈ ¾ of an English word.
-→ `engine/tokenizer.py`. See BUILD_LOG Step 6.
+→ `ember/tokenizer.py`. See Step 6.
 
 ### BPE (Byte-Pair Encoding)
 The algorithm most tokenizers use: start from single bytes and repeatedly merge the most common
@@ -85,7 +83,7 @@ is what the model generates in reply.
 ### Request
 **One question sent to the engine plus everything it generates in reply.** You typing a message =
 1 request; two apps sending messages at the same time = 2 requests.
-→ In code each request becomes a `Sequence` (`engine/batch.py`, Stage 5).
+→ In code each request becomes a `Sequence` (`ember/batch.py`, Stage 5).
 
 ### Embedding
 The first step inside the model: each token ID is swapped for a list of numbers (a **vector**), e.g.
@@ -158,7 +156,7 @@ How the next token is picked from the probabilities:
 - **Min-p:** drop tokens less than min_p × (probability of the best token).
 - **Repetition penalty:** make tokens already used less likely.
 
-→ `engine/sampler.py`.
+→ `ember/sampler.py`.
 
 ### Context window (context length)
 The maximum number of tokens (prompt + reply) the model can handle in **one request**. Ours defaults
@@ -169,7 +167,7 @@ When generating token 500, attention needs the keys and values of tokens 1–499
 would be enormously wasteful, so we **store** each token's K and V the first time they're computed, in
 the **KV cache**, and reuse them for every later token. This is *the* most important inference
 optimisation. Cost: memory (about 57 KB per token for Qwen-1.5B in float32).
-→ `KVCache` (`engine/model.py`). See Steps 4–5.
+→ `KVCache` (`ember/model.py`). See Steps 4–5.
 
 ### Prefill vs decode
 The two phases of generating:
@@ -194,10 +192,10 @@ half the memory). Models are usually shipped in bfloat16; we convert to float32 
 fast bfloat16 math (Step 10).
 
 ### API, server, endpoint, OpenAI-compatible
-The **server** is a program listening for HTTP requests (`python -m engine serve`). An **endpoint** is one
+The **server** is a program listening for HTTP requests (`ember serve`). An **endpoint** is one
 URL it answers, e.g. `/v1/chat/completions`. **OpenAI-compatible** means it uses the same request/response
 format as OpenAI's API, so existing apps and libraries work with it just by changing the base URL.
-→ `engine/server.py`. See Step 7.
+→ `ember/server.py`. See Step 7.
 
 ### SSE (Server-Sent Events)
 The streaming format the API uses: the server keeps the HTTP connection open and sends one
@@ -249,7 +247,7 @@ A **profiler** measures where time goes (e.g. "94% in matmuls"). **Overhead** is
 (Python code, launching operations) rather than useful math.
 
 ### Benchmark, warm-up, noise
-A **benchmark** is a repeatable speed test (`python -m engine bench`). **Warm-up** runs are discarded
+A **benchmark** is a repeatable speed test (`ember bench`). **Warm-up** runs are discarded
 because first runs include one-time costs. Laptop timings are **noisy** (background apps, CPU frequency
 changes), so we repeat runs and take the median or the minimum.
 
@@ -265,7 +263,7 @@ and since decode is memory-bound, up to ~4× faster. The cost is a small roundin
 **int8** is a whole number from −127 to 127. To store a row of weights as int8:
 `scale = max(|row|) / 127`, then `q = round(weight / scale)`. To use it: `weight ≈ q × scale`.
 **Per-channel** means one scale per row. **Symmetric** means zero maps to zero.
-→ `quantize_rows` (`engine/quant.py`).
+→ `quantize_rows` (`ember/quant.py`).
 
 ### Group-wise quantization
 One scale per *group* of e.g. 32 weights instead of per row. More accurate, because one large weight
@@ -286,7 +284,7 @@ kept in float (what we use). **W8A8:** both int8 (what FBGEMM did, and why it fa
 ### Perplexity
 How "surprised" a model is by real text it didn't write. Lower is better. We compare it before and after a
 change: int8 moved it by only +0.08%.
-→ `python -m engine ppl`, `engine/evaluate.py`.
+→ `ember ppl`, `ember/evaluate.py`.
 
 ### Top-1 agreement, KL divergence
 Two more ways to compare a changed model against the original. **Top-1 agreement:** how often both pick
@@ -296,7 +294,7 @@ the same most-likely token. **KL divergence:** how different the full probabilit
 ### Kernel
 A small, highly optimised function that does one core operation (here, the int8 matmul), usually in
 C/C++/assembly.
-→ `engine/kernels/int8_linear.cpp`.
+→ `ember/kernels/int8_linear.cpp`.
 
 ### SIMD, AVX2, FMA, registers
 **SIMD** ("single instruction, multiple data") means one CPU instruction works on several numbers at
@@ -332,7 +330,7 @@ of the cache and compute only the rest. This is valid because of **causality**: 
 only on the tokens before it, so the shared beginning has identical K/V.
 *Analogy:* re-reading a book you already read up to chapter 5. Pick up from your bookmark instead of
 starting over.
-→ `engine/prefix_cache.py`. See Steps 18–19.
+→ `ember/prefix_cache.py`. See Steps 18–19.
 
 ### Multi-turn conversation
 A chat with several back-and-forth messages. Each turn's prompt = the whole conversation so far, so
@@ -359,7 +357,7 @@ shared part, so the other conversation's cache stays usable.
 A **request** is the user-facing idea (one question + its reply). A **Sequence** is the engine's internal
 object tracking one request: its prompt, generated tokens, KV cache, sampler, and its state
 (prefilling → decoding → finished).
-→ `engine/batch.py`.
+→ `ember/batch.py`.
 
 ### Batch, batch size
 A **batch** is the group of requests the engine processes **together in one forward pass**. The
@@ -458,7 +456,7 @@ tokens per round than plain decoding; it can only cost more *time* per round.
 ### Residual distribution
 With sampling, when the target rejects a guess d, the replacement is drawn from max(0, p − q),
 renormalized: "what the target wants more than the draft offered". Together with accepting d with
-probability min(1, p(d)/q(d)), this makes every output token follow p exactly (`engine/speculative.py`, `verify`).
+probability min(1, p(d)/q(d)), this makes every output token follow p exactly (`ember/speculative.py`, `verify`).
 
 ### Rollback
 Verification writes K/V for every guess into the target's KV cache. Rejected guesses are undone simply by
@@ -806,7 +804,7 @@ wait in an oldest-first list, and the pool takes the oldest back when it needs a
 every running request at its maximum length. *Preemption* (vLLM, not done here yet) admits more optimistically and,
 if the pool fills, pauses a request and frees its blocks to recompute later.
 
-## Ember vision (docs/VISION.md)
+## Ember vision
 
 ### Ember
 The engine's name from 2026-12-13: models that aren't in use sleep, keeping weights and conversations warm in
@@ -1109,7 +1107,7 @@ weights once (Step 78's `gemm_small`).
 Autotuning picks each kernel's tile sizes by timing them on the GPU at hand; doing it for every shape at start-up can
 take minutes. Since the best settings depend only on the GPU model (and roughly on the compiler version), they can be
 measured once per GPU and shipped with the program; a machine with that GPU starts with them, and one with another
-GPU tunes as before. vLLM ships such tables for its fused-MoE kernels. Ember: `engine/autotune_defaults.json`
+GPU tunes as before. vLLM ships such tables for its fused-MoE kernels. Ember: `ember/autotune_defaults.json`
 (Step 77).
 
 ### Async scheduling (overlapping the host and the GPU)

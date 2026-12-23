@@ -22,7 +22,7 @@ from ember.model import BLOCK_SIZE, Transformer  # noqa: E402
 from ember.tokenizer import Tokenizer  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
-TEXT = (ROOT / "data/eval.txt").read_text()
+TEXT = next(p for p in (ROOT / "data/eval.txt", ROOT / "docs/CONCEPTS.md") if p.exists()).read_text()
 
 
 def model():

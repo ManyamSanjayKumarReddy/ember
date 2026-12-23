@@ -60,7 +60,7 @@ def test_int8_close_to_float32():
     top-1 choice swings the percentage a lot (that's what happened with 12 tokens).
     """
     from tokenizers import Tokenizer
-    text = (ROOT / "docs/BUILD_LOG.md").read_text()      # any real text in the repo
+    text = (ROOT / "docs/CONCEPTS.md").read_text()      # any real text in the repo
     tokens = torch.tensor(Tokenizer.from_file(f"{MODEL}/tokenizer.json").encode(text).ids[:512])
     f32 = Transformer.load(MODEL, max_seq=600)
     a = f32.forward(tokens, f32.new_cache(), start=0, all_logits=True)

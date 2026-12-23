@@ -23,7 +23,7 @@ from ember.tokenizer import Tokenizer  # noqa: E402
 
 GGUF = ROOT / "models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf"
 HF = ROOT / "models/Qwen2.5-1.5B-Instruct"
-TEXT = (ROOT / "data/eval.txt").read_text()
+TEXT = next(p for p in (ROOT / "data/eval.txt", ROOT / "docs/CONCEPTS.md") if p.exists()).read_text()
 
 
 def available():

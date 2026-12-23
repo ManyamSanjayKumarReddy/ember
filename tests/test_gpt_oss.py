@@ -326,7 +326,7 @@ def test_harmony():
 def test_real_layers_match_hugging_face():
     if not OSS4:
         return print("  skipped: OSS4 is not set")
-    ids = Tokenizer(OSS4).encode((ROOT / "docs/VISION.md").read_text())[:400]
+    ids = Tokenizer(OSS4).encode((ROOT / "docs/CONCEPTS.md").read_text())[:400]
     ref = _hugging_face(OSS4, ids)
     gc.collect()
     ours = _all(Transformer.load(OSS4, max_seq=512, kv_cache_mb=256), ids)

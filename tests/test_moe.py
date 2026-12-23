@@ -20,7 +20,7 @@ from ember.tokenizer import Tokenizer  # noqa: E402
 
 GRANITE = Path(os.environ.get("GRANITE", ROOT / "models/granite-3.1-1b-a400m-instruct"))
 _made: list = []
-TEXT = (ROOT / "docs/VISION.md").read_text()
+TEXT = (ROOT / "docs/CONCEPTS.md").read_text()
 
 
 def _qwen(renormalise: bool) -> Path:
