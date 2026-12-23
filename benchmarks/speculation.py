@@ -4,8 +4,8 @@
 
 Greedy, at most 200 tokens per reply. tokens/s is measured while all users are being answered: from the last user's first token to the
 first user's last one (on a real server others take the place of those who finish). The API reports tokens per reply, not per
-chunk, so a chunk's share of the tokens is its share of the characters. "per chunk" = tokens per piece of the stream: 1 without
-speculation, about the tokens per round with it.
+chunk, so a chunk's share of the tokens is its share of the characters. "per chunk" = tokens per piece of the stream: on vLLM about the
+tokens per round; Ember sends every token as a piece of its own, there it stays near 1.
 """
 from __future__ import annotations
 
