@@ -236,7 +236,7 @@ Where Ember is behind: the first token when many long prompts arrive together, t
 and (by 2%) 4-bit at 128 users.
 
 **Since then (Steps 100 and 101, 2026-12-23):** 4-bit weights lie on the GPU once instead of three times (the 7B awake: 18.5 -> 9.6 GB). It costs the 1.5B with one user
-about 8%: 191 tok/s now, still ahead of vLLM's 172. The table was not measured again with it.
+5%: 191 tok/s against 202 on the same box (vLLM's 172 is from the table). The table was not measured again with it.
 
 ### gpt-oss-20b
 
