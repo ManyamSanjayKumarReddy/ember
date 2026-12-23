@@ -488,10 +488,6 @@ class Engine:
             return [[(i * 31 + j) % 1000 + 10 for j in range(n)] for i in range(min(k, self.max_batch))]
         if self.max_seq > 1100:
             jobs += [prompts(6, 125), prompts(17, 125), prompts(1, 1001)]
-            # Step 111: and a whole chunk (8,192 rows) of several prompts. The 4-bit kernels are timed per power of 2 of the rows,
-            # and one prompt ends at max_seq: 32 users who came together waited 5.6 s for the timing of a bucket nobody had met.
-            if self.prefill_chunk > self.max_seq and self.model.device.type == "cuda":
-                jobs.append(prompts(self.prefill_chunk // 1001 + 1, 1001))
         for prompts in jobs:
             seqs = [self.new_sequence(p, params) for p in prompts]
             for s in seqs:
@@ -500,6 +496,7 @@ class Engine:
                 self.step()
             for s in seqs:
                 s.drain()
+        self._warm_buckets()
         if self.drafter is not None:
             self.drafter.warmup()
         autotune_cache.save()
@@ -526,6 +523,20 @@ class Engine:
         gc.collect()
         gc.freeze()
         return time.perf_counter() - t0
+
+    @torch.inference_mode()
+    def _warm_buckets(self) -> None:
+        """Step 111: a step of several prompts in every row bucket up to a whole chunk (1,024, 2,048, 4,096, 8,192 rows). The 4-bit
+        kernels are timed once per matrix and bucket; a bucket the warm-up had not met cost the first users who came together 7-18 s.
+        Directly on the model: in the jobs above the prefix cache knows some of the prompts, and their steps are smaller than they look."""
+        m, rows = self.model, 1024
+        while m.device.type == "cuda" and rows <= self.prefill_chunk:
+            n = max(1, min(384, self.max_seq - 4))
+            shape = [n] * (rows * 3 // 4 // n)
+            if m.kv_pool().n_free < len(shape) * m.kv_pool().blocks_for(n):
+                break
+            m.forward_batch([(list(range(10, 10 + n)), m.new_cache(), 0) for _ in shape], on_device=True)
+            rows *= 2
 
     def _cleanup(self) -> None:
         ended = [s for s in self.running if s.done or s.cancelled]
