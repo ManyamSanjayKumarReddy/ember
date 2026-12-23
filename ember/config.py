@@ -22,9 +22,9 @@ SUPPORTED_ARCHITECTURES = {
     "MistralForCausalLM",
     "Qwen2ForCausalLM",
     "Qwen3ForCausalLM",
-    "Qwen3MoeForCausalLM",       # Step 103: mixture of experts (engine/moe.py)
+    "Qwen3MoeForCausalLM",       # Step 103: mixture of experts (ember/moe.py)
     "GraniteMoeForCausalLM",
-    "GptOssForCausalLM",         # Step 104: gpt-oss-20b (engine/mxfp4.py)
+    "GptOssForCausalLM",         # Step 104: gpt-oss-20b (ember/mxfp4.py)
 }
 
 

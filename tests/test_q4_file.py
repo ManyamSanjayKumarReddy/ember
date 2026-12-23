@@ -25,8 +25,8 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import engine.gpu_q4 as gq  # noqa: E402
-from engine.gpu_q4 import Q4Weight, q4_unpack  # noqa: E402
+import ember.gpu_q4 as gq  # noqa: E402
+from ember.gpu_q4 import Q4Weight, q4_unpack  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 SMOLLM = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
@@ -81,7 +81,7 @@ def test_many_rows():
 
 
 def _smollm(**kw):
-    from engine.model import Transformer
+    from ember.model import Transformer
     return Transformer.load(SMOLLM, dtype=torch.float32, kv_cache_mb=64, device=DEV, **kw)
 
 
@@ -96,8 +96,8 @@ def test_lm_head():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
     _cpu_reference_path()
-    from engine.quantize4 import calibration_ids
-    from engine.tokenizer import Tokenizer
+    from ember.quantize4 import calibration_ids
+    from ember.tokenizer import Tokenizer
     m = _smollm()
     embed = m.embed
     assert m.lm_head is m.embed                         # SmolLM2 ties them
@@ -122,7 +122,7 @@ def test_file():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
     _cpu_reference_path()
-    from engine import q4file
+    from ember import q4file
     m = _smollm().to_4bit(32, lm_head=True, method="rtn")
     with tempfile.TemporaryDirectory() as tmp:
         path = q4file.save(m, SMOLLM, Path(tmp) / "q4.safetensors")
@@ -157,7 +157,7 @@ def test_file():
 
 def test_default_path():
     """Step 71's fixes: written to ember/q4.safetensors (out of model loaders' way); the old name still reads."""
-    from engine import q4file
+    from ember import q4file
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         assert q4file.default_path(d) == d / "ember" / "q4.safetensors"

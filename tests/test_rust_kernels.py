@@ -6,7 +6,7 @@
 - through the model: W8A8 prefill gives (almost) the same next-token distribution
 - decode steps through whole Rust layers == the PyTorch path (Step 41)
 
-Skipped when engine_rs isn't built (pip install ./rust) or the CPU has no AVX-VNNI.
+Skipped when ember_rs isn't built (pip install ./rust) or the CPU has no AVX-VNNI.
 The kernels' own unit tests: cd rust && cargo test --release
 Run:  python tests/test_rust_kernels.py
 """
@@ -18,8 +18,8 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine.kernels import ops, rust, w8a8_available  # noqa: E402
-from engine.quant import SMALL_M, Int8Linear, quantize_rows, w8a8_group  # noqa: E402
+from ember.kernels import ops, rust, w8a8_available  # noqa: E402
+from ember.quant import SMALL_M, Int8Linear, quantize_rows, w8a8_group  # noqa: E402
 
 SMOL = ROOT / "models/SmolLM2-135M-Instruct"
 
@@ -82,8 +82,8 @@ def test_model_w8a8_prefill():
     """W8A8 through the whole model, both ways: PyTorch glue + Rust matmuls (Step 34) and
     whole layers in Rust (Step 35). W8A8 rounding is discontinuous (BUILD_LOG Step 35), so
     the paths can't match exactly: compare each against exact W8A16 instead."""
-    from engine.model import Transformer
-    from engine.tokenizer import Tokenizer
+    from ember.model import Transformer
+    from ember.tokenizer import Tokenizer
     text = ROOT / "data/eval.txt"
     if not SMOL.exists() or not text.exists():
         print("  (SmolLM or data/eval.txt missing: skipping the model check)")
@@ -122,8 +122,8 @@ def decode_logits(m, ids, prompt_len):
 def test_rust_decode_matches_pytorch():
     """Decode steps in whole Rust layers (Step 41) do the same math as the PyTorch path
     (W8A16 matmuls are continuous, unlike W8A8): only the summation order differs."""
-    from engine.model import Transformer
-    from engine.tokenizer import Tokenizer
+    from ember.model import Transformer
+    from ember.tokenizer import Tokenizer
     text = ROOT / "data/eval.txt"
     if not SMOL.exists() or not text.exists():
         return
@@ -158,8 +158,8 @@ def batch_vs_alone(m, ids, prompt_lens, steps):
 def test_rust_batch_decode_matches_alone():
     """Step 51: several users decoding in one Rust call == each user alone, and == the PyTorch
     batched path (exact W8A16 matmuls: only the summation order differs)."""
-    from engine.model import Transformer
-    from engine.tokenizer import Tokenizer
+    from ember.model import Transformer
+    from ember.tokenizer import Tokenizer
     text = ROOT / "data/eval.txt"
     if not SMOL.exists() or not text.exists():
         return
@@ -188,7 +188,7 @@ def test_rust_batch_decode_matches_alone():
 
 
 def test_forward_layer_rejects_bad_shapes():
-    from engine.model import Transformer
+    from ember.model import Transformer
     if not SMOL.exists():
         return
     m = Transformer.load(SMOL, quant="int8", max_seq=64, prefill="w8a8")
@@ -205,7 +205,7 @@ def test_forward_layer_rejects_bad_shapes():
 
 
 def test_fallback_without_int8():
-    from engine.model import Transformer
+    from ember.model import Transformer
     if not SMOL.exists():
         return
     m = Transformer.load(SMOL, quant="none", max_seq=128, prefill="w8a8")   # warns

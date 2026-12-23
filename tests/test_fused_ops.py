@@ -18,8 +18,8 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernels are defined
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.gpu_fused import add_rms_norm, rope_kv_write, silu_mul  # noqa: E402
-from engine.model import apply_rope, rms_norm  # noqa: E402
+from ember.gpu_fused import add_rms_norm, rope_kv_write, silu_mul  # noqa: E402
+from ember.model import apply_rope, rms_norm  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPES = [torch.float32, torch.bfloat16] if DEV == "cuda" else [torch.float32]
@@ -104,7 +104,7 @@ def test_model_fused_step():
     if not SMOLLM.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     assert m.layers[0].q_norm is None
     steps = 20 if DEV == "cuda" else 10
@@ -136,7 +136,7 @@ def test_model_fused_step():
 
 def test_sum_parts():
     """Step 101: the parts of a split product, their bias and the conversion in one kernel."""
-    from engine.gpu_fused import sum_parts
+    from ember.gpu_fused import sum_parts
     for S, M, N in ((2, 1, 64), (4, 1, 3584), (8, 3, 1536), (5, 2, 1504)):
         g = torch.Generator().manual_seed(S)
         parts, b = torch.randn(S, M, N, generator=g).to(DEV), torch.randn(N, generator=g).to(DEV)
@@ -156,7 +156,7 @@ def test_group_sums():
     if not torch.cuda.is_available():
         print("  (no GPU)")
         return
-    from engine.gpu_fused import group_sums
+    from ember.gpu_fused import group_sums
     for M, K in ((1, 1536), (128, 1536), (128, 8960), (37, 256)):
         x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
         ref = x.view(M, -1, 32).sum(-1, dtype=torch.float32)

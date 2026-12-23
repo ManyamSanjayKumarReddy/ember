@@ -1,11 +1,11 @@
-"""Step 82: Ember's Marlin-style 4-bit matmul (CUDA, engine/kernels/q4_marlin.cu).
+"""Step 82: Ember's Marlin-style 4-bit matmul (CUDA, ember/kernels/q4_marlin.cu).
 
 `shuffle(q, scale, min)` rearranges a Q4Weight's parts once into the kernel's layout (the CUDA file's header gives
 the map); `mm(x, parts, bias, cfg, split)` multiplies. Which configuration and split-K to use is chosen by timing
-(engine/gpu_q4.py, `Q4Weight._marlin_wins`).
+(ember/gpu_q4.py, `Q4Weight._marlin_wins`).
 
-Step 85: the images ship it prebuilt (`python -m engine.build_kernels`, in Dockerfile.cuda's `kernels` stage), in
-engine/kernels/prebuilt/ (or $EMBER_KERNELS_DIR), with the torch version it was built against. That file is used when
+Step 85: the images ship it prebuilt (`python -m ember.build_kernels`, in Dockerfile.cuda's `kernels` stage), in
+ember/kernels/prebuilt/ (or $EMBER_KERNELS_DIR), with the torch version it was built against. That file is used when
 the running torch is the same version; otherwise, or when there is none, the kernel is built on first use with PyTorch's
 JIT loader (nvcc and ninja needed; ~1 min, then cached in ~/.cache/torch_extensions). nvcc must match the CUDA version
 PyTorch was built for: if CUDA_HOME is not set, Ember uses /usr/local/cuda-<that version> when it exists (the score
@@ -160,7 +160,7 @@ def shuffle_q(q: torch.Tensor, rows: int = 2048, out: torch.Tensor | None = None
     if q.device.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
         w = _shuffle_torch(q, rows)
         return w if out is None else out.copy_(w)
-    from .gpu_q4 import _shuffle_kernel          # here: engine.build_kernels imports this module without Triton
+    from .gpu_q4 import _shuffle_kernel          # here: ember.build_kernels imports this module without Triton
     N, KP = q.shape
     NG = KP // 16
     if out is None:

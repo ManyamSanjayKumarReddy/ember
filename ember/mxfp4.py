@@ -8,7 +8,7 @@ for gate/up and for down: q uint8 [experts, N, K / 2] (the first weight of a pai
 An expert:  g, u = min(gate(x), 7), clamp(up(x), -7, 7);   down(g * sigmoid(1.702 g) * (u + 1))
 
 On a GPU everything about the routing stays on the device and all sizes depend only on the number of rows, so a CUDA graph
-can hold it (`plan`, then the kernels of engine/gpu_mxfp4.py). On the CPU the experts run one after another.
+can hold it (`plan`, then the kernels of ember/gpu_mxfp4.py). On the CPU the experts run one after another.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def glu(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
 
 @dataclass
 class MxExperts:
-    """All experts of one layer; what engine.moe.Moe is for float and int8 weights."""
+    """All experts of one layer; what ember.moe.Moe is for float and int8 weights."""
     router: torch.Tensor            # [experts, d]
     router_bias: torch.Tensor
     gu_q: torch.Tensor              # [experts, 2 * intermediate, d / 2]
@@ -46,7 +46,7 @@ class MxExperts:
     down_bias: torch.Tensor
     top_k: int
     limit: float
-    order: str = "file"             # of q and e; "slices": Triton's kernels, "lanes": the CUDA kernel (engine/gpu_mxfp4.py)
+    order: str = "file"             # of q and e; "slices": Triton's kernels, "lanes": the CUDA kernel (ember/gpu_mxfp4.py)
     static = True                   # no size in a step depends on which experts were chosen
 
     ARRAYS = ("router", "router_bias", "gu_q", "gu_e", "gu_bias", "down_q", "down_e", "down_bias")

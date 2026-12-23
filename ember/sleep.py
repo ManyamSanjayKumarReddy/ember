@@ -1,6 +1,6 @@
 """A model that can leave the GPU and come back at the same addresses (BUILD_LOG Step 91).
 
-Three arenas (engine/gpu_memory.py) hold everything big a model has on the device:
+Three arenas (ember/gpu_memory.py) hold everything big a model has on the device:
 - base: every plain weight and the packed 4-bit matrices, in the order the layers use them;
 - derived: the other layouts of the 4-bit matrices (tinygemm's, our CUDA kernel's), rebuilt from `base`. Since Step 100 only
   where our CUDA kernel is missing: else `base` holds its layout and there is no other;

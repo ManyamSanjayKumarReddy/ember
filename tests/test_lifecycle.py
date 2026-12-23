@@ -17,10 +17,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from fastapi.testclient import TestClient  # noqa: E402
 
-from engine.engine import Engine  # noqa: E402
-from engine.gpu_memory import GPUMemoryFull  # noqa: E402
-from engine.sampler import SamplingParams  # noqa: E402
-from engine.server import create_app  # noqa: E402
+from ember.engine import Engine  # noqa: E402
+from ember.gpu_memory import GPUMemoryFull  # noqa: E402
+from ember.sampler import SamplingParams  # noqa: E402
+from ember.server import create_app  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
@@ -111,7 +111,7 @@ def test_api():
 
 
 def test_deep_sleep_by_api_and_when_ram_is_short():
-    from engine import pool as pool_module
+    from ember import pool as pool_module
     app = create_app(_engine(), SamplingParams(temperature=0), None, ram_reserve=100)
     c, pool, url = TestClient(app), app.state.pool, "/v1/models/SmolLM2-135M-Instruct/"
     _ask(c)

@@ -22,7 +22,7 @@ from .quant import linear
 
 @dataclass
 class Expert:
-    w_gate_up: torch.Tensor         # [2 * intermediate, d]: gate rows, then up rows (any weight type of engine.quant)
+    w_gate_up: torch.Tensor         # [2 * intermediate, d]: gate rows, then up rows (any weight type of ember.quant)
     w_down: torch.Tensor            # [d, intermediate]
 
 

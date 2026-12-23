@@ -21,7 +21,7 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernels are defined
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.model import DecodeGraphs, Transformer  # noqa: E402
+from ember.model import DecodeGraphs, Transformer  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 SMOLLM = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))

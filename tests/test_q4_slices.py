@@ -1,4 +1,4 @@
-"""Step 100: the Triton kernels that read our CUDA kernel's weight order (engine/gpu_q4_slices.py).
+"""Step 100: the Triton kernels that read our CUDA kernel's weight order (ember/gpu_q4_slices.py).
 
     python tests/test_q4_slices.py          # laptop: Triton's interpreter
 """
@@ -13,9 +13,9 @@ if DEV == "cpu":
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import q4_marlin as qm  # noqa: E402
-from engine.gpu_q4 import Q4Weight, q4_unpack  # noqa: E402
-from engine.gpu_q4_slices import CONFIGS, slices_mm, slices_unpack  # noqa: E402
+from ember import q4_marlin as qm  # noqa: E402
+from ember.gpu_q4 import Q4Weight, q4_unpack  # noqa: E402
+from ember.gpu_q4_slices import CONFIGS, slices_mm, slices_unpack  # noqa: E402
 
 SHAPES = ((96, 256), (64, 576), (320, 64)) + (((2048, 1536), (1536, 8960), (17920, 1536)) if DEV == "cuda" else ())
 

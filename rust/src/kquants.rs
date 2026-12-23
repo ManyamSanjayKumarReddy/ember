@@ -7,7 +7,7 @@
 //! packed bytes only: 4.5 bits per weight for Q4_K instead of 32 for float32.
 //!
 //! The unpacking does its float operations in the same order as
-//! engine/ggml_quants.py (itself bit-identical to llama.cpp), so the two agree
+//! ember/ggml_quants.py (itself bit-identical to llama.cpp), so the two agree
 //! bit for bit; the tests check that.
 
 use rayon::prelude::*;

@@ -17,7 +17,7 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.gpu_gemv import gemv  # noqa: E402
+from ember.gpu_gemv import gemv  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPES = [torch.float32, torch.bfloat16] if DEV == "cuda" else [torch.float32]
@@ -64,7 +64,7 @@ def test_model_step():
     if not SMOLLM.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     m.attention_kernel, m.cuda_graphs, m.fused_ops = "on", "on", "on"
     c = m.new_cache()

@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.engine import cpus_allowed, detect_threads
+from ember.engine import cpus_allowed, detect_threads
 
 
 def test_quota(tmp_path):

@@ -1,4 +1,4 @@
-//! The Python module `engine_rs`: a thin layer that checks shapes, borrows the
+//! The Python module `ember_rs`: a thin layer that checks shapes, borrows the
 //! numpy arrays' memory (no copies; a torch tensor's `.numpy()` shares memory
 //! too), releases Python's global lock, and calls the plain-Rust kernels.
 
@@ -469,7 +469,7 @@ fn threads() -> usize {
 }
 
 #[pymodule]
-fn engine_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn ember_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(int8_linear, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_weight_sums, m)?)?;
     m.add_function(wrap_pyfunction!(w8a8_linear, m)?)?;

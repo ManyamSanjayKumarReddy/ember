@@ -8,9 +8,9 @@ GPU, Triton and PyTorch version, and entries {tuner name: {shape key: the chosen
 written as what it is ("BLOCK_M=16 BLOCK_N=64 BLOCK_KP=32 | warps 4 | stages 3"), not its place in the list, so a
 choice survives a list that was pruned or reordered (older files hold indices: still read).
 
-Step 77: choices made on a GPU can also ship with Ember, in `engine/autotune_defaults.json` ({GPU name: section}),
+Step 77: choices made on a GPU can also ship with Ember, in `ember/autotune_defaults.json` ({GPU name: section}),
 used for every key the user's own file doesn't have (EMBER_AUTOTUNE_DEFAULTS=0: not used). Made from a server's
-warm-up on that GPU with `python -m engine.autotune_cache export <autotune.json> [GPU name]`.
+warm-up on that GPU with `python -m ember.autotune_cache export <autotune.json> [GPU name]`.
 
     tuner = triton.autotune(configs=..., key=[...])(kernel)
     autotune_cache.attach("q4_mm/2/small/32", tuner)      # loads earlier choices for this GPU
@@ -171,4 +171,4 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "export":
         print(export(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
     else:
-        print("usage: python -m engine.autotune_cache export <autotune.json> [GPU name]")
+        print("usage: python -m ember.autotune_cache export <autotune.json> [GPU name]")

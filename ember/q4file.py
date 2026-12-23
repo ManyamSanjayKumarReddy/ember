@@ -9,8 +9,8 @@ The metadata (all strings, as safetensors wants) says how the file was made and 
 format, version, group, method, calib_tokens, lm_head ("1"/"0") and config_sha256, a hash of the model's
 config.json, so the file is never used with another model.
 
-    python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda [--lm-head]
-    python -m engine serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
+    python -m ember quantize --model models/Qwen2.5-1.5B-Instruct --device cuda [--lm-head]
+    python -m ember serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
 """
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def load(path: str | Path, model_dir: str | Path, device: torch.device | str = "
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"no 4-bit weights at {path}: make them with\n"
-                                f"    python -m engine quantize --model {model_dir} [--device cuda]")
+                                f"    python -m ember quantize --model {model_dir} [--device cuda]")
     meta = read_meta(path)
     if meta.get("format") != FORMAT or meta.get("version") != VERSION:
         raise ValueError(f"{path} is not an {FORMAT} v{VERSION} file (metadata {meta})")

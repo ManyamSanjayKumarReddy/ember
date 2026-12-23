@@ -5,5 +5,5 @@ __pycache__/
 .venv/
 data/
 rust/target/
-engine/kernels/prebuilt/
+ember/kernels/prebuilt/
 docs/trailer/

@@ -1,4 +1,4 @@
-"""Our GGUF reader (engine/gguf.py) must read exactly what llama.cpp's own reader
+"""Our GGUF reader (ember/gguf.py) must read exactly what llama.cpp's own reader
 (the `gguf` package, used here only as a reference) reads.
 
 Run:  python tests/test_gguf.py [file.gguf ...]     (default: every file in models/gguf/)
@@ -11,7 +11,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine.gguf import GGML_TYPES, GGUFFile  # noqa: E402
+from ember.gguf import GGML_TYPES, GGUFFile  # noqa: E402
 
 try:
     import gguf as ref

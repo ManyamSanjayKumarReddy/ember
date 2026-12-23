@@ -11,8 +11,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import gpu_q4  # noqa: E402
-from engine.gpu_q4 import Q4Weight, q4_matmul, q4_unpack  # noqa: E402
+from ember import gpu_q4  # noqa: E402
+from ember.gpu_q4 import Q4Weight, q4_matmul, q4_unpack  # noqa: E402
 
 SMOLLM = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
 
@@ -46,7 +46,7 @@ def test_model():
     if not SMOLLM.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
-    from engine import Engine
+    from ember import Engine
     eng = Engine(SMOLLM, dtype="bfloat16", device="cuda", quant="none", prefix_cache_mb=0)
     eng.model.to_4bit(32, method="rtn")
     torch.manual_seed(1)

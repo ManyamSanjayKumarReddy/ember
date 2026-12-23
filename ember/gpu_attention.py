@@ -4,7 +4,7 @@ A decode step has one new query per user. For each (user, KV head) one Triton *p
 user's block table, 16 positions at a time, with an online softmax (running max m, running sum l,
 running output acc), all in float32, and writes the G query heads that share this KV head.
 
-The KV pool is [blocks, layers, 16, kv_heads, head_dim] (engine/model.py BlockPool). Position p of
+The KV pool is [blocks, layers, 16, kv_heads, head_dim] (ember/model.py BlockPool). Position p of
 user b is in block tables[b, p // 16], slot p % 16.
 
 Step 68: with few rows the positions are also split over S programs per (row, KV head) (FlashDecoding): each

@@ -1,11 +1,11 @@
 [package]
-name = "engine_rs"
+name = "ember_rs"
 version = "0.1.0"
 edition = "2024"
 description = "Rust kernels for the inference engine (BUILD_LOG Stage 7)"
 
 [lib]
-name = "engine_rs"
+name = "ember_rs"
 crate-type = ["cdylib", "rlib"]   # cdylib: the Python module; rlib: so `cargo test` can link it
 
 [dependencies]

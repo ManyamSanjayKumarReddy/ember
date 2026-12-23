@@ -26,18 +26,18 @@ ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
 RUN maturin build --release --locked --out /wheels
 
 # ---------------------------------------------------------------- kernels (Step 85)
-# Ember's CUDA 4-bit kernel (engine/kernels/q4_marlin.cu), compiled here once with nvcc 12.6 (the CUDA of PyTorch
+# Ember's CUDA 4-bit kernel (ember/kernels/q4_marlin.cu), compiled here once with nvcc 12.6 (the CUDA of PyTorch
 # 2.7.1) for GPUs 8.0-9.0 (+PTX), so a container does not compile it at every start (Step 83: 4-bit start 128 s).
-# The runtime image has no nvcc; engine/q4_marlin.py loads this file when torch and the .cu match its record.
+# The runtime image has no nvcc; ember/q4_marlin.py loads this file when torch and the .cu match its record.
 FROM nvidia/cuda:12.6.3-devel-ubuntu22.04 AS kernels
 COPY --from=ghcr.io/astral-sh/uv:0.8.17 /uv /usr/local/bin/uv
 RUN uv python install 3.12 && uv venv --python 3.12 /opt/venv \
     && uv pip install --python /opt/venv/bin/python --no-cache torch==2.7.1 numpy safetensors \
        "tokenizers>=0.21,<0.22" jinja2 ninja
 ENV PATH=/opt/venv/bin:$PATH
-COPY engine /src/engine
+COPY ember /src/ember
 WORKDIR /src
-RUN python -m engine.build_kernels --out /out
+RUN python -m ember.build_kernels --out /out
 
 # ---------------------------------------------------------------- runtime
 FROM python:3.12-slim-bookworm
@@ -47,15 +47,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libgomp
     && rm -rf /var/lib/apt/lists/*
 # The CUDA build of PyTorch (the version the GPU steps were measured with); it brings Triton and the CUDA libraries.
 RUN pip install --no-cache-dir torch==2.7.1
-# tokenizers pinned: a newer release dropped Tokenizer.token_to_id, which engine/tokenizer.py uses (Step 69).
+# tokenizers pinned: a newer release dropped Tokenizer.token_to_id, which ember/tokenizer.py uses (Step 69).
 RUN pip install --no-cache-dir numpy safetensors "tokenizers>=0.21,<0.22" jinja2 fastapi uvicorn ninja
 COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
 
 RUN useradd --create-home ember
 WORKDIR /app
-COPY engine /app/engine
-COPY --from=kernels /out /app/engine/kernels/prebuilt
+COPY ember /app/ember
+COPY --from=kernels /out /app/ember/kernels/prebuilt
 COPY tests /app/tests
 # quantize calibrates on the repo's own docs (Step 62), so 4-bit weights made here match the measured ones.
 COPY docs/CONCEPTS.md docs/BUILD_LOG.md /app/docs/
@@ -63,5 +63,5 @@ USER ember
 # Defaults for every command (flags still win), so `serve --model …` replacing CMD keeps them (Step 69).
 ENV PYTHONUNBUFFERED=1 EMBER_HOST=0.0.0.0 EMBER_DEVICE=cuda EMBER_DTYPE=bfloat16
 EXPOSE 8000
-ENTRYPOINT ["python", "-m", "engine"]
+ENTRYPOINT ["python", "-m", "ember"]
 CMD ["serve", "--port", "8000"]

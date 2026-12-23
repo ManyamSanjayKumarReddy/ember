@@ -1,6 +1,6 @@
 """Repetition penalty in one kernel (BUILD_LOG Step 86c).
 
-engine/batch_sampler.py's torch version (`torch.where(hit, torch.where(x > 0, x / p, x * p), x)`, after gathering
+ember/batch_sampler.py's torch version (`torch.where(hit, torch.where(x > 0, x / p, x * p), x)`, after gathering
 the sequences' rows of the seen-token mask) made ~6 full passes over the step's [B, V] float32 logits: ~4 ms per step
 at 128 users on the L4, a sixth of the whole step. Here each logit and its seen flag are read once and the result
 written once, with the same arithmetic (IEEE division, as torch's), so results are bit-identical

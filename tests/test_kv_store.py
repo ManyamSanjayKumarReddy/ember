@@ -13,11 +13,11 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.config import ModelConfig  # noqa: E402,F401
-from engine.engine import Engine  # noqa: E402
-from engine.kv_store import KVStore  # noqa: E402
-from engine.model import BLOCK_SIZE, BlockPool, KVCache  # noqa: E402
-from engine.sampler import SamplingParams  # noqa: E402
+from ember.config import ModelConfig  # noqa: E402,F401
+from ember.engine import Engine  # noqa: E402
+from ember.kv_store import KVStore  # noqa: E402
+from ember.model import BLOCK_SIZE, BlockPool, KVCache  # noqa: E402
+from ember.sampler import SamplingParams  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
@@ -39,7 +39,7 @@ def test_random_conversations_keep_their_bytes():
     """Thousands of saves and restores between a small pool and a small store, with shared starts, partly filled last
     blocks and sleeps: whatever is reused must hold exactly what was written for those tokens."""
     rng = random.Random(0)
-    from engine.prefix_cache import PrefixCache
+    from ember.prefix_cache import PrefixCache
 
     class Model:
         def __init__(self):

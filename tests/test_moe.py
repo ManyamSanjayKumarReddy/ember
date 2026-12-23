@@ -13,10 +13,10 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine.engine import Engine  # noqa: E402
-from engine.model import Transformer  # noqa: E402
-from engine.sampler import SamplingParams  # noqa: E402
-from engine.tokenizer import Tokenizer  # noqa: E402
+from ember.engine import Engine  # noqa: E402
+from ember.model import Transformer  # noqa: E402
+from ember.sampler import SamplingParams  # noqa: E402
+from ember.tokenizer import Tokenizer  # noqa: E402
 
 GRANITE = Path(os.environ.get("GRANITE", ROOT / "models/granite-3.1-1b-a400m-instruct"))
 _made: list = []

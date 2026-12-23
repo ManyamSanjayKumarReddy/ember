@@ -1,4 +1,4 @@
-"""Step 78: the thin matmul for 2-16 rows (engine/gpu_gemv.py: gemm_small) vs float64, and in the model: decode steps
+"""Step 78: the thin matmul for 2-16 rows (ember/gpu_gemv.py: gemm_small) vs float64, and in the model: decode steps
 of 3 and 5 users (recorded sizes 4 and 8) with it on vs off (cuBLAS).
 
 Bars: float32 <= 1e-5 relative; 16-bit <= 1.5x cuBLAS's error (+ a small floor); the model in float32: same tokens,
@@ -17,7 +17,7 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.gpu_gemv import gemm_small  # noqa: E402
+from ember.gpu_gemv import gemm_small  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPES = [torch.float32, torch.bfloat16] if DEV == "cuda" else [torch.float32, torch.float16]
@@ -54,7 +54,7 @@ def test_model():
     if not SMOLLM.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     ref = Transformer.load(SMOLLM, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     m.attention_kernel = m.cuda_graphs = m.fused_ops = "on"

@@ -1,6 +1,6 @@
 """OpenAI-compatible HTTP server.
 
-    python -m engine serve [--model DIR] [--port 8000]
+    python -m ember serve [--model DIR] [--port 8000]
 
 Then use any OpenAI client with base_url="http://127.0.0.1:8000/v1".
 """
@@ -76,7 +76,7 @@ class Scheduler:
         self.pool = pool                            # Step 94: one or more models
         self.queue: queue.Queue = queue.Queue()     # GenRequests, and functions to run in between (`do`)
         self.pending: list[tuple[GenRequest, Any]] = []   # this step's chunks
-        threading.Thread(target=self._worker, daemon=True, name="engine-worker").start()
+        threading.Thread(target=self._worker, daemon=True, name="ember-worker").start()
 
     def do(self, fn) -> asyncio.Future:
         """Run fn() on the worker thread between two steps; await the result."""

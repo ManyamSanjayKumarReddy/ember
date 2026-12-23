@@ -8,8 +8,8 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.batch_sampler import SeenTokens, _penalized, distributions, sample  # noqa: E402
-from engine.sampler import Sampler, SamplingParams  # noqa: E402
+from ember.batch_sampler import SeenTokens, _penalized, distributions, sample  # noqa: E402
+from ember.sampler import Sampler, SamplingParams  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 V = 5000
@@ -100,7 +100,7 @@ def test_engine_matches_per_sequence_sampler():
     """The engine, sampling a step's sequences together (penalty 1.3, greedy, plus one seeded sampled request), gives
     the same tokens as the model + the per-sequence Sampler one request at a time."""
     import os
-    from engine import Engine
+    from ember import Engine
     model = Path(os.environ.get("SMOLLM", Path(__file__).resolve().parents[1] / "models/SmolLM2-135M-Instruct"))
     if not model.exists():
         print("  (skipped: no SmolLM2-135M)")
@@ -136,7 +136,7 @@ def test_penalty_kernel_exact():
     if DEV != "cuda":
         print("  (no GPU: the Triton penalty is not used on the CPU)")
         return
-    import engine.batch_sampler as bs
+    import ember.batch_sampler as bs
     g = torch.Generator(device="cuda").manual_seed(3)
     Vr, B, slots_n = 151936, 37, 64
     mask = torch.rand(slots_n, Vr, device="cuda", generator=g) < 0.003
@@ -160,7 +160,7 @@ def test_fused_greedy_same_tokens():
     if DEV != "cuda":
         print("  (no GPU: the fused greedy kernel is not used on the CPU)")
         return
-    from engine.gpu_penalty import greedy, penalize
+    from ember.gpu_penalty import greedy, penalize
     g = torch.Generator(device="cuda").manual_seed(5)
     Vr, B = 151936, 128
     buf = (torch.randn(160, Vr, device="cuda", generator=g) * 3).to(torch.bfloat16)

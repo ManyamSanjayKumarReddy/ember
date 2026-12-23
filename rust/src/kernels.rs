@@ -4,7 +4,7 @@
 //! out[m, n] = scale[n] * sum_k x[m, k] * q[n, k]
 //! ```
 //!
-//! Same math as `engine/kernels/int8_linear.cpp`. The difference is how the
+//! Same math as `ember/kernels/int8_linear.cpp`. The difference is how the
 //! work is shared between threads: the output rows are cut into small chunks
 //! and handed out by rayon's work-stealing pool, so the fast P-cores take more
 //! chunks than the slow E-cores instead of everyone waiting for the slowest.

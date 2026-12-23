@@ -87,7 +87,7 @@ def _penalized(logits: torch.Tensor, pen: torch.Tensor | None, seen: torch.Tenso
 
 
 def _penalized_gpu(logits, pen, seen, seen_rows):
-    """Step 86c: the same arithmetic as the torch version in one Triton kernel (engine/gpu_penalty.py)."""
+    """Step 86c: the same arithmetic as the torch version in one Triton kernel (ember/gpu_penalty.py)."""
     from .gpu_penalty import penalize
     return penalize(logits, pen, seen, seen_rows)
 

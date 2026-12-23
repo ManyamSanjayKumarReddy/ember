@@ -1,6 +1,6 @@
 """Speculative decoding (BUILD_LOG Stage 6; for several users and on a GPU since Step 107).
 
-A cheap *drafter* (engine/drafters.py) guesses k tokens; the target model checks all of them in one
+A cheap *drafter* (ember/drafters.py) guesses k tokens; the target model checks all of them in one
 forward pass; we keep the longest correct run plus one token of the target's own. This file holds the
 pieces that need neither a model nor the engine:
 

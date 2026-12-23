@@ -16,10 +16,10 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine import q4_marlin  # noqa: E402
-from engine.engine import Engine  # noqa: E402
-from engine.gpu_memory import Arena  # noqa: E402
-from engine.sampler import SamplingParams  # noqa: E402
+from ember import q4_marlin  # noqa: E402
+from ember.engine import Engine  # noqa: E402
+from ember.gpu_memory import Arena  # noqa: E402
+from ember.sampler import SamplingParams  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
@@ -116,8 +116,8 @@ def test_q4_layouts_rebuilt():
     if DEV != "cuda" or not PATH.exists():
         print("  skipped: needs a GPU")
         return
-    from engine import gpu_q4
-    from engine.model import Transformer
+    from ember import gpu_q4
+    from ember.model import Transformer
     m = Transformer.load(PATH, dtype=torch.bfloat16, device="cuda", kv_cache_mb=64)
     m.to_4bit(method="rtn")
     m.make_sleepable()
@@ -142,7 +142,7 @@ def test_deep_sleep():
     """Weights and conversations go through files; every kind of weight; then a failing disk."""
     if not PATH.exists():
         return
-    from engine import host_memory
+    from ember import host_memory
     kinds = [(PATH, "none")]
     if DEV == "cpu":
         gguf = ROOT / "models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf"
@@ -230,9 +230,9 @@ def test_exact_pinned_ram():
         print("  skipped: needs a GPU")
         return
     import gc
-    from engine import sleep
-    from engine.gpu_memory import pinned
-    from engine.host_memory import free_ram_mb
+    from ember import sleep
+    from ember.gpu_memory import pinned
+    from ember.host_memory import free_ram_mb
     n, before = 1100 * 2**20, free_ram_mb()                    # PyTorch would take 2 GB
     t = pinned(n)
     t.fill_(7)

@@ -56,7 +56,7 @@ impl Pool {
         });
         let workers = (0..threads.saturating_sub(1)).map(|i| {
             let sh = shared.clone();
-            std::thread::Builder::new().name(format!("engine-spin-{i}")).spawn(move || worker(&sh))
+            std::thread::Builder::new().name(format!("ember-spin-{i}")).spawn(move || worker(&sh))
                 .expect("failed to start spin worker")
         }).collect();
         Pool { shared, workers, busy: Mutex::new(()) }

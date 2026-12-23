@@ -44,7 +44,7 @@ def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 class Int8Linear:
     """W8A16: int8 weights, float32 activations, using our C++ kernel
-    (engine/kernels/int8_linear.cpp). Only the weights are rounded, which costs
+    (ember/kernels/int8_linear.cpp). Only the weights are rounded, which costs
     ~0.05% perplexity (BUILD_LOG Step 13), unlike W8A8 (FBGEMM), which failed."""
 
     def __init__(self, w: torch.Tensor | None = None, *, q=None, scale=None):

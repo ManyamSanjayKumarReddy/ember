@@ -2,7 +2,7 @@
 
 ops():  C++ (W8A16, decode), compiled on first use. The first call takes ~30-60 s
         (it runs the C++ compiler); after that it is cached in ~/.cache/torch_extensions.
-rust(): the Rust module `engine_rs` (Stage 7: W8A8 AVX-VNNI prefill), built with
+rust(): the Rust module `ember_rs` (Stage 7: W8A8 AVX-VNNI prefill), built with
         `pip install ./rust`. Optional: None if it isn't installed.
 """
 
@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 def ops():
     from torch.utils.cpp_extension import load
     return load(
-        name="engine_int8_linear",
+        name="ember_int8_linear",
         sources=[str(HERE / "int8_linear.cpp")],
         # -march=native: use every instruction this CPU has (AVX2, FMA, ...).
         # -fopenmp: at::parallel_for spreads work over threads with OpenMP.
@@ -31,11 +31,11 @@ def ops():
 @functools.cache
 def mxfp4():
     """C++ for gpt-oss's 4-bit weights on the CPU (Step 104), compiled on first use like ops(). None where it cannot be
-    compiled (a GPU box without ninja): engine/mxfp4.py then unpacks in PyTorch, slowly."""
+    compiled (a GPU box without ninja): ember/mxfp4.py then unpacks in PyTorch, slowly."""
     import sys
     from torch.utils.cpp_extension import load
     try:
-        return load(name="engine_mxfp4", sources=[str(HERE / "mxfp4.cpp")],
+        return load(name="ember_mxfp4", sources=[str(HERE / "mxfp4.cpp")],
                     extra_cflags=["-O3", "-march=native", "-fopenmp"], extra_ldflags=["-fopenmp"], verbose=False)
     except RuntimeError as e:
         print(f"warning: no C++ kernel for MXFP4 weights ({e}); using slow PyTorch", file=sys.stderr)
@@ -45,13 +45,13 @@ def mxfp4():
 @functools.cache
 def rust():
     try:
-        import engine_rs
+        import ember_rs
     except ImportError:
         return None
     # One worker per physical core: the second hyperthread of a P-core adds nothing to these
     # kernels and slowed 4-bit decode down (BUILD_LOG Step 40b: 12 threads 62 ms, 10 threads 54 ms).
-    engine_rs.set_threads(physical_cores())
-    return engine_rs
+    ember_rs.set_threads(physical_cores())
+    return ember_rs
 
 
 def physical_cores() -> int:

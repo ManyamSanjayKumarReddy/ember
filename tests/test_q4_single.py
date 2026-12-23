@@ -11,7 +11,7 @@ import torch
 os.environ.setdefault("EMBER_AUTOTUNE", "0")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import gpu_q4, q4_marlin  # noqa: E402
+from ember import gpu_q4, q4_marlin  # noqa: E402
 
 SMOLLM = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
 
@@ -49,7 +49,7 @@ def test_every_kernel():
 def test_model():
     """The same replies as with all layouts, as far as bf16 lets two kernels agree: same first tokens, and the logits as close to
     float32's as before."""
-    from engine import Engine
+    from ember import Engine
     out, logits = {}, {}
     for mode in ("before", "one", "float32"):
         e = Engine(SMOLLM, dtype="float32" if mode == "float32" else "bfloat16", device="cuda", quant="none", prefix_cache_mb=0)

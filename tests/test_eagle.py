@@ -18,7 +18,7 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import Engine, SamplingParams  # noqa: E402
+from ember import Engine, SamplingParams  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 HEAD, DEVICE = os.environ.get("HEAD"), os.environ.get("DEVICE", "cpu")
@@ -133,7 +133,7 @@ class Reference:
         x = m.embed[torch.tensor(history[:-1], device=DEVICE)].to(m.dtype)
         T = len(history) - 1
         cos, sin = m.rope_cos[:T], m.rope_sin[:T]
-        from engine.model import rms_norm
+        from ember.model import rms_norm
         for i, L in enumerate(layers):
             if i in self.at:
                 parts.append(x)
@@ -212,7 +212,7 @@ def main():
 
 
 def one(parallel):
-    from engine.model import Transformer
+    from ember.model import Transformer
     probe = json.loads((Path(MODEL) / "config.json").read_text())
     head = HEAD or random_head(probe["hidden_size"], probe["vocab_size"], parallel=parallel)
     eng = Engine(MODEL, quant="none", dtype=DTYPE, device=DEVICE, max_seq=2048, prefix_cache_mb=64, kv_cache_mb=512, draft=head)

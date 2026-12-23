@@ -41,13 +41,13 @@ python -c "from huggingface_hub import snapshot_download as d; \
   d('Qwen/Qwen2.5-0.5B-Instruct', allow_patterns=['*.json','*.safetensors','*.txt'], \
     local_dir='models/Qwen2.5-0.5B-Instruct')"
 
-python -m engine chat --stats                     # chat in the terminal
-python -m engine run "Why is the sky blue?"       # one-shot
-python -m engine serve                            # API at http://127.0.0.1:8000/v1
+python -m ember chat --stats                     # chat in the terminal
+python -m ember run "Why is the sky blue?"       # one-shot
+python -m ember serve                            # API at http://127.0.0.1:8000/v1
 python tests/test_correctness.py                  # check against Hugging Face
 ```
 
-Use `--model models/<dir>` to pick a model (or set `ENGINE_MODEL`), `--quant int8` for
+Use `--model models/<dir>` to pick a model (or set `EMBER_MODEL`), `--quant int8` for
 1-byte weights (about ¼ of the RAM, 2–3× faster generation, ~0.1% accuracy cost),
 `--temperature 0` for deterministic output, and `--help` on any command for all options.
 The int8 kernel is C++, compiled automatically on first use (~15 s; needs `g++` and `ninja`).
@@ -55,7 +55,7 @@ The int8 kernel is C++, compiled automatically on first use (~15 s; needs `g++` 
 **Rust kernels** (Stage 7; optional, but 2–2.6× faster prompt processing for int8 models; needs
 [Rust](https://rustup.rs), and a CPU with AVX-VNNI for the fast path):
 ```bash
-pip install ./rust                        # builds the engine_rs module (maturin, ~1 min)
+pip install ./rust                        # builds the ember_rs module (maturin, ~1 min)
 python tests/test_rust_kernels.py         # checks them against the reference math
 cd rust && cargo test --release           # the kernels' own unit tests
 ```
@@ -66,8 +66,8 @@ automatically (`--prefill auto`); `--prefill w8a16` gives the exact (slower) pat
 runs the model with our own kernels and CUDA graphs. Pass `--dtype bfloat16`: the default is float32, which is much
 slower and never uses the 4-bit CUDA kernel. 4-bit weights (Steps 61–66) are made once and saved next to the model:
 ```bash
-python -m engine quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember/q4.safetensors there
-python -m engine serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
+python -m ember quantize --model models/Qwen2.5-1.5B-Instruct --device cuda    # ~1 min: writes ember/q4.safetensors there
+python -m ember serve --model models/Qwen2.5-1.5B-Instruct --device cuda --dtype bfloat16 --quant q4
 ```
 Our fastest 4-bit kernel is CUDA C++. Without Docker it is compiled on the first start, which needs CUDA **12.6**'s `nvcc`
 and g++ 13 (`gpu/ibox_setup.sh` installs both); without them Ember says `[ember q4 kernel] unavailable` and uses its
@@ -81,7 +81,7 @@ next to it.
 ```bash
 python -c "from huggingface_hub import hf_hub_download as d; \
   d('Qwen/Qwen2.5-1.5B-Instruct-GGUF', 'qwen2.5-1.5b-instruct-q4_k_m.gguf', local_dir='models/gguf')"
-python -m engine chat --model models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf --stats
+python -m ember chat --model models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf --stats
 ```
 The weights stay packed in their 4/6-bit formats (Q4_K, Q6_K, Q8_0 run on Rust kernels; other formats are
 converted to int8), memory-mapped from the file. Supported: Qwen2/2.5, Qwen3 and Llama-architecture files with
@@ -156,7 +156,7 @@ There is no access control: anyone who can reach the port can use these.
 Repeat `--model`; options after a comma count for that model alone. A request picks one in its `model` field.
 
 ```bash
-python -m engine serve --device cuda --dtype bfloat16 \
+python -m ember serve --device cuda --dtype bfloat16 \
   --model models/Qwen2.5-1.5B-Instruct,name=big,quant=q4 --model models/Qwen2.5-0.5B-Instruct,name=small,max-batch=32
 ```
 
@@ -167,17 +167,17 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 
 | File | What it teaches |
 |---|---|
-| `engine/config.py` | Reading a model's architecture from `config.json` |
-| `engine/model.py` | **The transformer**: RMSNorm, RoPE, grouped-query attention, KV cache, SwiGLU MLP |
-| `engine/tokenizer.py` | Chat templates (Jinja) and streaming UTF-8-safe detokenization |
-| `engine/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
-| `engine/engine.py` | **Continuous batching** scheduler: `step()` advances all requests in one forward pass |
-| `engine/batch.py` | One request's state machine: prefill → decode → finished; sampling, stop strings, streaming |
-| `engine/prefix_cache.py` | **Prefix caching**: reuse KV caches across chat turns and requests |
-| `engine/speculative.py` | **Speculative decoding**: lossless accept/reject rule, n-gram drafter, adaptive k |
-| `engine/server.py` | OpenAI-compatible API, batching worker loop, SSE streaming, cancellation |
-| `engine/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
-| `engine/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
+| `ember/config.py` | Reading a model's architecture from `config.json` |
+| `ember/model.py` | **The transformer**: RMSNorm, RoPE, grouped-query attention, KV cache, SwiGLU MLP |
+| `ember/tokenizer.py` | Chat templates (Jinja) and streaming UTF-8-safe detokenization |
+| `ember/sampler.py` | Temperature, top-k, top-p, min-p, repetition penalty |
+| `ember/engine.py` | **Continuous batching** scheduler: `step()` advances all requests in one forward pass |
+| `ember/batch.py` | One request's state machine: prefill → decode → finished; sampling, stop strings, streaming |
+| `ember/prefix_cache.py` | **Prefix caching**: reuse KV caches across chat turns and requests |
+| `ember/speculative.py` | **Speculative decoding**: lossless accept/reject rule, n-gram drafter, adaptive k |
+| `ember/server.py` | OpenAI-compatible API, batching worker loop, SSE streaming, cancellation |
+| `ember/quant.py` | Int8 weight quantization (W8A16), fusing matmuls |
+| `ember/kernels/int8_linear.cpp` | **Hand-written AVX2 C++ kernel** for int8 × float32 matmul |
 | `rust/src/kernels.rs` | The same decode kernel in **Rust**: `std::arch` intrinsics, rayon work stealing |
 | `rust/src/w8a8.rs` | **W8A8 prefill kernel**: int8 × int8 with AVX-VNNI, 5×2 register tiles, group scales |
 | `rust/src/spin.rs` | **Spinning worker pool** for decode: idle workers busy-wait so the CPU keeps its clock up |
@@ -185,23 +185,23 @@ If they don't all fit, the one unused for longest makes room; two busy ones take
 | `rust/src/kquants.rs` | **4-bit kernels**: llama.cpp's Q4_K/Q6_K/Q8_0 unpacked on the fly, integer dot products (W4A8) |
 | `rust/src/x8.rs` | **Q4_K repacked at load, 8 rows interleaved**: one lane per output row, 2.3× faster prompt matmuls |
 | `rust/src/python.rs` | PyO3 bindings: numpy arrays in and out without copying |
-| `engine/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data, models split across files |
-| `engine/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
-| `engine/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
-| `engine/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
-| `engine/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
-| `engine/moe.py` | **Mixture of experts** (Stage 11): routing, tokens grouped by expert; float and int8 |
-| `engine/mxfp4.py`, `gpu_mxfp4.py` | gpt-oss's 4-bit floating-point experts: C++ on the CPU, CUDA (`kernels/mxfp4_mm.cu`, Step 106) or Triton on the GPU, where the routing never waits for the CPU |
-| `engine/gpu_memory.py`, `engine/sleep.py` | **Sleep and wake** (Stage 10): GPU memory exchanged behind addresses that stay, so recorded CUDA graphs survive; weights copied back in layer order |
-| `engine/kv_store.py` | Conversations in RAM: blocks saved when they leave the GPU, brought back per conversation |
-| `engine/host_memory.py` | How much RAM is left; the unnamed file a model sleeps in without it |
-| `engine/lifecycle.py`, `engine/pool.py` | One model's states (active, asleep, deep sleep, unloaded); **several models on one GPU**: who leaves, turns, fair shares |
-| `engine/metrics.py` | Prometheus `/metrics` |
-| `engine/quantize4.py`, `engine/q4file.py` | Choosing the 4-bit values (calibrated weighted search, GPTQ); the `ember-q4.safetensors` file |
-| `engine/evaluate.py` | Perplexity: measuring accuracy on real text |
-| `engine/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
-| `engine/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |
-| `engine/__main__.py` | The CLI |
+| `ember/gguf.py` | **Reading GGUF files** from scratch: header, metadata, tensor table, memory-mapped data, models split across files |
+| `ember/ggml_quants.py` | llama.cpp's block formats unpacked in numpy (bit-identical to llama.cpp) |
+| `ember/gguf_model.py` | GGUF → our engine: config, tensor names, Llama row reordering |
+| `ember/gpu_attention.py`, `gpu_fused.py`, `gpu_gemv.py` | **GPU kernels in Triton** (Stage 9): paged decode attention for all users, fused norms/RoPE/SwiGLU, matrix-vector product |
+| `ember/gpu_q4.py` | **4-bit GPU weights**: matrix-vector kernel (1 user), tensor-core matmul (several users), unpack + cuBLAS (prompts) |
+| `ember/moe.py` | **Mixture of experts** (Stage 11): routing, tokens grouped by expert; float and int8 |
+| `ember/mxfp4.py`, `gpu_mxfp4.py` | gpt-oss's 4-bit floating-point experts: C++ on the CPU, CUDA (`kernels/mxfp4_mm.cu`, Step 106) or Triton on the GPU, where the routing never waits for the CPU |
+| `ember/gpu_memory.py`, `ember/sleep.py` | **Sleep and wake** (Stage 10): GPU memory exchanged behind addresses that stay, so recorded CUDA graphs survive; weights copied back in layer order |
+| `ember/kv_store.py` | Conversations in RAM: blocks saved when they leave the GPU, brought back per conversation |
+| `ember/host_memory.py` | How much RAM is left; the unnamed file a model sleeps in without it |
+| `ember/lifecycle.py`, `ember/pool.py` | One model's states (active, asleep, deep sleep, unloaded); **several models on one GPU**: who leaves, turns, fair shares |
+| `ember/metrics.py` | Prometheus `/metrics` |
+| `ember/quantize4.py`, `ember/q4file.py` | Choosing the 4-bit values (calibrated weighted search, GPTQ); the `ember-q4.safetensors` file |
+| `ember/evaluate.py` | Perplexity: measuring accuracy on real text |
+| `ember/bench.py` | Measuring prefill/decode speed and effective memory bandwidth |
+| `ember/sysinfo.py` | Warns when benchmark conditions are bad (battery, busy, hot CPU) |
+| `ember/__main__.py` | The CLI |
 | `tests/test_correctness.py` | Comparing against the reference implementation (and int8 vs float32) |
 | `tests/test_prefix_cache.py` | Prefix cache: identical output, branching, cancellation, eviction |
 | `tests/test_batching.py` | Batched vs one-at-a-time give identical text; slots; cancellation |
@@ -299,8 +299,8 @@ however long the conversation gets. Without the cache it grew to 16.6 s by turn 
 **Several users at once** (continuous batching, Qwen2.5-1.5B int8): 8 simultaneous streams get
 32 tok/s in total (3.1× one stream). 4 requests arriving together all finish in 13.7 s instead of 28.5 s,
 and the last user's first word arrives after 3.2 s instead of 22.3 s (BUILD_LOG Step 24).
-`python -m engine bench --quant int8 --batch 1,2,4,8` measures your machine.
-Measure your own machine with `python -m engine bench --quant none,int8`.
+`python -m ember bench --quant int8 --batch 1,2,4,8` measures your machine.
+Measure your own machine with `python -m ember bench --quant none,int8`.
 
 **Speculative decoding** (Qwen2.5-1.5B int8, one user, greedy, decode tok/s; BUILD_LOG Steps 25–30).
 The output is identical to plain decoding, just faster when the text is predictable:
@@ -312,7 +312,7 @@ The output is identical to plain decoding, just faster when the text is predicta
 | `--draft models/Qwen2.5-0.5B-Instruct` (k=4) | 10.3 | **14.4 (1.3×)** | 13.9 (1.3×) |
 
 ```bash
-python -m engine chat --quant int8 --model models/Qwen2.5-1.5B-Instruct --draft ngram --spec-k 8 --stats
+python -m ember chat --quant int8 --model models/Qwen2.5-1.5B-Instruct --draft ngram --spec-k 8 --stats
 ```
 `--draft ngram` copies text the conversation already contains: free, no extra memory, and it adapts so it
 never slows chat down. A draft model must share the target's tokenizer. Speculation is used when one
@@ -325,7 +325,7 @@ each whole layer runs in one Rust thread pool across all 10 cores:
 | | 256-token prompt | 1024-token prompt | perplexity |
 |---|---|---|---|
 | `--prefill w8a16` (exact; C++ + MKL) | 4.6 s | 18.7 s | 11.76 |
-| `--prefill auto` (default with `engine_rs`) | **1.75 s (2.6×)** | **8.0 s (2.3×)** | 11.82 (+0.5%) |
+| `--prefill auto` (default with `ember_rs`) | **1.75 s (2.6×)** | **8.0 s (2.3×)** | 11.82 (+0.5%) |
 
 Generation speed is unchanged: it's limited by RAM bandwidth, not arithmetic.
 

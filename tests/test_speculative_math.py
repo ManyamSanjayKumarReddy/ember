@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.speculative import (Acceptance, NgramText, RoundCosts, accept, expected_tokens,  # noqa: E402
+from ember.speculative import (Acceptance, NgramText, RoundCosts, accept, expected_tokens,  # noqa: E402
                                 ngram_propose, plan_guesses, verify)
 
 N = 100_000

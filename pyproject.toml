@@ -13,5 +13,8 @@ dependencies = [
     "ninja",  # builds the C++ kernel on first use
 ]
 
+[project.scripts]
+ember = "ember.__main__:main"
+
 [project.optional-dependencies]
 dev = ["transformers", "huggingface_hub", "openai", "pytest"]

@@ -18,9 +18,9 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import Engine, SamplingParams  # noqa: E402
-from engine.drafters import NgramDrafter  # noqa: E402
-from engine.speculative import RoundCosts  # noqa: E402
+from ember import Engine, SamplingParams  # noqa: E402
+from ember.drafters import NgramDrafter  # noqa: E402
+from ember.speculative import RoundCosts  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 DRAFT = os.environ.get("DRAFT", MODEL)      # a model is a perfect draft for itself

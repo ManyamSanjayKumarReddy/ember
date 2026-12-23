@@ -17,9 +17,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import Engine, SamplingParams  # noqa: E402
-from engine.model import BLOCK_SIZE, Transformer  # noqa: E402
-from engine.tokenizer import Tokenizer  # noqa: E402
+from ember import Engine, SamplingParams  # noqa: E402
+from ember.model import BLOCK_SIZE, Transformer  # noqa: E402
+from ember.tokenizer import Tokenizer  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 TEXT = (ROOT / "data/eval.txt").read_text()

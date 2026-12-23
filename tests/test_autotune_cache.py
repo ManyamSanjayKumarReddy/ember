@@ -1,4 +1,4 @@
-"""Step 71's fixes: autotuning choices survive a restart (engine/autotune_cache.py). No GPU needed.
+"""Step 71's fixes: autotuning choices survive a restart (ember/autotune_cache.py). No GPU needed.
 
     python tests/test_autotune_cache.py
 """
@@ -8,12 +8,12 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine import autotune_cache as ac  # noqa: E402
+from ember import autotune_cache as ac  # noqa: E402
 
 
 import triton  # noqa: E402
 
-# On a real GPU the shipped choices for it (engine/autotune_defaults.json) would fill these tests' tables: pretend to
+# On a real GPU the shipped choices for it (ember/autotune_defaults.json) would fill these tests' tables: pretend to
 # be a GPU without any (test_defaults makes its own).
 ac._gpu = lambda: "fake GPU"
 ac._defaults = None

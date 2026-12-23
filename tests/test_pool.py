@@ -18,12 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from fastapi.testclient import TestClient  # noqa: E402
 
-from engine import gpu_memory  # noqa: E402
-from engine.engine import Engine  # noqa: E402
-from engine.lifecycle import ModelHost  # noqa: E402
-from engine.pool import ModelPool  # noqa: E402
-from engine.sampler import SamplingParams  # noqa: E402
-from engine.server import create_app  # noqa: E402
+from ember import gpu_memory  # noqa: E402
+from ember.engine import Engine  # noqa: E402
+from ember.lifecycle import ModelHost  # noqa: E402
+from ember.pool import ModelPool  # noqa: E402
+from ember.sampler import SamplingParams  # noqa: E402
+from ember.server import create_app  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))

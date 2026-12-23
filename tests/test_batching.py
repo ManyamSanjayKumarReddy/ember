@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import Engine, SamplingParams  # noqa: E402
+from ember import Engine, SamplingParams  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 QUESTIONS = ["What is the capital of France?", "Write a haiku about rain.",

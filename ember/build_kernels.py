@@ -1,9 +1,9 @@
 """Step 85: build Ember's CUDA kernel ahead of time, for the images (no GPU needed).
 
-    python -m engine.build_kernels [--out DIR] [--archs "8.0;8.6;8.9;9.0+PTX"]
+    python -m ember.build_kernels [--out DIR] [--archs "8.0;8.6;8.9;9.0+PTX"]
 
-Writes DIR/ember_q4_marlin.so (default engine/kernels/prebuilt/) and ember_q4_marlin.json with the torch and CUDA
-versions and the .cu's hash; engine/q4_marlin.py loads it only under that same torch and source.
+Writes DIR/ember_q4_marlin.so (default ember/kernels/prebuilt/) and ember_q4_marlin.json with the torch and CUDA
+versions and the .cu's hash; ember/q4_marlin.py loads it only under that same torch and source.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from engine import q4_marlin
+from ember import q4_marlin
 
 
 def main():

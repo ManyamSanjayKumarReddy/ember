@@ -10,7 +10,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import Engine, SamplingParams  # noqa: E402
+from ember import Engine, SamplingParams  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 GREEDY = SamplingParams(temperature=0, max_tokens=40)
@@ -170,7 +170,7 @@ def test_running_requests_share_blocks():
 def test_admission_waits_for_shared_prefix():
     """Step 80e: requests arriving together that share a long start. The second waits while the first prefills it,
     then reuses it; an unrelated request is not held up. Texts are unchanged."""
-    import engine.engine as ee
+    import ember.engine as ee
     eng = Engine(MODEL, prefix_cache_mb=256, prefill_chunk=128)
     start = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 60)[:600]
     a_ids = start + eng.tokenizer.encode(" Once upon a time", add_special_tokens=False)

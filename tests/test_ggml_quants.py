@@ -1,4 +1,4 @@
-"""Our unpacking of llama.cpp's weight formats (engine/ggml_quants.py) must give
+"""Our unpacking of llama.cpp's weight formats (ember/ggml_quants.py) must give
 bit-identical float32 values to llama.cpp's Python reference (the `gguf` package).
 
 Blocks are random bytes, so every bit pattern of every field gets exercised; only
@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.ggml_quants import dequantize  # noqa: E402
-from engine.gguf import GGML_TYPES  # noqa: E402
+from ember.ggml_quants import dequantize  # noqa: E402
+from ember.gguf import GGML_TYPES  # noqa: E402
 
 try:
     import gguf as ref
@@ -63,9 +63,9 @@ RUST_FORMATS = ("Q8_0", "Q4_K", "Q6_K")
 
 def test_rust_unpacking_bit_exact():
     """Rust's unpacking (used by its 4-bit kernels) vs ours above (= llama.cpp), bit for bit."""
-    from engine.kernels import rust
+    from ember.kernels import rust
     if rust() is None or not hasattr(rust(), "dequantize"):
-        print("  (engine_rs not built: skipping the Rust checks)")
+        print("  (ember_rs not built: skipping the Rust checks)")
         return
     rng = np.random.default_rng(2)
     for name in RUST_FORMATS:
@@ -73,7 +73,7 @@ def test_rust_unpacking_bit_exact():
         a, b = rust().dequantize(raw, tid), dequantize(raw, tid)
         assert (a.view(np.uint32) == b.view(np.uint32)).all(), name
     # and every tensor of the real files we have
-    from engine.gguf import GGUFFile
+    from ember.gguf import GGUFFile
     for path in sorted((Path(__file__).resolve().parents[1] / "models/gguf").glob("*.gguf")):
         if "-of-" in path.name and "-00001-of-" not in path.name:
             continue   # parts 2..n of a split model are read through part 1
@@ -88,7 +88,7 @@ def test_rust_unpacking_bit_exact():
 
 
 def test_rust_quant_linear():
-    from engine.kernels import rust
+    from ember.kernels import rust
     if rust() is None or not hasattr(rust(), "quant_linear"):
         return
     rng = np.random.default_rng(3)

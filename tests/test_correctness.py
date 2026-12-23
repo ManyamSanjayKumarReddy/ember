@@ -11,7 +11,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine.model import Transformer  # noqa: E402
+from ember.model import Transformer  # noqa: E402
 
 MODEL = os.environ.get("MODEL", str(ROOT / "models/SmolLM2-135M-Instruct"))
 PROMPT = "The capital of France is Paris. The capital of Japan is"
@@ -66,7 +66,7 @@ def test_int8_close_to_float32():
     a = f32.forward(tokens, f32.new_cache(), start=0, all_logits=True)
     del f32
     # W8A16 throughout: this checks the exact int8 math (decode == prefill). W8A8 prompt
-    # processing (the default when engine_rs is built) is checked in test_rust_kernels.py.
+    # processing (the default when ember_rs is built) is checked in test_rust_kernels.py.
     i8 = Transformer.load(MODEL, max_seq=600, quant="int8", prefill="w8a16")
     b = i8.forward(tokens, i8.new_cache(), start=0, all_logits=True)
     agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item()

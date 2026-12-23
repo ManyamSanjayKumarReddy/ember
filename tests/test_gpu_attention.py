@@ -13,7 +13,7 @@ import torch
 if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernel is defined
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from engine.gpu_attention import (paged_decode_attention, paged_prefill_attention, prefill_tiles,  # noqa: E402
+from ember.gpu_attention import (paged_decode_attention, paged_prefill_attention, prefill_tiles,  # noqa: E402
                                   reference)
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -117,7 +117,7 @@ def test_model_decode_matches_reference_path():
     if not path.exists():
         print("  skipped: no SmolLM2-135M-Instruct")
         return
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(path, dtype=torch.float32, quant="none", kv_cache_mb=64, device=DEV)
     prompts = [list(range(10, 10 + n)) for n in (5, 16, 23)]
     caches, ref_caches, nxt = [], [], []
@@ -189,7 +189,7 @@ def prefill_case(seqs, H, KVH, D, dtype, seed=1):
 def test_prefill_tiled():
     """Step 68: the tiled prompt kernel against float64, per row: one sequence from 0, one from 37 (a chunk after a
     prefix), a 1-row "decode" tile, GQA 6:1, 7:1 and none; three empty tiles (graph padding) do nothing."""
-    import engine.gpu_attention as ga
+    import ember.gpu_attention as ga
     dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
     cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1)], 12, 2, 128),
              ([(5, 19)], 14, 2, 64), ([(0, 17)], 16, 16, 64)]
@@ -216,7 +216,7 @@ def test_prefill_tiled():
 def test_prefill_fa2_switches():
     """Step 87: the prompt kernel with packed (row, head) slots, unmasked steps below the diagonal and exp2, each
     alone and together, against float64 (same cases as test_prefill_tiled, prompts long enough for unmasked steps)."""
-    import engine.gpu_attention as ga
+    import ember.gpu_attention as ga
     dtypes = [torch.float32] + ([torch.bfloat16] if DEV == "cuda" else [])
     cases = [([(0, 300 if DEV == "cuda" else 40), (37, 21), (90, 1), (200, 70)], 12, 2, 128),
              ([(5, 19), (150, 33)], 14, 2, 64), ([(0, 17), (64, 40)], 16, 16, 64)]

@@ -20,7 +20,7 @@ if not torch.cuda.is_available():
     os.environ.setdefault("TRITON_INTERPRET", "1")   # must be set before the kernel is defined
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from engine.model import DecodeGraphs, Transformer  # noqa: E402
+from ember.model import DecodeGraphs, Transformer  # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))   # SMOLLM: on Modal
@@ -88,7 +88,7 @@ def test_fill_decode():
     import types
     import numpy as np
     import torch
-    from engine import model as M
+    from ember import model as M
     W = M.BlockPool.blocks_for(2048)
     g = types.SimpleNamespace(W=W, spare=7, logit_rows=DecodeGraphs.logit_rows, G=6)
     g._fill_decode = DecodeGraphs._fill_decode

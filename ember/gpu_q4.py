@@ -38,15 +38,15 @@ AUTOTUNE = os.environ.get("EMBER_AUTOTUNE", "1") != "0"
 
 
 class Q4Weight:
-    """A weight matrix in 4 bits. Called like a matrix in `engine.quant.linear`: y = x @ W.T (+ b)."""
+    """A weight matrix in 4 bits. Called like a matrix in `ember.quant.linear`: y = x @ W.T (+ b)."""
 
-    takes_bias = True      # engine.quant.linear passes the bias in (fused into the kernel)
-    keep = None            # Step 91: moves a derived layout to where it can sleep (engine/sleep.py)
+    takes_bias = True      # ember.quant.linear passes the bias in (fused into the kernel)
+    keep = None            # Step 91: moves a derived layout to where it can sleep (ember/sleep.py)
     single = False         # Step 100: only our CUDA kernel's layout exists (`to_single`)
 
     def __init__(self, w: torch.Tensor, group: int = 32, method: str = "rtn", H: torch.Tensor | None = None,
                  damp: float = 0.1):
-        """method: how q, s, m are chosen (engine/quantize4.py, Step 62): rtn | search | search_w | gptq |
+        """method: how q, s, m are chosen (ember/quantize4.py, Step 62): rtn | search | search_w | gptq |
         gptq_search. H: mean x^T x of this matrix's inputs on calibration text (search_w uses its diagonal)."""
         from .quantize4 import quantize
         N, K = w.shape
@@ -732,7 +732,7 @@ unpack_from = 256
 tinygemm = os.environ.get("EMBER_TINYGEMM", "auto")    # "on": always where it can (tests), "off": never
 TINY_MAX_ROWS = 256
 tiny_timings: dict = {}     # key -> (tinygemm µs, ours µs)
-# Step 82: our Marlin-style CUDA kernel (engine/q4_marlin.py), timed against the choices above for these rows
+# Step 82: our Marlin-style CUDA kernel (ember/q4_marlin.py), timed against the choices above for these rows
 COLD_TIMING = os.environ.get("EMBER_COLD_TIMING", "0") == "1"   # Step 86a: an empty L2 first (a worse proxy)
 marlin = os.environ.get("EMBER_MARLIN", "auto")        # "on": always where it can (tests), "off": never
 MARLIN_MIN_ROWS = 17

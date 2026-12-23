@@ -1,4 +1,4 @@
-"""Choosing the 4-bit weights (BUILD_LOG Step 62). The format and kernel are engine/gpu_q4.py's; this file only
+"""Choosing the 4-bit weights (BUILD_LOG Step 62). The format and kernel are ember/gpu_q4.py's; this file only
 decides q (0..15), the fp16 scale s and the fp16 minimum m of every group of G weights along a row.
 
 - rtn:      s = (max - min) / 15, m = min, q rounded (Step 61)

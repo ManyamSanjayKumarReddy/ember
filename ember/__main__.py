@@ -1,12 +1,12 @@
 """Command-line interface.
 
-    python -m engine chat  [--model DIR]            interactive chat
-    python -m engine run   "prompt" [--raw]         one-shot generation
-    python -m engine serve [--port 8000]            OpenAI-compatible API server
-    python -m engine bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
-    python -m engine bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
-    python -m engine ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
-    python -m engine quantize --device cuda [--lm-head]  4-bit weights for --quant q4 (GPU)
+    ember chat  [--model DIR]            interactive chat
+    ember run   "prompt" [--raw]         one-shot generation
+    ember serve [--port 8000]            OpenAI-compatible API server
+    ember bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
+    ember bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
+    ember ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
+    ember quantize --device cuda [--lm-head]  4-bit weights for --quant q4 (GPU)
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = os.environ.get("ENGINE_MODEL", str(ROOT / "models/Qwen2.5-0.5B-Instruct"))
+DEFAULT_MODEL = os.environ.get("EMBER_MODEL", str(ROOT / "models/Qwen2.5-0.5B-Instruct"))
 # Defaults a Docker image can set (Step 69), so `docker run … serve --model X` keeps them; flags still win.
 DEFAULT_HOST = os.environ.get("EMBER_HOST", "127.0.0.1")
 DEFAULT_DEVICE = os.environ.get("EMBER_DEVICE", "cpu")
@@ -340,7 +340,7 @@ def cmd_quantize(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="python -m engine", description=__doc__,
+    ap = argparse.ArgumentParser(prog="ember", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 

@@ -5,7 +5,7 @@
 //! between kernel calls and clock down (Step 34b). Here one thread pool runs the
 //! entire layer, so the cores stay busy and the small ops use all of them too.
 //!
-//! The math is exactly `Transformer._attention` + `_mlp` in engine/model.py
+//! The math is exactly `Transformer._attention` + `_mlp` in ember/model.py
 //! (Llama / Qwen2-style layer: optional QKV bias, no q/k norms):
 //!
 //! ```text
@@ -24,7 +24,7 @@ use crate::pool;
 use crate::w8a8::{quantize_acts, w8a8_linear};
 
 /// Up to this many rows, int8 weights use the exact W8A16 kernel (decode, speculative
-/// verify): the same math as the PyTorch path's. Same value as SMALL_M in engine/quant.py.
+/// verify): the same math as the PyTorch path's. Same value as SMALL_M in ember/quant.py.
 pub const SMALL_ROWS: usize = 16;
 
 /// A raw pointer tasks may share, each writing its own disjoint part of the buffer.
@@ -381,7 +381,7 @@ fn layer_body(x: &mut [f32], t: usize, w: &LayerWeights, dims: Dims, pools: &mut
     clock.lap(7);
 }
 
-/// out = x / rms(x) * weight, row by row (float32, like engine/model.py rms_norm).
+/// out = x / rms(x) * weight, row by row (float32, like ember/model.py rms_norm).
 fn rms_norm(x: &[f32], weight: &[f32], eps: f32, d: usize, out: &mut [f32]) {
     out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| {
         let ms = dot(r, r) / d as f32;

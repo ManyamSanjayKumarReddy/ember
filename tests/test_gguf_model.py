@@ -16,10 +16,10 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine.config import ModelConfig  # noqa: E402
-from engine.gguf import GGUFFile  # noqa: E402
-from engine.gguf_model import config_from_gguf  # noqa: E402
-from engine.tokenizer import Tokenizer  # noqa: E402
+from ember.config import ModelConfig  # noqa: E402
+from ember.gguf import GGUFFile  # noqa: E402
+from ember.gguf_model import config_from_gguf  # noqa: E402
+from ember.tokenizer import Tokenizer  # noqa: E402
 
 GGUF = ROOT / "models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf"
 HF = ROOT / "models/Qwen2.5-1.5B-Instruct"
@@ -51,7 +51,7 @@ def test_config_matches():
 
 
 def test_packed_model_predicts_like_original():
-    from engine.model import Transformer
+    from ember.model import Transformer
     ids = torch.tensor(Tokenizer(HF).encode(TEXT[:6000], add_special_tokens=False)[:400])
 
     def logits(path, **kw):
@@ -72,7 +72,7 @@ def test_rust_layers_match_pytorch():
     are rounded to int8 (W4A8), a discontinuous step (BUILD_LOG Step 35), so tiny float
     differences can flip a rounding: compare the distributions, not the bits. Nudging the
     input by 1e-6 moves the PyTorch path itself by as much (KL ~0.004; BUILD_LOG Step 41)."""
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(GGUF, max_seq=256)
     assert m.rust_layers and m.rust_chunks
     ids = torch.tensor(Tokenizer(GGUF).encode(TEXT[:3000], add_special_tokens=False)[:140])
@@ -102,7 +102,7 @@ def test_rust_batch_matches_alone():
       the call the Q6_K matrices use the tiled prompt kernel instead of the row kernel, which adds
       floats in another order: the decoding users then differ by rounding (measured KL <= 2e-4,
       20x below the 0.004 that a 1e-6 nudge of the input causes; Step 41)."""
-    from engine.model import Transformer
+    from ember.model import Transformer
     m = Transformer.load(GGUF, max_seq=256)
     assert m.rust_layers and m.rust_chunks
     ids = torch.tensor(Tokenizer(GGUF).encode(TEXT[:3000], add_special_tokens=False)[:200])

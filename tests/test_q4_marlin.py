@@ -1,4 +1,4 @@
-"""Step 82: Ember's Marlin-style 4-bit kernel (engine/kernels/q4_marlin.cu).
+"""Step 82: Ember's Marlin-style 4-bit kernel (ember/kernels/q4_marlin.cu).
 
 Laptop (no GPU): the shuffled layout decodes back (map from the PTX manual), and a NumPy model of the kernel, written
 line by line from the CUDA code (its shared-memory loads, ldmatrix, the mma fragment maps, the per-group scaling,
@@ -15,7 +15,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import q4_marlin as qm  # noqa: E402
+from ember import q4_marlin as qm  # noqa: E402
 
 SMOLLM = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
 
@@ -194,7 +194,7 @@ def test_gpu_matrices():
         return
     why = qm.available()
     assert why is None, why
-    from engine.gpu_q4 import Q4Weight, q4_unpack
+    from ember.gpu_q4 import Q4Weight, q4_unpack
     torch.manual_seed(0)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     for N, K in ((2048, 1536), (1536, 1536), (17920, 1536), (1536, 8960), (96, 256), (4096, 512), (1536, 576)):
@@ -232,7 +232,7 @@ def test_gpu_model():
     if not torch.cuda.is_available() or not SMOLLM.exists():
         print("  skipped: no GPU or no SmolLM2-135M-Instruct")
         return
-    from engine import Engine, gpu_q4
+    from ember import Engine, gpu_q4
     eng = Engine(SMOLLM, dtype="bfloat16", device="cuda", quant="none", prefix_cache_mb=0)
     eng.model.to_4bit(32, method="rtn")
     ref_eng = Engine(SMOLLM, dtype="float32", device="cuda", quant="none", prefix_cache_mb=0)

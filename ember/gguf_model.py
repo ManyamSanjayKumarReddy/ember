@@ -1,7 +1,7 @@
 """Turning a GGUF file into what our engine needs: config, weights, tokenizer.
 
 GGUF names tensors its own way (blk.3.ffn_down.weight); we translate to the
-Hugging Face names engine/model.py already uses (model.layers.3.mlp.down_proj.weight),
+Hugging Face names ember/model.py already uses (model.layers.3.mlp.down_proj.weight),
 so the transformer code doesn't care where the weights came from.
 """
 

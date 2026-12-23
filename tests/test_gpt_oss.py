@@ -18,9 +18,9 @@ if not GPU:
     os.environ.setdefault("TRITON_INTERPRET", "1")      # must be set before a kernel is defined
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from engine import mxfp4  # noqa: E402
-from engine.model import Transformer  # noqa: E402
-from engine.tokenizer import HarmonyDecoder, Tokenizer  # noqa: E402
+from ember import mxfp4  # noqa: E402
+from ember.model import Transformer  # noqa: E402
+from ember.tokenizer import HarmonyDecoder, Tokenizer  # noqa: E402
 
 DEV = "cuda" if GPU else "cpu"
 OSS4 = os.environ.get("OSS4")                           # the first layers of gpt-oss-20b as a model of their own
@@ -61,7 +61,7 @@ def test_values():
     e = torch.tensor([[128]], dtype=torch.uint8)
     want = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6] * 2)[None] * 2
     assert torch.equal(mxfp4.unpack(q, e), want)
-    from engine.kernels import mxfp4 as cpp
+    from ember.kernels import mxfp4 as cpp
     if cpp() is None:
         return print("  the C++ part is skipped: it cannot be compiled here")
     m = _experts()
@@ -82,8 +82,8 @@ def test_experts_on_the_cpu():
 def test_plan():
     """Every pair is in exactly one tile, with its own expert, for any routing: also all tokens to the same experts. The
     kernels and PyTorch give the same plan."""
-    from engine import gpu_mxfp4, q4_marlin
-    from engine.gpu_mxfp4 import plan
+    from ember import gpu_mxfp4, q4_marlin
+    from ember.gpu_mxfp4 import plan
     g = torch.Generator().manual_seed(1)
     for T, E, bm in ((1, 8, 16), (3, 8, 16), (40, 8, 16), (200, 32, 64), (64, 32, 16), (128, 32, 32), (1500, 32, 64)):
         some = torch.rand(T, E, generator=g).topk(4, dim=-1).indices
@@ -119,7 +119,7 @@ def test_expert_kernels():
 
 
 def _expert_kernels(m):
-    from engine.gpu_mxfp4 import interleave, run
+    from ember.gpu_mxfp4 import interleave, run
     xs = [torch.randn(T, 64, generator=torch.Generator().manual_seed(T)) for T in (1, 3, 33, 100)]
     for dtype, bar in ((torch.float32, 1e-5),) + (((torch.bfloat16, 2e-2),) if GPU else ()):
         want = [_exact(m, x, dtype) for x in xs]
@@ -139,8 +139,8 @@ def _expert_kernels(m):
 
 def test_lanes():
     """The CUDA kernels' order of the weights, taken apart again by the PTX manual's map (q4_marlin.unshuffle_q)."""
-    from engine.gpu_mxfp4 import to_lanes
-    from engine.q4_marlin import unshuffle_q
+    from ember.gpu_mxfp4 import to_lanes
+    from ember.q4_marlin import unshuffle_q
     m = _experts(inter=128)
     q, e = m.gu_q.clone(), m.gu_e.clone()
     to_lanes(q, e)
@@ -154,7 +154,7 @@ def test_lanes():
 
 def test_cuda_kernels():
     """Step 106: every configuration, for few and many rows, full and nearly empty tiles, one expert for all."""
-    from engine import gpu_mxfp4 as gpu, q4_marlin
+    from ember import gpu_mxfp4 as gpu, q4_marlin
     if not GPU or q4_marlin.available() is not None:
         return print("  skipped: no GPU, or the CUDA file cannot be built")
     for d, inter in ((64, 96), (320, 288)):                     # 2, 3, 10 and 9 groups; 6 and 2 slices, 18 and 10
@@ -184,7 +184,7 @@ def test_cuda_kernels():
 
 def test_attention_with_sinks_and_window():
     """The two attention kernels against float64."""
-    from engine import gpu_attention as ga
+    from ember import gpu_attention as ga
     from test_gpu_attention import make_case, prefill_case
     H, KVH, D, W = 16, 2, 64, 24
     sinks = torch.linspace(-3, 6, H).to(DEV)
@@ -292,7 +292,7 @@ def test_pieces_batches_and_kernels():
 
 
 def test_sleep():
-    from engine.sleep import Sleeper
+    from ember.sleep import Sleeper
     ids = list(range(1, 60))
     m = Transformer.load(tiny(), max_seq=256, kv_cache_mb=16, device=DEV)
     want = _all(m, ids).cpu()

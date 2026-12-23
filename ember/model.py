@@ -154,9 +154,9 @@ class BlockPool:
 
     def __init__(self, cfg: ModelConfig, n_blocks: int, dtype: torch.dtype,
                  device: torch.device | str = "cpu", arena=None, h_width: int = 0):
-        """h_width (Step 109): also a vector of this width per position, h: [blocks, BLOCK_SIZE, h_width] (engine/eagle.py).
-        arena: engine.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep),
-        or pinned RAM (engine/kv_store.py)."""
+        """h_width (Step 109): also a vector of this width per position, h: [blocks, BLOCK_SIZE, h_width] (ember/eagle.py).
+        arena: ember.gpu_memory.Arena the pool's memory comes from (Step 91: a model that can sleep),
+        or pinned RAM (ember/kv_store.py)."""
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
         shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
@@ -725,7 +725,7 @@ class Transformer:
         device: "cpu", or "cuda" for the PyTorch-on-GPU reference path (Step 55; float weights only,
         so a .gguf file is unpacked: use quant="none").
         quant="q4" (Step 66): the 4-bit matrices from `q4_file` (default: ember/q4.safetensors in the model
-        directory, made by `python -m engine quantize`); those matrices are never loaded in full precision. Meant
+        directory, made by `python -m ember quantize`); those matrices are never loaded in full precision. Meant
         for cuda; on the CPU they run through a slow reference path."""
         model_dir = Path(model_dir)
         device = torch.device(device)
@@ -847,7 +847,7 @@ class Transformer:
 
     def set_prefill(self, mode: str) -> str:
         """Choose how int8 layers process prompt chunks (quant.PREFILL_MODES).
-        "auto" (default): W8A8 when it can run here (int8 weights, engine_rs built,
+        "auto" (default): W8A8 when it can run here (int8 weights, ember_rs built,
         AVX-VNNI), else W8A16. An explicit "w8a8" that can't run falls back to W8A16
         with a warning. Returns the mode actually used. lm_head always stays W8A16."""
         from .kernels import w8a8_available
@@ -886,7 +886,7 @@ class Transformer:
         return mode
 
     def _rust_layer_args(self) -> list[tuple]:
-        """Per layer, the weights in the form engine_rs.forward_layer takes (numpy arrays
+        """Per layer, the weights in the form ember_rs.forward_layer takes (numpy arrays
         sharing memory with the model's): built once."""
         from .quant import GGUFLinear
 
@@ -902,7 +902,7 @@ class Transformer:
         return self._rust_args
 
     def _rust_stack(self):
-        """The layers' weights handed to Rust once (engine_rs.Layers), built on first use."""
+        """The layers' weights handed to Rust once (ember_rs.Layers), built on first use."""
         if getattr(self, "_rust_layers_obj", None) is None:
             from .kernels import rust
             self._rust_layers_obj = rust().Layers(self._rust_layer_args())
@@ -923,10 +923,10 @@ class Transformer:
                                       self.sleeper.kv_arena(n * per_block) if self.sleeper else None, h_width=width)
         return self._kv_pool
 
-    tap = None            # Step 109: engine.eagle.Tap, keeps hidden states for a drafter
-    sleeper = None        # Step 91: engine.sleep.Sleeper once make_sleepable was called
+    tap = None            # Step 109: ember.eagle.Tap, keeps hidden states for a drafter
+    sleeper = None        # Step 91: ember.sleep.Sleeper once make_sleepable was called
 
-    extra_weights: tuple = ()       # names of weights only a subclass has (engine/eagle.py)
+    extra_weights: tuple = ()       # names of weights only a subclass has (ember/eagle.py)
 
     def make_sleepable(self, drafter: "Transformer | None" = None) -> None:
         """Let this model (and its drafter's) leave the device and come back at the same addresses. Before its first step."""
@@ -953,7 +953,7 @@ class Transformer:
 
     # ------------------------------------------------------------- attention
     # Step 56: decode-only batches on a GPU use one Triton kernel for all users' attention
-    # (engine/gpu_attention.py). "auto": on CUDA; "on": also on the CPU (with TRITON_INTERPRET=1,
+    # (ember/gpu_attention.py). "auto": on CUDA; "on": also on the CPU (with TRITON_INTERPRET=1,
     # for tests); "off": always the per-sequence PyTorch path below (the Step 55 reference).
     attention_kernel = "auto"
 
@@ -999,9 +999,9 @@ class Transformer:
     def to_4bit(self, group: int = 32, lm_head: bool = False, method: str = "search_w",
                 calib_ids: list[int] | None = None, groups: dict[str, int] | None = None) -> "Transformer":
         """Step 61-62: the layers' matrices (and lm_head if asked) to 4 bits in groups of `group` weights, each with
-        an fp16 scale and minimum (engine/gpu_q4.py). The embedding stays as it is (with tied embeddings lm_head
+        an fp16 scale and minimum (ember/gpu_q4.py). The embedding stays as it is (with tied embeddings lm_head
         becomes a separate 4-bit copy).
-        method: how the 4-bit values are chosen (engine/quantize4.py): rtn | search | search_w | gptq | gptq_search;
+        method: how the 4-bit values are chosen (ember/quantize4.py): rtn | search | search_w | gptq | gptq_search;
         the last three need calib_ids (calibration text, e.g. quantize4.calibration_ids(tokenizer)). Default
         search_w: Step 62's choice, +4.7% perplexity on Qwen2.5-1.5B (round-to-nearest: +11.8%); it needs only each
         input's mean square. The gptq methods hold every matrix's full x^T x at once (~10 GB for Qwen2.5-1.5B).
@@ -1030,7 +1030,7 @@ class Transformer:
             torch.cuda.empty_cache()
         return self
 
-    # Step 78: 2-16 rows of bf16 / fp16 / fp32 weights: our thin matmul (engine/gpu_gemv.py: gemm_small) where it
+    # Step 78: 2-16 rows of bf16 / fp16 / fp32 weights: our thin matmul (ember/gpu_gemv.py: gemm_small) where it
     # timed faster than cuBLAS for that (shape, rows). "auto": on CUDA; "on": also on the CPU (interpreter, tests);
     # "off": cuBLAS, as before.
     small_gemm = "auto"

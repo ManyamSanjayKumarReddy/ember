@@ -1,7 +1,7 @@
 """Triton kernels that read the 4-bit weights in our CUDA kernel's order (BUILD_LOG Step 100).
 
-Before, a matrix lay on the GPU up to three times: rows of packed bytes (engine/gpu_q4.py), tinygemm's layout and the
-order of engine/kernels/q4_marlin.cu. With the two kernels here the last one is enough:
+Before, a matrix lay on the GPU up to three times: rows of packed bytes (ember/gpu_q4.py), tinygemm's layout and the
+order of ember/kernels/q4_marlin.cu. With the two kernels here the last one is enough:
 - `slices_mm`: 1-8 rows of x, where reading the weights is what takes time;
 - `slices_unpack`: the matrix as bf16, for prompt steps with so many rows that cuBLAS on plain weights is fastest.
 
@@ -80,7 +80,7 @@ _tuned = None
 
 def slices_mm(x: torch.Tensor, parts: tuple[torch.Tensor, torch.Tensor], N: int, b: torch.Tensor | None = None,
               config: tuple[int, int, int] | None = None) -> torch.Tensor:
-    """x bf16 [1-8 rows, K] times the weights `parts` = (words, scales) of engine/q4_marlin.py: bf16 [rows, N].
+    """x bf16 [1-8 rows, K] times the weights `parts` = (words, scales) of ember/q4_marlin.py: bf16 [rows, N].
     config: (BLOCK_S, BLOCK_G, warps), else the one chosen by timing."""
     words, scales = parts
     M, K = x.shape

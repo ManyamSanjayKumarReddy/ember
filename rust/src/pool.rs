@@ -15,7 +15,7 @@ fn build(threads: usize) -> Arc<ThreadPool> {
     Arc::new(
         ThreadPoolBuilder::new()
             .num_threads(threads)
-            .thread_name(|i| format!("engine-rs-{i}"))
+            .thread_name(|i| format!("ember-rs-{i}"))
             .build()
             .expect("failed to start thread pool"),
     )

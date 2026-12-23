@@ -20,8 +20,8 @@ without a leading 1 down there, as MXFP4 has). Times the power of two, the upper
 2^126 times a power of two above 1 would not fit in an fp32, so the kernel's weights are 2^64 too small and its sums get that back at
 the end: exact for scale bytes from 65 to 192 (gpt-oss-20b has 115 to 136).
 
-Step 106: bf16 models on a GPU use kernels in CUDA instead (engine/kernels/mxfp4_mm.cu), with their own order of the weights ("lanes",
-that of engine/q4_marlin.py). The kernels here remain for float32, and where that file cannot be built (or EMBER_MXFP4=triton).
+Step 106: bf16 models on a GPU use kernels in CUDA instead (ember/kernels/mxfp4_mm.cu), with their own order of the weights ("lanes",
+that of ember/q4_marlin.py). The kernels here remain for float32, and where that file cannot be built (or EMBER_MXFP4=triton).
 
 Debug without a GPU: TRITON_INTERPRET=1 (set before importing).
 """
@@ -168,7 +168,7 @@ def best_order(moe) -> str:
 
 def to_lanes(q: torch.Tensor, e: torch.Tensor) -> None:
     """uint8 q [experts, N, K / 2] and e [experts, N, K / 32] from the file's order into the CUDA kernels', in place, one expert at a time:
-    q as in engine/q4_marlin.py; e per slice of 32 columns and group of 32 k as 8 x 4 bytes, [column % 8][column // 8]."""
+    q as in ember/q4_marlin.py; e per slice of 32 columns and group of 32 k as 8 x 4 bytes, [column % 8][column // 8]."""
     from .q4_marlin import shuffle_q
     E, N, NG = e.shape
     for i in range(E):

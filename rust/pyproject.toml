@@ -3,7 +3,7 @@ requires = ["maturin>=1.5,<2"]
 build-backend = "maturin"
 
 [project]
-name = "engine_rs"
+name = "ember_rs"
 dynamic = ["version"]        # from Cargo.toml; maturin 1.17 refuses to build without this line
 requires-python = ">=3.10"
 description = "Rust kernels for the inference engine (BUILD_LOG Stage 7)"
