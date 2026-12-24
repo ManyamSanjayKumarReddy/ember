@@ -9,7 +9,7 @@ client = AsyncOpenAI(base_url="http://localhost:8000/v1", api_key=os.environ.get
 
 
 async def ask(model: str, city: str) -> int:
-    r = await client.chat.completions.create(model=model, max_tokens=60, messages=[{"role": "user", "content": f"One sentence about {city}."}])
+    r = await client.chat.completions.create(model=model, max_tokens=60, messages=[{"role": "user", "content": f"One sentence about the city of {city}."}])
     print(f"{city}: {r.choices[0].message.content.strip()}")
     return r.usage.completion_tokens
 

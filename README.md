@@ -28,7 +28,7 @@ Open <http://localhost:8000> and chat, or point any OpenAI client at `http://loc
 - **For more than yourself:** API keys, limits per key, Prometheus metrics, one YAML file for all settings.
 
 **Which models:** Llama 2 and 3, Mistral, Qwen2, Qwen2.5, Qwen3, SmolLM, gpt-oss-20b, Qwen3-MoE, Granite-MoE.
-**Not there yet:** tool calling, structured output, images, several GPUs, AMD GPUs, Windows and macOS.
+**Not there yet:** tool calling, structured output, images (a request for one of these gets a clear error), several GPUs, AMD GPUs, Windows and macOS.
 
 ## Results against vLLM 0.35
 
@@ -38,7 +38,7 @@ One NVIDIA L4 (24 GB), both servers in turns on the same card, over HTTP. Median
 
 | | Ember, 16 bit | vLLM, 16 bit | Ember, 4 bit | vLLM, 4 bit |
 |---|---|---|---|---|
-| 1 user, tokens/s | **80.7** | 75.5 | **207.7** ¹ | 172.1 |
+| 1 user, tokens/s | **80.7** | 75.5 | **191** ¹ | 172.1 |
 | 8 users, all tokens/s | **589** | 537 | **1,476** | 1,234 |
 | 32 users | **1,895** | 1,829 | **3,621** | 3,408 |
 | 128 users | **4,379** | 4,226 | 5,115 | **5,216** |
@@ -47,7 +47,7 @@ One NVIDIA L4 (24 GB), both servers in turns on the same card, over HTTP. Median
 | 32 users with 6,000 tokens of code each, tokens/s | **1,093** | 1,013 | **1,534** | 1,346 |
 | the same, median first token | 2.13 s | **1.94 s** | 2.23 s | **1.89 s** |
 
-¹ A later version keeps the 4-bit weights on the GPU once instead of three times. That costs one user 5% (202 → 191 tokens/s on the same card); the rest of the table was not measured again.
+¹ Measured later than the rest, with the current version. It keeps the 4-bit weights on the GPU once instead of three times, which costs one user 5% (202 → 191 tokens/s on the same card). The table was first measured before that change, with 207.7 here; its other 4-bit numbers were not measured again.
 
 **gpt-oss-20b**, in its own 4-bit format
 
@@ -85,9 +85,11 @@ Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's
 |---|---|---|---|
 | a sleeping 1.5B, 4 bit | **0.15** | 0.23 | 3.4 |
 | a sleeping 7B, 4 bit | **0.54** | 0.73 | 4.5 |
-| next turn of an 8,000-token chat after its model slept, 7B | **0.61** | 3.27 | 7.1 |
+| next turn of an 8,000-token chat after its model slept, 7B | 0.61 | – ² | 7.1 |
 | three models that fit together, busy, p95 | 0.44 | **0.28** | 1.40 |
 | RAM for three sleeping models | **12.7 GB** | 17.6 GB | – |
+
+² vLLM can keep conversations in RAM through a sleep too (KV offloading with `reset_connector=False`). We have not measured it that way yet.
 
 **Where Ember loses:**
 - the first token when many long prompts arrive together (10-18% later), and for short 4-bit prompts;

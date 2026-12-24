@@ -90,7 +90,14 @@ class Tokenizer:
             return HarmonyDecoder(self)
         return StreamDecoder(self)
 
-    def encode_chat(self, messages: list[dict]) -> list[int]:
+    def encode_chat(self, messages: list[dict], go_on: bool = False) -> list[int]:
+        """go_on (Step 119b): the last message is a reply that was cut; the model writes on where it ends."""
+        if go_on:
+            if not messages or messages[-1].get("role") != "assistant" or not messages[-1]["content"]:
+                raise ValueError("continue_final_message needs a last message from the assistant, with text")
+            if self._tk.token_to_id("<|channel|>") is not None:
+                raise ValueError("continue_final_message does not work with gpt-oss, which writes its thinking first")
+            return self.encode(self.apply_chat_template(messages[:-1]) + messages[-1]["content"], add_special_tokens=False)
         # The template already inserts any BOS/special tokens as text, so we
         # must not add them a second time here.
         return self.encode(self.apply_chat_template(messages), add_special_tokens=False)

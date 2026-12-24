@@ -13,7 +13,7 @@
 | `GET /` | the chat page |
 
 **Fields it knows:** `model`, `messages` (text; not images), `prompt`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`; and `top_k`, `min_p`,
-`repetition_penalty`, `ignore_eos` as vLLM has them. Others are ignored. **Not there yet:** tools, structured output, `n`, `logprobs`, embeddings.
+`repetition_penalty`, `ignore_eos`, `continue_final_message` as vLLM has them. **Not there yet:** tools, structured output, `n` above 1, `logprobs`, pictures: a request with one of these gets status 400 and the reason. Embeddings are missing too. Other fields are ignored.
 
 ```python
 from openai import OpenAI
@@ -25,6 +25,9 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
+- `max_tokens`: 512 when it is missing; -1 means until the model ends, as far as there is room (at most a quarter of `--kv-cache-mb` for one reply).
+- `continue_final_message: true`: the last message is a reply that was cut, and the model goes on where it ends. Not for gpt-oss.
+- A prompt longer than `--max-seq` gets status 400 with the code `context_length_exceeded`.
 - With one model, any `model` name will do; with several it chooses one.
 - gpt-oss thinks before it answers. The thinking comes in `reasoning_content`, beside `content`.
 - `usage.prompt_tokens_details.cached_tokens`: how much of the prompt did not have to be read again.

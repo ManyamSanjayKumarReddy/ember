@@ -88,7 +88,7 @@ form button { padding: 10px 16px; border-radius: 12px; }
   <section id="options" hidden>
     <label class="wide">System prompt (for this chat and new ones)<textarea id="system" rows="2" placeholder="You are a helpful assistant."></textarea></label>
     <label>Temperature<input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="the model's own"></label>
-    <label>Longest reply, in tokens<input id="max_tokens" type="number" min="1" step="1" placeholder="the server's setting"></label>
+    <label>Longest reply, in tokens<input id="max_tokens" type="number" min="1" step="1" placeholder="until the model ends"></label>
     <label class="wide">API key, if the server asks for one (kept in this browser)<input id="key" type="password" form="none" autocomplete="off" spellcheck="false"></label>
   </section>
   <div id="log" role="log" aria-live="off"></div>
@@ -116,6 +116,7 @@ const store = {
 };
 let chats = store.get("chats", []);          // newest first: {id, title, system, messages: [{role, content, thinking?, note?, error?}]}
 if (!Array.isArray(chats)) chats = [];
+let contexts = {};                           // model -> longest conversation, in tokens
 let chat = null, stream = null;              // the open chat; the reply being written: {chat, message, abort}
 
 function save() {
@@ -207,6 +208,11 @@ function show(message) {                     // -> its element; element.update()
     c.onclick = () => copy(message.content, c);
     if (message.content) foot.append(c);
     if (chat.messages.at(-1) === message) {
+      if (message.cut) {
+        const on = el("button", {type: "button", className: "quiet", textContent: "Continue"});
+        on.onclick = () => { if (!stream) reply(message); };
+        foot.append(on);
+      }
       const again = el("button", {type: "button", className: "quiet", textContent: "Try again"});
       again.onclick = () => { if (!stream) { chat.messages.pop(); reply(); } };
       foot.append(again);
@@ -261,7 +267,8 @@ async function models() {
   try {
     const r = await fetch("v1/models", {headers: headers()});
     if (!r.ok) throw new Error(await failure(r));
-    const names = (await r.json()).data.map(m => m.id), before = store.get("model", "");
+    const list = (await r.json()).data, names = list.map(m => m.id), before = store.get("model", "");
+    contexts = Object.fromEntries(list.map(m => [m.id, m.context_length]));
     $("model").replaceChildren(...names.map(n => el("option", {value: n, textContent: n})));
     if (names.includes(before)) $("model").value = before;
   } catch (e) {
@@ -282,8 +289,8 @@ async function* events(response) {           // the JSON objects of a server-sen
     }
   }
 }
-async function reply() {
-  const c = chat, message = {role: "assistant", content: ""}, abort = new AbortController();
+async function reply(cut) {                  // cut: a reply that goes on where it ended
+  const c = chat, message = cut ?? {role: "assistant", content: ""}, abort = new AbortController();
   const system = c.system.trim();
   const body = {
     model: $("model").value || undefined, stream: true, stream_options: {include_usage: true},
@@ -291,10 +298,13 @@ async function reply() {
                ...c.messages.filter(m => m.role === "user" || m.content).map(m => ({role: m.role, content: m.content}))],
   };
   for (const k of ["temperature", "max_tokens"]) if ($(k).value !== "") body[k] = Number($(k).value);
-  c.messages.push(message);
+  body.max_tokens ??= -1;                    // until the model ends or the conversation is full
+  if (cut) body.continue_final_message = true;
+  else c.messages.push(message);
+  delete message.cut; delete message.error;
   stream = {chat: c, message, abort};
   draw();
-  let element = $("log").lastChild, waiting = false, first = 0, last = 0, tokens = 0, why = null;
+  let element = $("log").lastChild, waiting = false, first = 0, last = 0, tokens = 0, total = 0, why = null;
   const paint = () => {                      // at most once per frame, however fast the tokens come
     waiting = false;
     if (chat !== c) return;
@@ -315,11 +325,13 @@ async function reply() {
         if (choice.delta.reasoning_content) message.thinking = (message.thinking ?? "") + choice.delta.reasoning_content;
         why = choice.finish_reason ?? why;
       }
-      if (e.usage) tokens = e.usage.completion_tokens;
+      if (e.usage) { tokens = e.usage.completion_tokens; total = e.usage.total_tokens; }
       if (!waiting) { waiting = true; requestAnimationFrame(paint); }
     }
+    const full = total >= (contexts[body.model] ?? Infinity);
     const speed = tokens > 1 && last > first ? `, ${((tokens - 1) / (last - first) * 1000).toFixed(1)} per second` : "";
-    message.note = `${tokens} tokens${speed}${why === "length" ? ", cut at the longest reply" : ""}`;
+    message.note = `${tokens} tokens${speed}${why !== "length" ? "" : full ? `, cut: the conversation is full (${total} tokens; the server's --max-seq)` : ", cut at the longest reply"}`;
+    if (why === "length" && !full && !message.thinking && message.content) message.cut = true;
   } catch (e) {
     if (e.name === "AbortError") message.note = "stopped";
     else message.error = e instanceof TypeError ? "The connection to the server is lost." : e.message;

@@ -133,7 +133,8 @@ def build(args, sleepable: bool = False):
             setattr(p, key, val)
     p.max_tokens = args.max_tokens
     print(f"Loaded {eng.name}: {eng.model.weight_bytes() / 1e9:.2f} GB of weights, "
-          f"{eng.cfg.n_layers} layers, context {eng.max_seq}"
+          f"{eng.cfg.n_layers} layers, context {eng.max_seq} tokens"
+          + (f" of the model's {eng.cfg.max_position_embeddings} (more: --max-seq)" if eng.max_seq < eng.cfg.max_position_embeddings else "")
           + (f"; drafter {Path(args.draft).name}, {eng.drafter.model.weight_bytes() / 1e9:.2f} GB" if eng.copier else ""), file=sys.stderr)
     return eng, p
 

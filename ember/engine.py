@@ -387,6 +387,10 @@ class Engine:
 
     def submit(self, seq: Sequence) -> None:
         pool = self.model.kv_pool()
+        if seq.params.max_tokens < 0:           # Step 119b: as long as there is room. The pool keeps blocks for the longest reply
+            share = max(512, pool.n_blocks * BLOCK_SIZE // 4)            # possible, so one request may ask for a quarter of it at most:
+            left = pool.n_blocks * BLOCK_SIZE - len(seq.prompt)          # the others would wait
+            seq.max_new = max(1, min(seq.max_new, share, left))
         need = pool.blocks_for(len(seq.prompt) + seq.max_new)
         if need > pool.n_blocks:
             raise ValueError(

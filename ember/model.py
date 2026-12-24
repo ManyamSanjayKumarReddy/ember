@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import time
+import warnings
 import weakref
 import sys
 import math
@@ -444,8 +445,10 @@ def _graph_pool(graph):
     global _graph_memory
     if _graph_memory is None:
         keeper, handle = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
-        with torch.cuda.graph(keeper, pool=handle):
-            pass
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "The CUDA Graph is empty")        # it is meant to be
+            with torch.cuda.graph(keeper, pool=handle):
+                pass
         _graph_memory = handle, keeper
     _live_graphs.add(graph)
     return _graph_memory[0]

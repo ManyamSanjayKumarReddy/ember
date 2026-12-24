@@ -298,14 +298,47 @@ class _Common(BaseModel):
     ignore_eos: bool = False          # vLLM's extension, for fixed-length benchmark replies
     stream: bool = False
     stream_options: dict | None = None
+    # Step 119b: known, but not there yet; see `refuse_missing`
+    tools: list | None = None
+    tool_choice: Any = None
+    functions: list | None = None
+    response_format: dict | None = None
+    n: int | None = None
+    logprobs: bool | int | None = None
 
 
 class ChatBody(_Common):
     messages: list[dict]
+    continue_final_message: bool = False        # vLLM's name: go on writing the last message, a reply that was cut
 
 
 class CompletionBody(_Common):
     prompt: str
+
+
+class BadRequest(HTTPException):
+    """An error with OpenAI's code for it, which some clients act on."""
+    def __init__(self, message: str, code: str):
+        super().__init__(400, message)
+        self.code = code
+
+
+def refuse_missing(body: _Common) -> None:
+    """Step 119b: what Ember cannot do gets an error. Without it an agent would only see a model that never calls its tools."""
+    messages = getattr(body, "messages", [])
+    parts = [p for m in messages if isinstance(m.get("content"), list) for p in m["content"]]
+    missing = [
+        ("tools (tool calling)", (body.tools or body.functions) and body.tool_choice != "none"),
+        ("messages with tool calls or their results", any(m.get("tool_calls") or m.get("role") in ("tool", "function") for m in messages)),
+        ("response_format (structured output)", (body.response_format or {}).get("type", "text") != "text"),
+        ("n above 1", (body.n or 1) > 1),
+        ("logprobs", body.logprobs not in (None, False)),
+        ("content other than text (pictures, sound, files)", any(not isinstance(p, dict) or p.get("type", "text") != "text" for p in parts)),
+    ]
+    names = [name for name, asked in missing if asked]
+    if names:
+        raise BadRequest(f"Ember does not support this yet: {', '.join(names)}. The request was not run, because the answer would ignore it.",
+                      "unsupported_parameter")
 
 
 def _text_content(content: Any) -> str:
@@ -343,7 +376,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
     @app.exception_handler(StarletteHTTPException)          # FastAPI's is a subclass; an unknown path raises this one
     async def http_error(request, e: StarletteHTTPException):
-        return JSONResponse(error_body(e.status_code, str(e.detail)), e.status_code, headers=e.headers)
+        return JSONResponse(error_body(e.status_code, str(e.detail), getattr(e, "code", None)), e.status_code, headers=e.headers)
 
     @app.exception_handler(RequestValidationError)
     async def bad_body(request, e: RequestValidationError):
@@ -374,6 +407,8 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             if val is not None:
                 setattr(p, key, val)
         p.max_tokens = body.max_completion_tokens or body.max_tokens or defaults.max_tokens
+        if p.max_tokens < -1:
+            raise HTTPException(400, f"max_tokens is {p.max_tokens}; a number from 1, or -1: until the model ends or the conversation is full")
         if body.stop:
             p.stop = [body.stop] if isinstance(body.stop, str) else list(body.stop)
         return p
@@ -382,7 +417,9 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                   cold: bool):
         name = host.name
         if len(prompt_ids) >= host.max_seq:
-            raise HTTPException(400, f"Prompt is {len(prompt_ids)} tokens; limit {host.max_seq - 1}")
+            raise BadRequest(f"The prompt has {len(prompt_ids)} tokens, but a conversation can have {host.max_seq} here, prompt and reply together. "
+                             f"Start the server with a larger --max-seq (and --kv-cache-mb, the memory for it), or send less.",
+                             "context_length_exceeded")
         req = sched.submit(host, prompt_ids, params_from(body, host), t0)
         rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -623,18 +660,20 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
     @app.post("/v1/chat/completions")
     async def chat_completions(body: ChatBody, http_req: HTTPRequest):
+        refuse_missing(body)
         host = find(body.model)
         t0, cold = time.perf_counter(), host.state != "active"
         sched.expect(host)
         messages = [{**m, "content": _text_content(m.get("content"))} for m in body.messages]
         try:
-            ids = await asyncio.to_thread(host.tokenizer.encode_chat, messages)     # Step 88: off the event loop
+            ids = await asyncio.to_thread(host.tokenizer.encode_chat, messages, body.continue_final_message)     # Step 88: off the event loop
         except Exception as e:
             raise HTTPException(400, f"Could not format messages: {e}")
         return await run(host, ids, http_req, True, body, t0, cold)
 
     @app.post("/v1/completions")
     async def completions(body: CompletionBody, http_req: HTTPRequest):
+        refuse_missing(body)
         host = find(body.model)
         t0, cold = time.perf_counter(), host.state != "active"
         sched.expect(host)

@@ -14,8 +14,9 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 | **it does not fit on the GPU** | A smaller `--kv-cache-mb` (default 2048), `--quant q4`, or a smaller model |
 | **Ember cannot run this architecture** | See the list in the [quickstart](quickstart.md#4-choose-a-model) |
 | **AWQ or GPTQ weights** | Take the original model and `--quant q4` |
-| **Prompt is … tokens; limit …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too |
-| **The reply stops in the middle** | The limit is 512 tokens: `max_tokens` in the request, or `--max-tokens` |
+| **The prompt has … tokens, but a conversation can have …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too. Agents often send 20,000 tokens or more |
+| **Ember does not support this yet** | The request asked for tools, structured output, pictures, `n` above 1 or `logprobs`. Until those exist, turn them off in the client |
+| **The reply stops in the middle** | Over the API the limit is 512 tokens unless the request has `max_tokens` (-1: until the model ends) or the server `--max-tokens`. The chat page has no limit but the conversation's |
 | **401** | The server has keys: put one into the chat page's settings, or send `Authorization: Bearer KEY` |
 | **429** | The key is over its limit; `Retry-After` says for how many seconds |
 | **address already in use** | `--port 8001` |

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ember-llm"          # `ember` is somebody else's on PyPI; the command and the package are called ember
-version = "0.1.0rc1"
+version = "0.1.0rc2"
 description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
 readme = "README.md"
 license = "Apache-2.0"

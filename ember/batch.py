@@ -78,7 +78,8 @@ class Sequence:
             raise ValueError(f"Prompt has {len(prompt_ids)} tokens; the limit is {max_seq - 1}")
         self.prompt = list(prompt_ids)
         self.params = params
-        self.max_new = min(params.max_tokens, max_seq - len(prompt_ids))
+        room = max_seq - len(prompt_ids)
+        self.max_new = min(params.max_tokens, room) if params.max_tokens >= 0 else room      # -1: as long as there is room (Step 119b)
         self.stop_ids = set() if params.ignore_eos else stop_ids
         self.sampler = Sampler(params)
         self.decoder = tokenizer.decoder_for(prompt_ids)
