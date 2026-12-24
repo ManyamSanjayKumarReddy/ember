@@ -35,7 +35,7 @@ vLLM's other ways to guess, 32 users, tokens/s (chat / code / edit):
 ## Do it yourself
 
 ```bash
-pip install httpx tokenizers
+pip install httpx "tokenizers<0.22"
 ember serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 --sleep-after off --max-seq 8192
 python benchmarks/serving.py --server ember=http://127.0.0.1:8000 --tokenizer Qwen/Qwen2.5-1.5B-Instruct
 ```

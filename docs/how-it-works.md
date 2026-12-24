@@ -20,7 +20,7 @@ a change and a measurement. [CONCEPTS.md](CONCEPTS.md) explains every term from 
 - **4-bit weights** (`gpu_q4.py`, `kernels/q4_marlin.cu`): the weights lie in the order the GPU's tensor cores read them, so they are unpacked in registers and never in memory.
 - **CPU prompts in 8-bit integers** (`rust/src/w8a8.rs`): VNNI instructions multiply 32 small numbers at once. Whole layers run in Rust in one thread pool.
 - **Speculative decoding** (`speculative.py`, `drafters.py`, `eagle.py`): something cheap guesses the next tokens and the model checks all of them in one step. By default the guesses are
-  copied from the text itself, which costs nothing and helps when code or a document is repeated. A smaller model or an EAGLE-3 head guesses better (`--draft`). The engine measures whether guessing pays and stops when it does not.
+  copied from the text itself, which needs no second model and helps when code or a document is repeated. A smaller model or an EAGLE-3 head guesses better (`--draft`). The engine measures whether guessing pays and stops when it does not.
 - **Steps ahead**: the next step is started before the last one's tokens are on the CPU.
 
 ## Sleeping models

@@ -4,7 +4,7 @@
 
 Several servers take turns (A, B, B, A, ...), so that a card that gets slower takes the same from all. Prompts are pieces of a text
 and begin with a number of their own, so that no prefix cache helps. Replies have a fixed length (`ignore_eos`, which vLLM, SGLang and
-Ember know). The servers need room for the longest prompt and its reply: `ember serve MODEL --max-seq 8192`. Needs: pip install httpx tokenizers huggingface_hub
+Ember know). The servers need room for the longest prompt and its reply: `ember serve MODEL --max-seq 8192`. Needs: pip install httpx "tokenizers<0.22" huggingface_hub
 """
 from __future__ import annotations
 

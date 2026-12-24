@@ -17,7 +17,7 @@ Open <http://localhost:8000> and chat, or point any OpenAI client at `http://loc
 - **4-bit weights** with a CUDA kernel of its own, made from the original model at the first start. gpt-oss-20b runs in its own 4-bit format on one 24 GB GPU.
 - **Sleeping models:** without requests a model leaves the GPU for RAM; the next request wakes it, a 7B in half a second. Conversations survive.
 - **Several models on one GPU:** those that fit stay awake, the others take turns.
-- **Speculative decoding** for one or many users: copied from the text (always on, costs nothing), a smaller model, or an EAGLE-3 head.
+- **Speculative decoding** for one or many users: copied from the text (on by default; at worst 2% slower where nothing repeats), a smaller model, or an EAGLE-3 head.
 - **CPU too:** 8-bit weights or 4-bit GGUF files on Rust kernels, about as fast as llama.cpp.
 - **For more than yourself:** API keys, limits per key, Prometheus metrics, one YAML file for all settings.
 
