@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ember-llm"          # `ember` is somebody else's on PyPI; the command and the package are called ember
-version = "0.1.0"
+version = "0.1.0rc1"
 description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,6 +27,12 @@ dependencies = [
     "huggingface_hub>=0.30",  # models by name (Step 113); `tokenizers` installs it anyway
     "pyyaml>=5.1",  # settings file (Step 114); `huggingface_hub` installs it anyway
 ]
+
+[project.urls]
+Homepage = "https://ember.theskilledguru.com"
+Source = "https://github.com/ManyamSanjayKumarReddy/ember"
+Documentation = "https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md"
+Issues = "https://github.com/ManyamSanjayKumarReddy/ember/issues"
 
 [project.scripts]
 ember = "ember.__main__:main"

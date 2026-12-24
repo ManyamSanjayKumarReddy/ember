@@ -1,0 +1,61 @@
+# Publishes a version whose wheel is already on its GitHub release: to PyPI, then as images on ghcr.io.
+# Started by hand (Actions -> publish -> Run workflow). PyPI trusts this workflow by its name; there is no key.
+name: publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "the release, e.g. v0.1.0"
+        required: true
+      pypi:
+        description: "upload to PyPI (off: only the images)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pypi:
+    if: inputs.pypi
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Take the wheel from the release
+        env: {GH_TOKEN: "${{ github.token }}", TAG: "${{ inputs.tag }}"}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.whl' --dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  images:
+    needs: pypi
+    if: ${{ !cancelled() && needs.pypi.result != 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - {kind: cpu, file: Dockerfile}
+          - {kind: cuda, file: Dockerfile.cuda}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: "${{ inputs.tag }}"}
+      - uses: docker/login-action@v4
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}"}
+      - name: Build and push
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc       # room for PyTorch's CUDA libraries
+          gh release download "$TAG" --pattern '*.whl' --dir dist
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker build -f ${{ matrix.file }} -t "$image:${{ matrix.kind }}" -t "$image:${TAG#v}-${{ matrix.kind }}" .
+          docker run --rm "$image:${{ matrix.kind }}" --version
+          docker push "$image:${{ matrix.kind }}"
+          docker push "$image:${TAG#v}-${{ matrix.kind }}"

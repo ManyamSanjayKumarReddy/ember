@@ -18,5 +18,6 @@ WORKDIR /home/ember
 # EMBER_HOST: listen beyond the container, whatever flags `serve` gets (Step 69)
 ENV PYTHONUNBUFFERED=1 EMBER_HOST=0.0.0.0
 EXPOSE 8000
+LABEL org.opencontainers.image.source=https://github.com/ManyamSanjayKumarReddy/ember org.opencontainers.image.licenses=Apache-2.0
 ENTRYPOINT ["ember"]
 CMD ["--help"]

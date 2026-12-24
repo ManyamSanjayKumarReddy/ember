@@ -8,7 +8,13 @@ pip install "ember-llm[gpu]"                 # CPU only: pip install ember-llm -
 ember serve Qwen/Qwen2.5-1.5B-Instruct       # downloads the model, chooses device and format
 ```
 
-Open <http://localhost:8000> and chat, or point any OpenAI client at `http://localhost:8000/v1`. More in the **[quickstart](docs/quickstart.md)**.
+Or with Docker and nothing else to install:
+
+```bash
+docker run --rm --gpus all -p 127.0.0.1:8000:8000 -v ember-cache:/home/ember/.cache ghcr.io/manyamsanjaykumarreddy/ember:cuda serve Qwen/Qwen2.5-1.5B-Instruct
+```
+
+Open <http://localhost:8000> and chat, or point any OpenAI client at `http://localhost:8000/v1`. More in the **[quickstart](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md)**.
 
 ## What it does
 
@@ -26,7 +32,7 @@ Open <http://localhost:8000> and chat, or point any OpenAI client at `http://loc
 
 ## Results against vLLM 0.35
 
-One NVIDIA L4 (24 GB), both servers in turns on the same card, over HTTP. Medians; the better number is bold. How it was measured, and how to do it yourself: [benchmarks](benchmarks/README.md).
+One NVIDIA L4 (24 GB), both servers in turns on the same card, over HTTP. Medians; the better number is bold. How it was measured, and how to do it yourself: [benchmarks](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/benchmarks/README.md).
 
 **Qwen2.5-1.5B-Instruct** (4-bit: Ember's own format, AWQ for vLLM)
 
@@ -71,7 +77,7 @@ With 8 and 32 users the two are within 1-2%, as much as runs differ.
 | an edit | 52 / 395 / 1,265 | **424** / **1,655** / **1,948** | 54 / 415 / 1,398 | 133 / 891 / 1,797 |
 
 vLLM's column is the better of 3 and 5 guesses, row by row; Ember chooses the number itself and stops where guessing does not pay. vLLM can also copy from the text (`ngram`) or from earlier replies (`suffix`). `suffix` is faster than
-Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's edit with 32 users. Where nothing repeats it is slower than no guessing at all (chat 529, code 630). More in [benchmarks](benchmarks/README.md).
+Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's edit with 32 users. Where nothing repeats it is slower than no guessing at all (chat 529, code 630). More in [benchmarks](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/benchmarks/README.md).
 
 **Sleeping models, and several on one GPU** (seconds to the first token)
 
@@ -95,14 +101,14 @@ Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's
 
 | | |
 |---|---|
-| [Quickstart](docs/quickstart.md) | install, first chat, choosing a model |
-| [Configuration](docs/configuration.md) | every setting; flags, file, environment; several models |
-| [API](docs/api.md) | endpoints, keys and limits, sleep and wake |
-| [Docker](docs/docker.md) | images, compose, Open WebUI |
-| [Troubleshooting](docs/troubleshooting.md) | what the messages mean |
-| [How it works](docs/how-it-works.md) | the path of a request, and what each file does |
-| [Concepts](docs/CONCEPTS.md) | every term explained from the basics |
-| [Examples](examples/README.md) | small programs for the API and the library |
+| [Quickstart](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) | install, first chat, choosing a model |
+| [Configuration](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/configuration.md) | every setting; flags, file, environment; several models |
+| [API](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/api.md) | endpoints, keys and limits, sleep and wake |
+| [Docker](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/docker.md) | images, compose, Open WebUI |
+| [Troubleshooting](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/troubleshooting.md) | what the messages mean |
+| [How it works](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/how-it-works.md) | the path of a request, and what each file does |
+| [Concepts](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/CONCEPTS.md) | every term explained from the basics |
+| [Examples](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/examples/README.md) | small programs for the API and the library |
 
 ## Working on it
 
@@ -117,4 +123,4 @@ The C++ kernels are compiled on first use (g++ or `pip install ziglang`), the CU
 
 ## License
 
-[Apache 2.0](LICENSE). [NOTICE](NOTICE) says whose work Ember builds on.
+[Apache 2.0](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/LICENSE). [NOTICE](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/NOTICE) says whose work Ember builds on.

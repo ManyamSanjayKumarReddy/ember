@@ -3,6 +3,7 @@
 # add --profile webui                      and Open WebUI,    http://localhost:3000
 #
 # EMBER_MODEL=Qwen/Qwen2.5-1.5B-Instruct   which model
+# EMBER_IMAGE=ember:cuda                   an image you built yourself
 # EMBER_API_KEY=...                        set it before the server can be reached from other machines, and change the
 #                                          127.0.0.1 below: Ember then listens on all addresses of this machine
 x-ember: &ember
@@ -22,15 +23,13 @@ services:
   ember-cpu:
     <<: *ember
     profiles: [cpu]
-    image: ember:cpu
-    build: .
+    image: ${EMBER_IMAGE:-ghcr.io/manyamsanjaykumarreddy/ember:cpu}
     command: [serve, "${EMBER_MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"]
 
   ember-gpu:
     <<: *ember
     profiles: [gpu]
-    image: ember:cuda
-    build: {context: ., dockerfile: Dockerfile.cuda}
+    image: ${EMBER_IMAGE:-ghcr.io/manyamsanjaykumarreddy/ember:cuda}
     command: [serve, "${EMBER_MODEL:-Qwen/Qwen2.5-1.5B-Instruct}"]
     deploy:
       resources:
@@ -48,5 +47,5 @@ services:
     volumes: ["webui-data:/app/backend/data"]
 
 volumes:
-  ember-cache:
+  ember-cache: {name: ember-cache}         # the one of the docker run commands in docs/docker.md
   webui-data:
