@@ -18,6 +18,17 @@ llama.cpp is still to come.
 
 While it fixed the bugs, gpt-oss-20b was sent 86,208 tokens in 12 steps. Ember read 7,644 of them; the rest was known. The first step alone was 6,109.
 
+**The same test with Qwen3.6-27B and Qwen3.5-9B,** both in 4 bits:
+
+| | Qwen3.6-27B | Qwen3.5-9B |
+|---|---|---|
+| Fix the bugs | **all tests pass**, 5 steps, 280 s | **all tests pass**, 7 steps, 183 s |
+| Add a feature with a test | **all tests pass**, 7 steps, 132 s | **all tests pass**, 38 steps, 213 s |
+| Explain the files | done, 4 steps, 50 s | done, 4 steps, 23 s |
+| Prompt of the step before, found in the cache | all of it, at every step | all of it, at every step |
+
+This was the 9B's second run. In the first one it closed a tool call twice, Ember could not read that call, and the feature stayed unfinished. Ember reads such calls now.
+
 **100 requests that each need a tool:**
 
 | | gpt-oss-20b | Qwen3-8B, 4 bit |
@@ -26,6 +37,19 @@ While it fixed the bugs, gpt-oss-20b was sent 86,208 tokens in 12 steps. Ember r
 | ... of these, another tool than we expected | 12 | 2 |
 | A call that is not valid: its text comes back, with the reason | 0 | 1 |
 | Still thinking at the test's limit of 4,096 tokens | 0 | 5 |
+
+## Qwen3.5 and 3.6 beside llama.cpp
+
+One NVIDIA L4, 4 bits: Ember's own format, `Q4_K_M` files from unsloth for llama.cpp (commit 8899c49). The better number is bold.
+
+| | Ember, 27B | llama.cpp, 27B | Ember, 9B | llama.cpp, 9B |
+|---|---|---|---|---|
+| 1 user, tokens/s | 12.6 | **14.3** | 36.4 | **42.8** |
+| 4 users, all tokens/s | 39.6 | **45.2** | 114.5 | **123.8** |
+| 1,024-token prompt, first token | **1.99 s** | 2.26 s | **0.61 s** | 0.75 s |
+| 4 users, slowest first token | 1.55 s | **1.46 s** | 0.56 s | **0.51 s** |
+
+llama.cpp writes 8 to 18% faster; Ember reads one prompt 12 to 19% faster. The servers ran one after the other, not in turns, and we did not compare the quality of the two 4-bit formats. vLLM is not measured with these models yet.
 
 ## Results against vLLM 0.35
 

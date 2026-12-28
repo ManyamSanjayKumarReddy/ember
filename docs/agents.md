@@ -11,7 +11,7 @@ ember serve openai/gpt-oss-20b --max-seq 65536 \
 
 This is what we tested, on an NVIDIA L4 with 24 GB. The options give the agent room for long conversations: its first message alone was about 6,200 tokens.
 
-When Ember starts, it prints how many full conversations fit, and what to change if they do not.
+For another model, see [which model](#which-model). When Ember starts, it prints how many full conversations fit, and what to change if they do not ([memory](memory.md)).
 
 ## 2. Connect your agent
 
@@ -88,12 +88,27 @@ We have tested only OpenCode so far. These do not work yet:
 
 ## Which model?
 
-| Model | In our test |
-|---|---|
-| `openai/gpt-oss-20b` | did both coding tasks |
-| `Qwen/Qwen3-8B` with `--quant q4` | called tools properly, but did not repair the bugs |
+OpenCode had to repair a small Python project, add a feature with a test, and explain the files. One NVIDIA L4 with 24 GB, one run per task:
 
-Tool calls work with Qwen2.5, Qwen3 and gpt-oss. Small models often answer in text where a call is expected.
+| Model | Repair | Feature | Explain | One reply, tokens/s |
+|---|---|---|---|---|
+| `openai/gpt-oss-20b` | ✓ | ✓ | ✓ | 63 |
+| `Qwen/Qwen3.6-27B`, 4 bits | ✓ | ✓ | ✓ | 13 |
+| `Qwen/Qwen3.5-9B`, 4 bits | ✓ | ✓ | ✓ | 36 |
+| `Qwen/Qwen3-8B`, 4 bits | no | no | ✓ | |
+
+This shows that they work. It is too little to say which model is best. In all these runs every step reused all of the step before.
+
+**Start with gpt-oss-20b:** it is the quickest. To try one of the others:
+
+```bash
+ember serve Qwen/Qwen3.6-27B --max-seq 32768 --kv-cache-mb 3000 --prefix-cache-mb 3000
+ember serve Qwen/Qwen3.5-9B --quant q4 --max-seq 65536 --kv-cache-mb 8000 --prefix-cache-mb 8000
+```
+
+The 27B is slow on this card: it took 28 s until the first token of the very first message, then 0.4 to 2.1 s at each step. Its first start takes long too ([models](models.md#qwen35-to-38)).
+
+Tool calls work with Qwen2.5, Qwen3, Qwen3.5 to 3.8 and gpt-oss. Small models often answer in text where a call is expected.
 
 ## When it is slow
 
@@ -107,6 +122,7 @@ curl http://localhost:8000/v1/requests
 |---|---|---|
 | `read` is large, with `read_again` | something near the start of the prompt changes at every step, often a date or a time | move it to the end; the report shows the place |
 | `read_again` says there was no room | the conversation could not be kept | raise `--prefix-cache-mb` |
+| `read_again` speaks of a saved state | an older message was changed (Qwen3.5 to 3.8) | nothing, if you changed it yourself; [why](memory.md#qwen35-to-38-saved-states) |
 | `waited` is large | other requests were first | |
 | `woke` is large | the model was asleep | `--sleep-after off` keeps it on the GPU |
 

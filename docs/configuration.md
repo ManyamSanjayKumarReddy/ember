@@ -38,7 +38,7 @@ A request names the model it wants. If they do not all fit on the GPU, the one u
 ## Memory
 
 A model needs its weights, `kv-cache-mb` for the conversations, and about 1 GB to work in. The KV cache of Qwen2.5-1.5B takes 28 KB per token in 16 bits, that of the 7B 56 KB: the default of 2048 MB holds 75,000 or 37,000 tokens of all users together.
-When it is full, new requests wait.
+When it is full, new requests wait. More, with examples for a 24 GB card: [Memory](memory.md).
 
 ## Every setting
 

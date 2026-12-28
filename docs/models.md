@@ -8,6 +8,7 @@ Ember reads a model's `config.json` before it downloads the weights, and says at
 |---|---|---|
 | **Qwen2.5**, Qwen2 | `Qwen/Qwen2.5-7B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct` | measured on a GPU against vLLM, 0.5B to 7B, in 16 and 4 bits |
 | **gpt-oss** | `openai/gpt-oss-20b` | measured on a GPU against vLLM, in its own 4-bit format |
+| **Qwen3.5 to 3.8** | `Qwen/Qwen3.6-27B`, `Qwen/Qwen3.5-9B` | the 0.8B gives the same scores as `transformers`; the 9B and the 3.6-27B solved [coding tasks](agents.md#which-model) on a GPU in 4 bits. Qwen3.8 has the same design; we have checked only its chat template |
 | **Qwen3** | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-8B` | the 0.6B gives the same scores as Hugging Face `transformers`, on a CPU |
 | **SmolLM2** | `HuggingFaceTB/SmolLM2-135M-Instruct` | same scores as `transformers`; runs on a CPU and a GPU |
 | **Granite-MoE** | `ibm-granite/granite-3.1-1b-a400m-instruct` | same scores as `transformers`, on a CPU |
@@ -25,8 +26,16 @@ Models that others trained further from these run too, as long as their design i
 - **GGUF** files of Llama, Qwen2 and Qwen3 models, on a CPU. Not those of Llama 3.1 and later, which store their positions in another way: take the safetensors.
 - **Not read:** ready-made AWQ, GPTQ and FP8 weights. Take the original model with `--quant q4`.
 
-## Next
+## Qwen3.5 to 3.8
 
-- **The Qwen3.5 family:** the first after version 0.1. Its layers carry a running state, which needs another kind of cache.
+- **Text only.** These models can also see pictures. Ember does not load that part.
+- **Not the mixture-of-experts versions,** for example Qwen3.5-35B-A3B.
+- **No speculative decoding** with them, neither with `--draft` nor with the head inside the model: a wrong guess cannot be taken back from their running state.
+- **The 27B on a 24 GB card:** Ember makes 4-bit weights by itself. The first start downloads about 56 GB, makes the weights (9 minutes on an NVIDIA L4) and keeps another 16 GB on disk. Later starts took under 2 minutes.
+- **What 4 bits cost in quality** we have measured only for the 0.8B, where it is a lot for a small model: perplexity 19.7 instead of 18.3. Not yet for the 9B and the 27B.
 
-Not planned yet: models that see pictures, Gemma, DeepSeek, models for speech or for making pictures.
+How they use memory: [saved states](memory.md#qwen35-to-38-saved-states).
+
+## Not planned yet
+
+Models that see pictures, Gemma, DeepSeek, models for speech or for making pictures.

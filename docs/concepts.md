@@ -19,6 +19,7 @@ of the project's working log, which is not part of the public repository.
 - [Serving models on a GPU](#serving-models-on-a-gpu)
 - [Stage 10: Sleep, wake, and several models on one GPU](#stage-10-sleep-wake-and-several-models-on-one-gpu)
 - [Stage 11: Mixture of experts and gpt-oss](#stage-11-mixture-of-experts-and-gpt-oss)
+- [Models with a running state: Qwen3.5 to 3.8](#models-with-a-running-state-qwen35-to-38)
 
 ---
 
@@ -1370,3 +1371,18 @@ Average tokens per round of guessing and checking, the big model's own token inc
 
 ### Why guesses cost more with a mixture of experts
 In a dense model all tokens use the same weights, so checking 8 costs about as much as computing 1. With experts each token may choose others, and their weights must be read too. gpt-oss-20b: 15.8 ms for one row, 27.9 for eight.
+
+## Models with a running state: Qwen3.5 to 3.8
+
+### Running state (linear attention)
+Ordinary attention keeps a key and a value for every token and looks at all of them for each new one. The *gated linear attention* in three of four layers of Qwen3.5 to 3.8 keeps one matrix per head instead. Each token changes it: old content fades a little, new content is
+written in. Memory and work per token stay the same however long the text is. The price: the past is mixed into one matrix, so it cannot be cut back to an earlier token.
+
+### Hybrid model
+A model with both kinds of layers. In Qwen3.5, every fourth layer has ordinary attention, which finds exact places in the text; the others are cheap and carry the general sense.
+
+### Saved state
+A copy of the running states at one place in the text. A new request can start only from such a place, so what matters is *where* the copies are made: after the instructions, after the person's last message, before a reply and at its end. That is where an agent's next prompt goes on.
+
+### Solving a chunk at once
+Each token's change depends on the changes before it, which would mean one token after the other. Within a chunk of 64 tokens these dependencies are a triangular system of equations, which a GPU solves in one call, for all chunks together. Only the state is handed from chunk to chunk.

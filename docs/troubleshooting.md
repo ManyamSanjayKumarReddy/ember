@@ -11,7 +11,7 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 | **this CPU has no AVX2 …** | The CPU is older than 2013, or a virtual machine hides what it can. For QEMU and Proxmox choose the CPU type `host` |
 | **needs access: gated model** | Accept the licence on the model's page, then `huggingface-cli login` or set `HF_TOKEN` |
 | **needs … GB more on disk** | `HF_HOME=/other/disk ember serve ...` moves the cache |
-| **it does not fit on the GPU** | A smaller `--kv-cache-mb` (default 2048), `--quant q4`, or a smaller model |
+| **it does not fit on the GPU** | A smaller `--kv-cache-mb` (default 2048), `--quant q4`, or a smaller model ([Memory](memory.md)) |
 | **Ember cannot run this architecture** | See the list in the [quickstart](quickstart.md#4-choose-a-model) |
 | **AWQ or GPTQ weights** | Take the original model and `--quant q4` |
 | **The prompt has … tokens, but a conversation can have …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too. Agents often send 20,000 tokens or more |
