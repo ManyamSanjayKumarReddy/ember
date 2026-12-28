@@ -42,7 +42,7 @@ class KVStore:
         a thread too (Step 92)."""
         self.pool = pool
         _, layers, _, heads, dim = pool.k.shape
-        self.host = BlockPool(SimpleNamespace(n_layers=layers, n_kv_heads=heads, head_dim=dim),
+        self.host = BlockPool(SimpleNamespace(n_kv_layers=layers, n_kv_heads=heads, head_dim=dim),
                               max(1, max_bytes // pool.block_bytes()), pool.k.dtype,
                               arena=_Pinned(pool.k.device.type == "cuda"),
                               h_width=0 if pool.h is None else pool.h.shape[-1])

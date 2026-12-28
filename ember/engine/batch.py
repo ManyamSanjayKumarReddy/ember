@@ -29,6 +29,7 @@ from .sampler import Sampler, SamplingParams
 class GenerationStats:
     prompt_tokens: int = 0
     cached_tokens: int = 0         # prompt tokens reused from the prefix cache
+    no_state: int = 0              # prompt tokens whose keys and values were there, but no saved state to go on from (Step 123)
     completion_tokens: int = 0
     prefill_seconds: float = 0.0   # arrival -> first token (time to first token)
     decode_seconds: float = 0.0    # first token -> finished
@@ -99,6 +100,8 @@ class Sequence:
         self.history = list(prompt_ids)
         self.cache: KVCache | None = None
         self.computed = 0
+        self.places: list[int] = []        # a hybrid model's state is saved at these positions of the prompt (Step 123)
+        self.stopped_by: int | None = None  # the stop token that ended it, which is not in the history
         self.fill = len(prompt_ids)        # history[:fill] is read as a prompt (more after a pause, Step 94)
         # Speculative decoding (Steps 30, 107): the drafter's own state for this sequence, the recent acceptance
         # rate, and the guess for one position (length of the history then, token), compared without a check.
@@ -137,7 +140,8 @@ class Sequence:
     def next_tokens(self, budget: int) -> list[int]:
         """Tokens to feed this step: a prompt chunk, or the last sampled token."""
         if self.prefilling:
-            return self.history[self.computed:min(self.computed + budget, self.fill)]
+            stop = next((p for p in self.places if p > self.computed), self.fill)       # a step ends where a state is saved
+            return self.history[self.computed:min(self.computed + budget, self.fill, stop)]
         return [self.history[-1]]          # sampled last step, not yet in the cache
 
     def advance(self, n_fed: int, logits: torch.Tensor) -> None:
@@ -164,6 +168,7 @@ class Sequence:
     # ----------------------------------------------------------- output
     def _accept(self, token: int) -> None:
         if token in self.stop_ids:
+            self.stopped_by = token
             return self._finish("stop")
         self.stats.completion_tokens += 1
         self.history.append(token)
@@ -218,4 +223,6 @@ class Sequence:
 
     def cached_tokens(self) -> list[int]:
         """Exactly the tokens whose K/V are in the cache (for the prefix cache)."""
+        if self.computed == len(self.history) + 1 and self.stopped_by is not None and self.cache.state is not None:
+            return self.history + [self.stopped_by]     # the step launched ahead has read the stop token too (Step 80b)
         return self.history[:self.computed]

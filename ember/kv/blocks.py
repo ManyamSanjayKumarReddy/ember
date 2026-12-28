@@ -58,7 +58,7 @@ class BlockPool:
         or pinned RAM (ember/kv/store.py)."""
         if n_blocks < 1:
             raise ValueError("the KV pool needs at least one block")
-        shape = (n_blocks, cfg.n_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
+        shape = (n_blocks, cfg.n_kv_layers, BLOCK_SIZE, cfg.n_kv_heads, cfg.head_dim)
         # On a GPU (Step 55) the whole pool is reserved in GPU memory at once.
         empty = arena.empty if arena is not None else lambda s, d: torch.empty(s, dtype=d, device=device)
         self.k = empty(shape, dtype)
@@ -219,6 +219,9 @@ class KVCache:
         self._table = None           # int32 numpy copy of `blocks` for Rust, rebuilt on change
         self.n_registered = 0        # leading full blocks already offered to the prefix cache
         self.parent = b""            # fingerprint of the last of those
+        self.state = None            # ember.kv.state.RunState of a hybrid model (Step 123)
+        self.on_way: list = []       # names of the saved states this text passed when it was found in the cache
+        self.lost = 0                # tokens whose keys and values were there, but no state to go on from
 
     def __del__(self):
         self.free()
@@ -285,7 +288,10 @@ class KVCache:
     def copy_prefix(self, n: int, capacity: int) -> "KVCache":
         """A new cache holding this cache's first n positions. Nothing is copied: the blocks
         are shared, and copy-on-write keeps the two caches apart once either writes."""
+        if self.state is not None and n != self.state.length:
+            raise ValueError(f"this model's running state is at {self.state.length}, it cannot be cut back to {n}")
         out = KVCache(self.pool, capacity)
+        out.state = None if self.state is None else self.state.copy()
         out.blocks = [self.pool.share(b) for b in self.blocks[:BlockPool.blocks_for(n)]]
         out.length = n
         return out

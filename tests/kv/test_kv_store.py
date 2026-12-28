@@ -7,6 +7,8 @@ import random
 import sys
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import torch
 
 if not torch.cuda.is_available():
@@ -24,7 +26,7 @@ PATH = Path(os.environ.get("SMOLLM", ROOT / "models/SmolLM2-135M-Instruct"))
 
 
 class _Cfg:
-    n_layers, n_kv_heads, head_dim = 2, 1, 4
+    n_kv_layers, n_kv_heads, head_dim = 2, 1, 4
 
 
 def _value(tokens):
@@ -42,6 +44,7 @@ def test_random_conversations_keep_their_bytes():
     from ember.kv.prefix_cache import PrefixCache
 
     class Model:
+        cfg = SimpleNamespace(hybrid=False)
         def __init__(self):
             self.pool = BlockPool(_Cfg, 24, torch.float32, DEV)
 

@@ -174,7 +174,7 @@ def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, re
     cfg = ModelConfig.from_dir(model)
     full, small, _ = sizes(model)
     weights = small if c.quant == "q4" else 2 * full if c.dtype == "float32" else full
-    per_token = 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim * (4 if c.dtype == "float32" else 2)
+    per_token = 2 * cfg.n_kv_layers * cfg.n_kv_heads * cfg.head_dim * (4 if c.dtype == "float32" else 2)
     max_seq = min(max_seq, cfg.max_position_embeddings)
     pool = kv_cache_mb * 2**20
     gb = lambda n: f"{n / 1e9:.1f} GB"  # noqa: E731

@@ -58,7 +58,7 @@ class Reports:
         self.seen.append(me)
         return me, before
 
-    def why_read(self, prompt: np.ndarray, cached: int, before: list[Seen], unloaded: bool, enabled: bool) -> str | None:
+    def why_read(self, prompt: np.ndarray, cached: int, before: list[Seen], unloaded: bool, enabled: bool, no_state: int = 0) -> str | None:
         """Why tokens that this key had sent before were read again; None: nothing worth a sentence."""
         if len(prompt) - cached < WORTH or not before:
             return None
@@ -74,6 +74,8 @@ class Reports:
                 return again + "the model had been unloaded, and its conversations with it"
             if not any(s.done for s in like):
                 return again + "another request was still reading the same text"
+            if no_state >= min(WORTH, forgotten):
+                return again + f"this kind of model can only go on from a place where its state was saved; the last one before the change was at token {cached:,}"
             return again + "there was no room to keep them. A larger --prefix-cache-mb, --kv-cache-mb or --kv-ram-mb keeps more"
         # the start is the same up to n; is what follows the old text behind a change?
         moved = max(goes_on(s.tokens[n:], prompt[n:]) for s in like[-4:])
@@ -90,7 +92,7 @@ class Reports:
         read = max(0.0, stats.prefill_seconds - stats.waited_seconds)
         wake = wake or 0.0
         waited = max(0.0, total - stats.decode_seconds - read - wake)
-        why = self.why_read(prompt, stats.cached_tokens, before, found == "unloaded", enabled)
+        why = self.why_read(prompt, stats.cached_tokens, before, found == "unloaded", enabled, stats.no_state)
         report = {
             "id": rid, "time": round(time.time(), 1),
             "seconds": {"total": round(total, 3), "waited": round(waited, 3), "woke": round(wake, 3), "read": round(read, 3), "wrote": round(stats.decode_seconds, 3)},

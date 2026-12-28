@@ -23,8 +23,9 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from ..kv.blocks import BLOCK_SIZE, BlockPool, KVCache, _to_dev
+from ..kv.state import RunState
 from ..quant.linear import SMALL_M, Int8Embedding, Int8Linear, fuse, linear
-from . import moe
+from . import delta, moe
 from .config import ModelConfig
 from .graphs import PREFILL_FROM, DecodeGraphs, DecodeMeta, _rows_into
 from .layers import apply_rope, build_rope_tables, rms_norm
@@ -60,9 +61,9 @@ class LayerWeights:
     # Q, K and V projections stacked into one matrix (and gate + up likewise), so
     # each needs a single matmul call instead of several (BUILD_LOG Step 15).
     attn_norm: torch.Tensor
-    wqkv: torch.Tensor            # [(H + 2*KVH) * D, d]
+    wqkv: torch.Tensor | None     # [(H + 2*KVH) * D, d]; with a gate (Qwen3.5) H * D more rows
     bqkv: torch.Tensor | None
-    wo: torch.Tensor
+    wo: torch.Tensor | None
     q_norm: torch.Tensor | None
     k_norm: torch.Tensor | None
     mlp_norm: torch.Tensor
@@ -72,6 +73,8 @@ class LayerWeights:
     bo: torch.Tensor | None = None    # Step 104, gpt-oss: a bias for wo,
     sinks: torch.Tensor | None = None   # and [H]: one more score per head, that belongs to no token
     window: int = 0                   # how many positions a token sees, itself included (0: all)
+    delta: delta.DeltaWeights | None = None     # Step 123: linear attention instead of wqkv and wo
+    at: int = 0                       # which layer of the KV pool (or of the running state) this one writes
 
 
 class Transformer:
@@ -99,11 +102,14 @@ class Transformer:
             a = p + "self_attn."
             biases = [opt(a + n + "_proj.bias") for n in "qkv"]
             experts = moe.take(weights, p, cfg, fused)
+            linear_layer = bool(cfg.linear_layers) and cfg.linear_layers[i]
+            before = sum(cfg.linear_layers[:i])
             self.layers.append(LayerWeights(
                 attn_norm=w(p + "input_layernorm.weight"),
-                wqkv=fused(p + "wqkv", [a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"]),
+                wqkv=None if linear_layer else
+                fused(p + "wqkv", [a + n + "_proj.weight" for n in ("qkvg" if cfg.attn_gate else "qkv")]),
                 bqkv=torch.cat(biases) if biases[0] is not None else None,
-                wo=w(a + "o_proj.weight"),
+                wo=None if linear_layer else w(a + "o_proj.weight"),
                 q_norm=opt(a + "q_norm.weight"),
                 k_norm=opt(a + "k_norm.weight"),
                 mlp_norm=w(p + "post_attention_layernorm.weight"),
@@ -114,6 +120,8 @@ class Transformer:
                 bo=opt(a + "o_proj.bias"),
                 sinks=opt(a + "sinks"),
                 window=cfg.windows[i] if cfg.windows else 0,
+                delta=delta.take(weights, p) if linear_layer else None,
+                at=before if linear_layer else i - before,
             ))
         self.has_moe = any(L.moe is not None for L in self.layers)
         self.final_norm = w("model.norm.weight")
@@ -235,6 +243,17 @@ class Transformer:
                 def add(name: str, t: torch.Tensor) -> None:
                     for new, part in moe.rename_granite(cfg, raw_cfg, name, t):
                         plain(new, part)
+            elif cfg.hybrid:
+                if quant == "q4":
+                    raise ValueError("4-bit weights for Qwen3.5 models are not there yet")
+                plain = add
+
+                def add(name: str, t: torch.Tensor) -> None:
+                    for new, part in delta.rename(cfg, name, t):
+                        if new.endswith((".A_log", ".dt_bias")):
+                            weights[new] = part.to(device=device, dtype=torch.float32)
+                        else:
+                            plain(new, part)
             # Big models split weights across several files ("shards") listed in an index.
             index = model_dir / "model.safetensors.index.json"
             if index.exists():
@@ -280,7 +299,7 @@ class Transformer:
                 print(f"warning: --prefill w8a8 unavailable: {reason}; using w8a16", file=sys.stderr)
             mode = "w8a16" if reason else "w8a8"
         for L in self.layers:
-            for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down):
+            for w in (L.wqkv, L.wo, L.w_gate_up, L.w_down) + ((L.delta.w_in, L.delta.wo) if L.delta else ()):
                 if isinstance(w, Int8Linear):
                     w.prefill = mode if w8a8_group(w.shape[1]) else "w8a16"
         # Whole layers in Rust (Steps 35, 41) for Llama/Qwen2-style float32 layers whose
@@ -331,7 +350,7 @@ class Transformer:
 
     def kv_block_bytes(self) -> int:
         c, width = self.cfg, self.tap.width if self.tap else 0
-        return BLOCK_SIZE * (2 * c.n_layers * c.n_kv_heads * c.head_dim + width) * torch.tensor([], dtype=self.dtype).element_size()
+        return BLOCK_SIZE * (2 * c.n_kv_layers * c.n_kv_heads * c.head_dim + width) * torch.tensor([], dtype=self.dtype).element_size()
 
     def kv_pool(self) -> BlockPool:
         """This model's KV block pool, made on first use."""
@@ -357,13 +376,16 @@ class Transformer:
     def new_cache(self, max_seq: int | None = None) -> KVCache:
         """An empty cache for up to max_seq positions (default: the model's). Takes no memory
         until written: blocks come from the pool as positions are filled."""
-        return KVCache(self.kv_pool(), max_seq or self.max_seq)
+        cache = KVCache(self.kv_pool(), max_seq or self.max_seq)
+        if self.cfg.hybrid:
+            cache.state = RunState.empty(self.cfg, self.dtype, self.device)
+        return cache
 
     def weight_bytes(self) -> int:
         seen, total = set(), 0
         tensors = [self.embed, self.final_norm, self.lm_head]
         for L in self.layers:
-            tensors += [t for name, t in vars(L).items() if t is not None and name != "window"]
+            tensors += [t for name, t in vars(L).items() if t is not None and name not in ("window", "at")]
         for t in tensors:
             if id(t) not in seen:
                 seen.add(id(t))
@@ -565,6 +587,8 @@ class Transformer:
                                       splits=1 if self.attention_splits == "off" else None, **only)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
+        if self.cfg.hybrid:
+            return False                    # no kernels for these layers yet (ROADMAP 5.9)
         if self.attention_kernel == "off" or (self.fused_prompts == "off" and any(T != 1 for T in lens)):
             return False
         return self.attention_kernel == "on" or self.device.type == "cuda"
@@ -609,7 +633,7 @@ class Transformer:
 
         # Project every token of every sequence at once (one fused matmul):
         # this is where batching pays off, since the weights are read once.
-        q, k, v = linear(x, L.wqkv, L.bqkv).split([H * D, KVH * D, KVH * D], dim=-1)
+        q, k, v, *gate = linear(x, L.wqkv, L.bqkv).split([H * D, KVH * D, KVH * D] + [H * D] * cfg.attn_gate, dim=-1)
         q = q.reshape(N, H, D)
         k = k.reshape(N, KVH, D)
         v = v.reshape(N, KVH, D)
@@ -637,6 +661,8 @@ class Transformer:
                                      layer_idx, cache, start))
             off += T
         out = outs[0] if len(outs) == 1 else torch.cat(outs)
+        if gate:
+            out = out * gate[0].sigmoid()
         return linear(out, L.wo, L.bo)
 
     def _attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
@@ -647,6 +673,8 @@ class Transformer:
         H, KVH, D = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
         G = H // KVH
 
+        L = self.layers[layer_idx]
+        layer_idx = L.at
         # Save this step's keys/values in the sequence's blocks, then read back everything
         # seen so far through its block table (paged KV cache, Step 53).
         S = start + T
@@ -676,7 +704,6 @@ class Transformer:
         # Causal mask: the token at absolute position (start+i) must not
         # see keys at positions > start+i. When decoding (T == 1) the single
         # new token may see everything, so no mask is needed.
-        L = self.layers[layer_idx]
         if T > 1 or L.window:
             q_pos = torch.arange(start, S, device=dev).unsqueeze(1)     # [T, 1]
             k_pos = torch.arange(S, device=dev).unsqueeze(0)            # [1, S]
@@ -706,7 +733,9 @@ class Transformer:
         for i, L in enumerate(self.layers):
             if self.tap is not None and i in self.tap.layers:
                 states.append(x)
-            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, seqs, lens, cos, sin)
+            h = rms_norm(x, L.attn_norm, eps)
+            x = x + (L.delta(h, self.cfg, [c.state for _, c, _ in seqs], L.at, lens) if L.delta is not None else
+                     self._attention(h, L, i, seqs, lens, cos, sin))
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
         if states:
             at = torch.tensor([(c.blocks[p // BLOCK_SIZE], p % BLOCK_SIZE) for (_, c, s), T in zip(seqs, lens)
@@ -761,6 +790,11 @@ class Transformer:
                 raise ValueError(f"positions {cache.length}..{start - 1} were never filled")
         if len({id(c) for _, c, _ in seqs}) < len(seqs):
             raise ValueError("one cache appears twice in the batch")
+        for _, cache, start in seqs if self.cfg.hybrid else ():
+            if start == 0:
+                cache.state.reset()
+            elif start != cache.state.length:
+                raise ValueError(f"this model's running state is at {cache.state.length}, it cannot go on from {start}")
         for (_, cache, start), T in zip(seqs, lens):
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
@@ -810,9 +844,13 @@ class Transformer:
                 cache.length = start + T
             return out(logits)
         else:
+            for _, cache, _ in seqs if self.cfg.hybrid else ():
+                cache.state.length = -1                     # until the step is complete
             x = self._plain_layers(x, seqs, lens, cos, sin)
         for (_, cache, start), T in zip(seqs, lens):
             cache.length = start + T
+            if cache.state is not None:
+                cache.state.length = start + T
 
         if out_rows is None:
             # Row index of each sequence's last token in the stacked matrix.

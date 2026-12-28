@@ -30,7 +30,7 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 # product ends up depending on the *distance* between the two positions.
 # ----------------------------------------------------------------------------
 def build_rope_tables(cfg: ModelConfig, max_seq: int) -> tuple[torch.Tensor, torch.Tensor]:
-    D = cfg.head_dim
+    D = int(cfg.head_dim * cfg.rope_part)
     inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
     inv_freq = _apply_rope_scaling(inv_freq, cfg.rope_scaling, cfg.rope_theta)
     positions = torch.arange(max_seq, dtype=torch.float64)
@@ -82,6 +82,9 @@ def _apply_rope_scaling(inv_freq: torch.Tensor, scaling: dict | None, theta: flo
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """x: [T, heads, D]; cos/sin: [T, D/2] for the positions of these T tokens."""
+    turned = 2 * cos.shape[-1]
+    if turned < x.shape[-1]:                             # Qwen3.5 rotates the first quarter of each head
+        return torch.cat([apply_rope(x[..., :turned], cos, sin), x[..., turned:]], dim=-1)
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     cos, sin = cos[:, None, :], sin[:, None, :]          # broadcast over heads

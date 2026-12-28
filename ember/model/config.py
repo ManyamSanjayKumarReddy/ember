@@ -25,6 +25,8 @@ SUPPORTED_ARCHITECTURES = {
     "Qwen3MoeForCausalLM",       # Step 103: mixture of experts (ember/model/moe.py)
     "GraniteMoeForCausalLM",
     "GptOssForCausalLM",         # Step 104: gpt-oss-20b (ember/model/mxfp4.py)
+    "Qwen3_5ForConditionalGeneration",      # Step 123: Qwen3.5 to 3.8, text only (ember/model/delta.py)
+    "Qwen3_5ForCausalLM",
 }
 
 
@@ -53,6 +55,33 @@ class ModelConfig:
     # gpt-oss (Step 104)
     windows: list[int] = field(default_factory=list)    # per layer: how many positions a token sees (0: all); empty: all 0
     swiglu_limit: float = 0.0           # the MLP's gate and up are clamped to this
+    # Qwen3.5 (Step 123): most layers keep a running state instead of keys and values (ember/model/delta.py)
+    linear_layers: list[bool] = field(default_factory=list)     # per layer; empty: none
+    linear_k_heads: int = 0
+    linear_v_heads: int = 0
+    linear_k_dim: int = 0
+    linear_v_dim: int = 0
+    linear_conv: int = 0                # how many tokens the small convolution sees
+    rope_part: float = 1.0              # the part of each head that is rotated
+    attn_gate: bool = False             # ordinary attention's output is multiplied by a gate
+
+    @property
+    def hybrid(self) -> bool:
+        return any(self.linear_layers)
+
+    @property
+    def n_kv_layers(self) -> int:
+        """Layers that keep keys and values."""
+        return self.n_layers - sum(self.linear_layers)
+
+    @property
+    def linear_channels(self) -> int:
+        return 2 * self.linear_k_heads * self.linear_k_dim + self.linear_v_heads * self.linear_v_dim
+
+    def state_bytes(self) -> int:
+        """One running state in float32 (0: this model has none)."""
+        return 4 * sum(self.linear_layers) * (self.linear_v_heads * self.linear_k_dim * self.linear_v_dim
+                                              + max(0, self.linear_conv - 1) * self.linear_channels)
 
     @classmethod
     def from_dir(cls, model_dir: str | Path) -> "ModelConfig":
@@ -66,12 +95,15 @@ class ModelConfig:
                 f"Supported: {sorted(SUPPORTED_ARCHITECTURES)}"
             )
 
+        if "text_config" in raw:            # a model that also reads pictures: its text part
+            raw = {"tie_word_embeddings": raw.get("tie_word_embeddings", False), **raw["text_config"]}
         n_heads = raw["num_attention_heads"]
         model_type = raw.get("model_type", "llama")
 
         # transformers 5 writes theta and the scaling together, under another name (Step 119c)
         rope = dict(raw.get("rope_parameters") or raw.get("rope_scaling") or {})
         theta = rope.pop("rope_theta", None) or raw.get("rope_theta", 10000.0)
+        part = rope.pop("partial_rotary_factor", None) or raw.get("partial_rotary_factor") or 1.0
         if rope.get("rope_type", rope.get("type", "default")) == "default":
             rope = {}
         # Mistral 7B v0.1 lets a token see only the last 4,096: the same as everything, up to there
@@ -89,6 +121,13 @@ class ModelConfig:
             elif isinstance(ids, list):
                 eos.update(ids)
 
+        hybrid = {}
+        if model_type.startswith("qwen3_5"):
+            hybrid = dict(linear_layers=[kind == "linear_attention" for kind in raw["layer_types"]],
+                          linear_k_heads=raw["linear_num_key_heads"], linear_v_heads=raw["linear_num_value_heads"],
+                          linear_k_dim=raw["linear_key_head_dim"], linear_v_dim=raw["linear_value_head_dim"],
+                          linear_conv=raw["linear_conv_kernel_dim"], rope_part=part, attn_gate=True)
+
         return cls(
             vocab_size=raw["vocab_size"],
             hidden_size=raw["hidden_size"],
@@ -103,7 +142,7 @@ class ModelConfig:
             max_position_embeddings=longest,
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
             qkv_bias=raw.get("attention_bias", model_type == "qwen2"),
-            qk_norm=model_type in ("qwen3", "qwen3_moe"),
+            qk_norm=model_type in ("qwen3", "qwen3_moe") or bool(hybrid),
             eos_token_ids=sorted(eos),
             model_type=model_type,
             n_experts=raw.get("num_experts", raw.get("num_local_experts", 0)) or 0,
@@ -112,6 +151,7 @@ class ModelConfig:
             windows=[raw["sliding_window"] if kind == "sliding_attention" else 0 for kind in raw["layer_types"]]
             if model_type == "gpt_oss" else [],
             swiglu_limit=raw.get("swiglu_limit", 7.0) if model_type == "gpt_oss" else 0.0,
+            **hybrid,
         )
 
     def param_count(self) -> int:

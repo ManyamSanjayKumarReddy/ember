@@ -97,7 +97,9 @@ class Sleeper:
             if not (borrowed and m is drafter):
                 owners.append((m, ["embed"]))
             for L in m.layers:
-                owners.append((L, [n for n in vars(L) if n not in ("moe", "window")]))
+                owners.append((L, [n for n in vars(L) if n not in ("moe", "window", "delta", "at")]))
+                if L.delta is not None:
+                    owners.append((L.delta, list(vars(L.delta))))
                 if L.moe is not None:
                     owners.append((L.moe, list(L.moe.ARRAYS)))
                     owners += [(e, list(vars(e))) for e in getattr(L.moe, "experts", ())]

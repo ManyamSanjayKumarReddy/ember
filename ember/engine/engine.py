@@ -31,6 +31,7 @@ import torch
 from ..hosting.host_memory import free_ram_mb
 from ..kv.blocks import BLOCK_SIZE
 from ..kv.prefix_cache import PrefixCache
+from ..kv.state import places
 from ..model.graphs import MAX_LOGIT_ROWS, DecodeGraphs
 from ..model.tokenizer import Tokenizer
 from ..model.transformer import Transformer
@@ -156,11 +157,14 @@ class Engine:
                  prefix_cache_mb: int = 512, max_batch: int = 8,
                  draft: str | None = None, spec_k: int | None = None, adaptive: bool = True,
                  prefill: str = "auto", kv_cache_mb: int = 2048, device: str = "cpu",
-                 sleepable: bool = False, kv_ram_mb: int | None = None):
+                 sleepable: bool = False, kv_ram_mb: int | None = None,
+                 state_ram_mb: int | None = None):
         """sleepable (Step 91): the model can leave the GPU (`sleep`) and come back (`wake`, or the next request).
         kv_ram_mb (Step 92): RAM for cached conversations that leave the GPU, pinned at the start (default if
         sleepable: a quarter of the free RAM, at most 4096, on a CPU at most prefix_cache_mb; else 0: they are
-        forgotten)."""
+        forgotten).
+        state_ram_mb (Step 123): RAM for the saved states of a hybrid model such as Qwen3.5 (default: as much as prefix_cache_mb on a
+        CPU, a quarter of the free RAM on a GPU, at most 4096)."""
         torch.set_num_threads(threads or DEFAULT_THREADS)
         self.model_dir = Path(model_dir)
         self.name = self.model_dir.name
@@ -170,6 +174,10 @@ class Engine:
                                        quant=quant, prefill=prefill, kv_cache_mb=kv_cache_mb,
                                        device=device)
         draft = None if draft == "none" else draft
+        if draft and self.model.cfg.hybrid:         # a wrong guess is taken back by cutting the cache, and a running state cannot be cut
+            if draft != "ngram":
+                raise ValueError(f"{self.name} does not work with a draft model yet")
+            draft = None
         dm = None                           # the drafter's model
         if draft and draft != "ngram":
             if eagle.is_head(draft):        # Step 109; before the KV pool is made: it gets the tap's part
@@ -198,13 +206,18 @@ class Engine:
         if kv_ram_mb is None:
             kv_ram_mb = min(4096 if self.model.device.type == "cuda" else prefix_cache_mb, free_ram_mb() // 4) \
                 if sleepable else 0
-        self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024, kv_ram_mb * 1024 * 1024)
+        if state_ram_mb is None:
+            state_ram_mb = min(4096, free_ram_mb() // 4) if self.model.device.type == "cuda" else prefix_cache_mb
+        self.prefix_cache = PrefixCache(self.model, prefix_cache_mb * 1024 * 1024, kv_ram_mb * 1024 * 1024,
+                                        state_ram_mb * 1024 * 1024)
 
         stop_ids = set(self.cfg.eos_token_ids)
         eos = self.tokenizer.token_id(self.tokenizer.eos_token)
         if eos is not None:
             stop_ids.add(eos)
         self.stop_ids = stop_ids
+        t = self.tokenizer                  # where a chat's messages begin (Step 123)
+        self._marks = (t.token_id("<|im_start|>"), t.token_id("<tool_response>"), t.token_id("user"))
 
         # Step 71: all sequences of a step sample at once, where the logits are.
         self.seen = SeenTokens(max_batch, self.cfg.vocab_size, self.model.device)
@@ -295,7 +308,7 @@ class Engine:
             seq.spec_peek = None
             self.seen.give_back(seq.slot)
             seq.slot = None
-            self.prefix_cache.release(seq.cache, seq.cached_tokens())
+            self.prefix_cache.release(seq.cache, seq.cached_tokens(), seq.places)
             seq.cache, seq.computed, seq.fill = None, 0, len(seq.history)
         self.waiting = paused + self.waiting
 
@@ -321,7 +334,8 @@ class Engine:
     def sleep_ram_bytes(self) -> int:
         """RAM held only for sleeping: the copy of the weights and the conversations that left the device."""
         s, store = self.model.sleeper, self.prefix_cache.store
-        return (s.host.nbytes if s is not None and s.host is not None else 0) + (store.ram_bytes() if store else 0)
+        return (s.host.nbytes if s is not None and s.host is not None else 0) + (store.ram_bytes() if store else 0) \
+            + (self.prefix_cache.states.nbytes() if self.prefix_cache.states is not None else 0)
 
     def wake(self) -> float:
         return self.model.sleeper.wake() if self.asleep else 0.0
@@ -329,8 +343,11 @@ class Engine:
     # ------------------------------------------------- continuous batching
     def new_sequence(self, prompt_ids: list[int], params: SamplingParams,
                      on_chunk=None) -> Sequence:
-        return Sequence(prompt_ids, params, tokenizer=self.tokenizer, stop_ids=self.stop_ids,
-                        max_seq=self.max_seq, on_chunk=on_chunk)
+        seq = Sequence(prompt_ids, params, tokenizer=self.tokenizer, stop_ids=self.stop_ids,
+                       max_seq=self.max_seq, on_chunk=on_chunk)
+        if self.prefix_cache.states is not None:
+            seq.places = places(seq.prompt, *self._marks)
+        return seq
 
     def submit(self, seq: Sequence) -> None:
         pool = self.model.kv_pool()
@@ -417,6 +434,7 @@ class Engine:
             seq.computed = reused
             if tokens is seq.prompt:                # not after a pause (Step 94)
                 seq.stats.cached_tokens = reused
+                seq.stats.no_state = seq.cache.lost
                 seq.stats.waited_seconds = time.perf_counter() - seq.t_arrival
             seq.slot, seq.seen_done = self.seen.take(clear=False), 0
             new_slots.append(seq.slot)
@@ -436,7 +454,7 @@ class Engine:
             seq.slot = None
         # cached_tokens() is exactly what the cache holds, so the stored entry is
         # consistent even if the request was cancelled midway.
-        self.prefix_cache.release(seq.cache, seq.cached_tokens())
+        self.prefix_cache.release(seq.cache, seq.cached_tokens(), seq.places)
         for d in self._drafters():
             d.retire(seq)
         # The prefix cache (if anything) holds the caches now; dropping the sequence's references
@@ -603,6 +621,8 @@ class Engine:
         for seq, _ in batch:
             # newly completed blocks become findable for other requests right away (Step 54)
             self.prefix_cache.note(seq.cache, seq.history, seq.computed)
+            if seq.computed in seq.places:
+                self.prefix_cache.save_state(seq.cache, seq.history)
         self._cleanup()
         if STEP_LOG_MS and (time.perf_counter() - t0) * 1e3 > STEP_LOG_MS:
             self._log_step(t0, t1, t2, batch, n_waiting)
