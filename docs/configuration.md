@@ -171,7 +171,7 @@ models:
 
 ## Environment variables without a setting
 
-| | |
+| Variable | What it sets |
 |---|---|
 | `EMBER_API_KEY` | the API key, or several with commas ([keys](api.md#keys)) |
 | `EMBER_CONFIG` | the file, as `--config` |

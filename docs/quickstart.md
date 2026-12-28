@@ -1,11 +1,23 @@
 # Quickstart
 
-You need Linux (glibc 2.28 or newer: Debian 10, Ubuntu 20.04, RHEL 8 and later), Python 3.10 or newer and an x86-64 CPU from 2013 or later (AVX2). For a GPU:
-NVIDIA, 2020 or later (compute capability 8.0+: RTX 30, A10, L4, A100, H100 …).
+Install Ember, start a model and talk to it.
+
+## What you need
+
+| Part | What it must be |
+|---|---|
+| **System** | Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8 and later) |
+| **Python** | 3.10 or newer |
+| **CPU** | x86-64, from 2013 or later (AVX2) |
+| **GPU** (optional) | NVIDIA, 2020 or later: RTX 30, A10, L4, A100, H100 and newer (compute capability 8.0+) |
 
 ## 1. Install
 
-In a fresh environment (`python3 -m venv env && . env/bin/activate`):
+Make a fresh environment, then install:
+
+```bash
+python3 -m venv env && . env/bin/activate
+```
 
 | Your machine | Command |
 |---|---|
@@ -23,7 +35,8 @@ In a fresh environment (`python3 -m venv env && . env/bin/activate`):
 ember serve Qwen/Qwen2.5-1.5B-Instruct
 ```
 
-Ember downloads the model (3 GB) into the usual Hugging Face cache, says which device and number format it chose, and serves a chat page at <http://localhost:8000>.
+Ember downloads the model (3 GB), says which device it chose, and serves a chat page. Open <http://localhost:8000> and say hello.
+
 On a small CPU machine take `Qwen/Qwen2.5-0.5B-Instruct`, or for a first test `HuggingFaceTB/SmolLM2-135M-Instruct` (0.3 GB; it knows little).
 
 In the terminal instead:
@@ -33,22 +46,19 @@ ember chat Qwen/Qwen2.5-0.5B-Instruct
 ember run "Why is the sky blue?" --model Qwen/Qwen2.5-0.5B-Instruct
 ```
 
-## 3. Use it from a program
+## 3. Use it
 
-Any OpenAI client works, with the base URL `http://localhost:8000/v1`:
-
-```bash
-curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "Say hello"}]}'
-```
-
-More in [API](api.md) and in [`examples/`](../examples).
+| You want to | Read |
+|---|---|
+| give a **coding agent** your own model | [Coding agents](agents.md) |
+| **chat**, or call it from **your own program** | [Chat and your own apps](apps.md) |
+| see every endpoint and field | [API](api.md) |
 
 ## 4. Choose a model
 
 A model is a name from huggingface.co, a folder or a `.gguf` file:
 
-| | |
+| You write | You get |
 |---|---|
 | `Qwen/Qwen2.5-7B-Instruct` | the newest version on huggingface.co |
 | `Qwen/Qwen2.5-7B-Instruct@a09a354` | one version, by its commit |

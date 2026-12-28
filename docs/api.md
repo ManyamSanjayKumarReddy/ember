@@ -2,7 +2,7 @@
 
 `ember serve` speaks OpenAI's HTTP API at `http://localhost:8000/v1`.
 
-| | |
+| Endpoint | What it does |
 |---|---|
 | `POST /v1/chat/completions` | chat, with or without `stream` |
 | `POST /v1/completions` | plain text to continue |
@@ -13,8 +13,7 @@
 | `GET /metrics` | numbers for Prometheus |
 | `GET /` | the chat page |
 
-**Fields it knows:** `model`, `messages` (text; not images), `prompt`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`, `tools`, `tool_choice` (`auto` or `none`); and `top_k`, `min_p`,
-`repetition_penalty`, `ignore_eos`, `continue_final_message`, `chat_template_kwargs` (for Qwen3: `{"enable_thinking": false}`) as vLLM has them. **Not there yet:** structured output, `tool_choice: "required"`, `n` above 1, `logprobs`, pictures: a request with one of these gets status 400 and the reason. Embeddings are missing too. Other fields are ignored.
+## Send a message
 
 ```python
 from openai import OpenAI
@@ -25,6 +24,21 @@ stream = client.chat.completions.create(model="Qwen/Qwen2.5-0.5B-Instruct", stre
 for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
+
+## Fields
+
+| For | Fields |
+|---|---|
+| the text | `model`, `messages` (text; not images), `prompt` |
+| the length | `max_tokens` or `max_completion_tokens`, `stop`, `ignore_eos` |
+| chance | `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` |
+| streaming | `stream`, `stream_options.include_usage` |
+| tools | `tools`, `tool_choice` (`auto` or `none`) |
+| the chat's form | `continue_final_message`, `chat_template_kwargs` (for Qwen3: `{"enable_thinking": false}`) |
+
+**Not there yet:** structured output, `tool_choice: "required"`, `n` above 1, `logprobs` and pictures. A request with one of these gets status 400 and the reason. Embeddings are missing too. Other fields are ignored.
+
+**Good to know**
 
 - `max_tokens`: 512 when it is missing (with `tools`: no limit); -1 means until the model ends, as far as there is room (at most a quarter of `--kv-cache-mb` for one reply). Long replies share the memory: if it runs out, the request that came last pauses and goes on later, with the same text (`usage.ember.stepped_back`).
 - `continue_final_message: true`: the last message is a reply that was cut, and the model goes on where it ends. Not for gpt-oss.

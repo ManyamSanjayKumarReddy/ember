@@ -1,5 +1,5 @@
 // A stand-in for PyTorch's header (BUILD_LOG Step 116): just what our .cu files use of it. Compiled against this, the kernels are one
-// file for every PyTorch and Python version. The tensors come from ember/q4_marlin.py as plain structs, the stream as a number.
+// file for every PyTorch and Python version. The tensors come from ember/gpu/q4_marlin.py as plain structs, the stream as a number.
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -7,7 +7,7 @@
 #include <cstring>
 #include <type_traits>
 
-struct EmberTensor {            // nine numbers of 8 bytes, as _args in ember/q4_marlin.py writes them
+struct EmberTensor {            // nine numbers of 8 bytes, as _args in ember/gpu/q4_marlin.py writes them
     void* data;
     int64_t dim, type, device, contiguous;      // device: -1 = the CPU
     int64_t size[4];

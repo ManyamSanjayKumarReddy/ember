@@ -1,0 +1,191 @@
+"""Step 120a: tool calling. What goes into the templates (against transformers' own rendering), what comes out of the decoders for good and
+broken calls, and a server with a real model. GPT_OSS and QWEN3: folders with at least the tokenizers of those models."""
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from ember.engine.batch import Sequence  # noqa: E402
+from ember.engine.sampler import SamplingParams  # noqa: E402
+from ember.model.tokenizer import Tokenizer  # noqa: E402
+
+
+def cached(name):
+    found = sorted((Path.home() / ".cache/huggingface/hub" / ("models--" + name.replace("/", "--")) / "snapshots").glob("*"))
+    return found[-1] if found else None
+
+
+QWEN = ROOT / "models/Qwen2.5-0.5B-Instruct"
+QWEN3 = Path(os.environ["QWEN3"]) if "QWEN3" in os.environ else cached("Qwen/Qwen3-0.6B")
+GPT_OSS = Path(os.environ["GPT_OSS"]) if "GPT_OSS" in os.environ else cached("openai/gpt-oss-20b")
+
+TOOLS = [{"type": "function", "function": {
+    "name": "read_file", "description": "Reads a file. Returns <lines> & their numbers, für alle",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "the file"}, "first": {"type": "integer"}},
+                   "required": ["path"]}}}]
+CALLED = [
+    {"role": "system", "content": "You help."}, {"role": "user", "content": "What is in a.py?"},
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+        "name": "read_file", "arguments": "{\"path\": \"a.py\", \"first\": 1}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "1: print('<ü>')"}]
+
+
+def play(folder, text, tools=("read_file",), reason_cut=False, ask="hi"):
+    """The model writes `text`; what comes out? -> (content, thinking, calls, problem, finish reason)"""
+    tk = Tokenizer(folder)
+    prompt = tk.encode_chat([{"role": "user", "content": ask}])
+    ids = tk.encode(text, add_special_tokens=False)
+    end = tk.token_id("<|call|>") if tk.tool_form == "harmony" else tk.token_id("<|im_end|>")
+    stops = {i for i in (end, tk.token_id("<|return|>")) if i is not None}
+    seq = Sequence(prompt, SamplingParams(max_tokens=len([i for i in ids if i not in stops]) if reason_cut else 9999, tools=tools),
+                   tokenizer=tk, stop_ids=stops, max_seq=20000)
+    for i in [*ids, *([] if reason_cut else [end])]:
+        if seq.done:
+            break
+        seq.take(i)
+    out = seq.drain()
+    return ("".join(c.text for c in out), "".join(c.thinking for c in out), [(c.name, json.loads(c.arguments)) for x in out for c in x.calls],
+            out[-1].problem, out[-1].finish_reason)
+
+
+def test_templates():
+    """The same prompt as transformers makes, with tools, a call and its result."""
+    from transformers import AutoTokenizer
+    for folder in (QWEN, QWEN3, GPT_OSS):
+        if folder is None:
+            continue
+        theirs = json.loads(json.dumps(CALLED))
+        theirs[2]["tool_calls"][0]["function"]["arguments"] = {"path": "a.py", "first": 1}
+        want = AutoTokenizer.from_pretrained(folder).apply_chat_template(theirs, tools=TOOLS, add_generation_prompt=True, tokenize=False)
+        got = Tokenizer(folder).apply_chat_template(CALLED, tools=TOOLS)
+        assert got == want, f"{folder}\n{got}\n---\n{want}"
+
+
+def test_messages():
+    tk = Tokenizer(QWEN)
+    assert "Be brief" in tk.apply_chat_template([{"role": "developer", "content": "Be brief"}, {"role": "user", "content": "x"}])
+    bad = [
+        ([{"role": "critic", "content": "x"}], "role 'critic'"),
+        ([*CALLED[:3], {**CALLED[3], "tool_call_id": "zz"}], "'zz'"),
+        ([CALLED[1], CALLED[3]], "no message before it"),
+        ([*CALLED[:2], {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": "{"}}]}], "not valid JSON"),
+    ]
+    for messages, words in bad:
+        try:
+            tk.apply_chat_template(messages, tools=TOOLS)
+        except ValueError as e:
+            assert words in str(e), e
+        else:
+            raise AssertionError(words)
+    if GPT_OSS:             # two calls in one message, both results after it; thinking and text beside a call; a late system message
+        two = [*CALLED[:2], {"role": "assistant", "content": "I look.", "reasoning_content": "Two files.", "tool_calls": [
+            {"id": "1", "function": {"name": "read_file", "arguments": "{\"path\": \"A\"}"}},
+            {"id": "2", "function": {"name": "read_file", "arguments": "{\"path\": \"B\"}"}}]},
+            {"role": "tool", "tool_call_id": "2", "content": "is B"}, {"role": "tool", "tool_call_id": "1", "content": "is A"},
+            {"role": "system", "content": "LATE"}]
+        text = Tokenizer(GPT_OSS).apply_chat_template(two, tools=TOOLS)
+        places = [text.index(w) for w in ("Two files.", "I look.", '"path": "A"', "is A", '"path": "B"', "is B", "LATE")]
+        assert places == sorted(places), text
+
+
+def test_tags():
+    good = '<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>'
+    call = ("read_file", {"path": "a.py"})
+    assert play(QWEN, good) == ("", "", [call], None, "stop")
+    assert play(QWEN, "I will look.\n" + good + "\n" + good) == ("I will look.", "", [call, call], None, "stop")
+    assert play(QWEN, good.replace("\n</tool_call>", "")) == ("", "", [call], None, "stop")                    # no end mark
+    assert play(QWEN, good.replace("a.py", "a\nb"))[2] == [("read_file", {"path": "a\nb"})]                       # a real line break in a string
+    assert play(QWEN, '<tool_call>{"name": "now"}</tool_call>')[2] == [("now", {})]
+    assert play(QWEN, "Just  text \n\n with gaps.\n") == ("Just  text \n\n with gaps.", "", [], None, "stop")
+    # broken: the text comes back whole, with the reason
+    for text, why in [(good.replace("}}", "}"), "not valid JSON"), (good.replace("name", "nom"), "no function name"),
+                      (good.replace('{"path": "a.py"}', '"x"'), "not valid JSON"), (good.replace('{"path": "a.py"}', "[1]"), "not a JSON object"),
+                      (good.replace("arguments", "parameters"), "no arguments, but 'parameters'")]:
+        content, _, calls, problem, _ = play(QWEN, text)
+        assert content == text and not calls and why in problem, (content, problem)
+    content, _, calls, problem, end = play(QWEN, good[:50], reason_cut=True)
+    assert content == good[:50] and not calls and "max_tokens" in problem and end == "length", (content, problem, end)
+    content, _, calls, problem, _ = play(QWEN, '```json\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```')
+    assert content and not calls and "did not mark" in problem
+    assert play(QWEN, '{"name": "Ann", "arguments": {}}')[3] is None                  # JSON that is no call
+    assert play(QWEN, "a " + good, tools=()) == ("a " + good, "", [], None, "stop")      # nobody asked for calls: text as it is
+
+
+def test_thinking():
+    if not QWEN3:
+        return
+    good = '<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>'
+    call = ("read_file", {"path": "a.py"})
+    assert play(QWEN3, "<think>\nHm.\n</think>\n\nHello.", tools=()) == ("Hello.", "Hm.\n", [], None, "stop")
+    assert play(QWEN3, "<think>\nHm.\n</think>\n\n" + good) == ("", "Hm.\n", [call], None, "stop")
+    assert play(QWEN3, "<think>\nHm. " + good)[2] == [call]                              # it never stopped thinking
+    assert play(QWEN3, "<think>\nI could use <tool_call> here.\n</think>\n\nNo need.")[0] == "No need."
+
+
+def test_harmony():
+    if not GPT_OSS:
+        return
+    think = "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant"
+    args = '{"path":"a.py"}'
+    call = ("read_file", {"path": "a.py"})
+    for head in ("<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>", " to=functions.read_file<|channel|>commentary json<|message|>",
+                 "<|channel|>commentary to=functions.read_file<|constrain|>json<|message|>", "<|channel|>analysis to=functions.read_file code<|message|>"):
+        assert play(GPT_OSS, think + head + args) == ("", "Hm.", [call], None, "stop"), head
+    head = "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>"
+    assert play(GPT_OSS, think + "<|channel|>commentary<|message|>I look.<|end|><|start|>assistant" + head + args) == ("I look.", "Hm.", [call], None, "stop")
+    assert play(GPT_OSS, think + "<|channel|>final<|message|>Hello.<|return|>") == ("Hello.", "Hm.", [], None, "stop")
+    content, _, calls, problem, _ = play(GPT_OSS, think + head + '{"path":')
+    assert '{"path":' in content and "read_file" in content and not calls and "not valid JSON" in problem
+    content, _, calls, problem, _ = play(GPT_OSS, think + head.replace("functions.read_file", "browser.search") + args)
+    assert args in content and not calls and "browser.search" in problem
+    assert "max_tokens" in play(GPT_OSS, think + head + '{"path":', reason_cut=True)[3]
+
+
+def test_server():
+    """A real model and the OpenAI client: ask, call, result, answer; with and without streaming."""
+    import threading
+
+    import uvicorn
+    from openai import OpenAI
+
+    from ember import Engine
+    from ember.server.app import create_app
+    for folder in (QWEN, QWEN3):
+        if folder is None:
+            continue
+        server = uvicorn.Server(uvicorn.Config(create_app(Engine(str(folder), kv_cache_mb=256, max_seq=2048, sleepable=True)), port=8129, log_level="error"))
+        thread = threading.Thread(target=server.run)
+        thread.start()
+        try:
+            while not server.started:
+                pass
+            client = OpenAI(base_url="http://127.0.0.1:8129/v1", api_key="none")
+            tools = [{"type": "function", "function": {"name": "get_weather", "description": "The weather in a city now",
+                                                       "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+            messages = [{"role": "user", "content": "What is the weather in Paris? Use the tool."}]
+            r = client.chat.completions.create(model="m", messages=messages, tools=tools, temperature=0).choices[0]
+            print(folder.name[:20], r)
+            assert r.finish_reason == "tool_calls" and r.message.content is None
+            assert "paris" in json.loads(r.message.tool_calls[0].function.arguments)["city"].lower()
+            streamed, end = [], None
+            for c in client.chat.completions.create(model="m", messages=messages, tools=tools, temperature=0, stream=True):
+                if c.choices:
+                    streamed += c.choices[0].delta.tool_calls or []
+                    end = c.choices[0].finish_reason or end
+            assert end == "tool_calls" and streamed[0].index == 0 and streamed[0].function.model_dump() == r.message.tool_calls[0].function.model_dump()
+            messages += [r.message.model_dump(exclude_none=True), {"role": "tool", "tool_call_id": r.message.tool_calls[0].id, "content": "17 degrees, rain"}]
+            r = client.chat.completions.create(model="m", messages=messages, tools=tools, temperature=0)
+            print(r.choices[0].message.content, r.usage.prompt_tokens, r.usage.prompt_tokens_details)
+            assert r.choices[0].finish_reason == "stop" and "17" in r.choices[0].message.content
+        finally:
+            server.should_exit = True
+            thread.join()
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

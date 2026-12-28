@@ -7,5 +7,4 @@ rust/target/
 **/__pycache__/
 **/*.pyc
 .pytest_cache/
-experiments/
 ember/kernels/prebuilt/

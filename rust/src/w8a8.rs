@@ -47,7 +47,7 @@ impl QuantizedActs {
 
 /// Round each group of `group` values of each row to int8 with its own scale
 /// max|x| / 127. (Rounds half to even, like torch.round, so the Python
-/// simulation in experiments/w8a8_accuracy.py gives identical numbers.)
+/// float simulation gives identical numbers.)
 pub fn quantize_acts(x: &[f32], m: usize, k: usize, group: usize) -> QuantizedActs {
     assert!(group > 0 && group % 32 == 0, "group must be a multiple of 32");
     assert!(k % group == 0, "k must be a multiple of the group size");

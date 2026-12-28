@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ember-llm"          # `ember` is somebody else's on PyPI; the command and the package are called ember
-version = "0.1.0rc3"
+version = "0.1.0rc4"
 description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
 readme = "README.md"
 license = "Apache-2.0"
@@ -35,13 +35,13 @@ Documentation = "https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/
 Issues = "https://github.com/ManyamSanjayKumarReddy/ember/issues"
 
 [project.scripts]
-ember = "ember.__main__:main"
+ember = "ember.cli.main:main"
 
 [project.optional-dependencies]
 gpu = ["ziglang>=0.13"]  # a C compiler for Triton's launchers, where there is no gcc (Step 116)
 dev = ["transformers", "openai", "pytest", "httpx", "gguf"]
 
-# The Rust kernels become ember/ember_rs.abi3.so; the C++ and CUDA kernels are built before (build_wheel.sh) and only packed.
+# The Rust kernels become ember/ember_rs.abi3.so; the C++ and CUDA kernels are built before (scripts/build_wheel.sh) and only packed.
 [tool.maturin]
 manifest-path = "rust/Cargo.toml"
 module-name = "ember.ember_rs"

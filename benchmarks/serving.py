@@ -19,7 +19,7 @@ from pathlib import Path
 import httpx
 from tokenizers import Tokenizer
 
-TEXT = Path(__file__).resolve().parents[1] / "ember/calibration.txt"
+TEXT = Path(__file__).resolve().parents[1] / "ember/quant/calibration.txt"
 number = itertools.count(int(time.time()) % 100_000 * 1000)
 
 

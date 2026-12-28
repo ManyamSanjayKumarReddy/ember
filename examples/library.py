@@ -2,8 +2,8 @@
 import sys
 
 from ember import Engine, SamplingParams
-from ember.choose import choose
-from ember.hub import resolve
+from ember.loading.choose import choose
+from ember.loading.hub import resolve
 
 path, _ = resolve(sys.argv[1] if len(sys.argv) > 1 else "HuggingFaceTB/SmolLM2-135M-Instruct")
 c = choose(path)

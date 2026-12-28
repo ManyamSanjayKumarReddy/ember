@@ -24,11 +24,11 @@ Then open <http://localhost:8000>. What comes after the image's name is a normal
 
 ## Compose
 
-[`compose.yaml`](../compose.yaml) has both (the one file is enough, you do not need the repo), with [Open WebUI](https://github.com/open-webui/open-webui) as an option:
+[`docker/compose.yaml`](../docker/compose.yaml) has both (the one file is enough, you do not need the repo), with [Open WebUI](https://github.com/open-webui/open-webui) as an option:
 
 ```bash
-docker compose --profile cpu up                       # or: --profile gpu
-docker compose --profile cpu --profile webui up       # and Open WebUI at http://localhost:3000
+docker compose -f docker/compose.yaml --profile cpu up                       # or: --profile gpu
+docker compose -f docker/compose.yaml --profile cpu --profile webui up       # and Open WebUI at http://localhost:3000
 ```
 
 `EMBER_MODEL` chooses the model, `EMBER_API_KEY` sets a key.
@@ -38,9 +38,9 @@ docker compose --profile cpu --profile webui up       # and Open WebUI at http:/
 ```bash
 git clone https://github.com/ManyamSanjayKumarReddy/ember && cd ember
 pip install "maturin>=1.5,<2" ziglang auditwheel torch numpy        # and Rust: https://rustup.rs
-./build_wheel.sh                                                    # needs docker or podman; no GPU
-docker build -f Dockerfile.cuda -t ember:cuda .
-docker build -t ember:cpu .
+scripts/build_wheel.sh                                              # needs docker or podman; no GPU
+docker build -f docker/Dockerfile.cuda -t ember:cuda .
+docker build -f docker/Dockerfile -t ember:cpu .
 ```
 
 With compose, `EMBER_IMAGE=ember:cuda` (or `ember:cpu`) takes your image instead.

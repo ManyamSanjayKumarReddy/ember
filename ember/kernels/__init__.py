@@ -202,7 +202,7 @@ def ops() -> _Int8:
 
 @functools.cache
 def mxfp4() -> _Mxfp4 | None:
-    """C++ for gpt-oss's 4-bit weights on the CPU (Step 104). None where there is no library: ember/mxfp4.py then unpacks in
+    """C++ for gpt-oss's 4-bit weights on the CPU (Step 104). None where there is no library: ember/model/mxfp4.py then unpacks in
     PyTorch, slowly."""
     try:
         return _Mxfp4(_library())

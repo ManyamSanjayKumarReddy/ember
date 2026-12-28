@@ -40,8 +40,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - {kind: cpu, file: Dockerfile}
-          - {kind: cuda, file: Dockerfile.cuda}
+          - {kind: cpu, file: docker/Dockerfile}
+          - {kind: cuda, file: docker/Dockerfile.cuda}
     env:
       TAG: ${{ inputs.tag }}
     steps:

@@ -1,0 +1,24 @@
+# Ember for NVIDIA GPUs (BUILD_LOG Steps 69 and 117).
+#
+#   scripts/build_wheel.sh                                 # makes dist/ember_llm-….whl
+#   docker build -f docker/Dockerfile.cuda -t ember:cuda .
+#   docker run --rm --gpus all -p 8000:8000 -v ember-cache:/home/ember/.cache ember:cuda serve Qwen/Qwen2.5-1.5B-Instruct
+#
+# Needs on the host: a driver for CUDA 12.6 or newer (560+) and the NVIDIA Container Toolkit (it makes --gpus work). The CUDA
+# libraries come with PyTorch, so no nvidia/cuda base image. Without --gpus it runs on the CPU.
+FROM docker.io/library/python:3.12-slim-bookworm
+# PyTorch first: this layer is large and changes rarely. 2.7.1 is the version our GPU numbers were measured with.
+RUN pip install --no-cache-dir torch==2.7.1
+# [gpu]: a C compiler in a wheel, with which Triton makes a small launcher for each GPU kernel on first use
+RUN pip install --no-cache-dir ziglang
+COPY dist/*.whl /tmp/
+RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl
+# The cache holds downloaded models, 4-bit weights and compiled kernels: a volume there makes the second start fast.
+RUN useradd --create-home ember && install -d -o ember -g ember /home/ember/.cache
+USER ember
+WORKDIR /home/ember
+ENV PYTHONUNBUFFERED=1 EMBER_HOST=0.0.0.0 TRITON_CACHE_DIR=/home/ember/.cache/triton
+EXPOSE 8000
+LABEL org.opencontainers.image.source=https://github.com/ManyamSanjayKumarReddy/ember org.opencontainers.image.licenses=Apache-2.0
+ENTRYPOINT ["ember"]
+CMD ["--help"]
