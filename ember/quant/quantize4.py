@@ -65,6 +65,9 @@ def params_search(g: torch.Tensor, imp: torch.Tensor | None = None, shrinks=(1.0
     return best_s, best_m
 
 
+PART = 2**27        # weights quantized at once
+
+
 @torch.inference_mode()
 def quantize(w: torch.Tensor, group: int, method: str = "rtn", imp: torch.Tensor | None = None,
              H: torch.Tensor | None = None, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -76,6 +79,10 @@ def quantize(w: torch.Tensor, group: int, method: str = "rtn", imp: torch.Tensor
         if H is None:
             raise ValueError("gptq needs H")
         return _gptq(w.float(), H, group, search=method == "gptq_search", damp=damp)
+    rows = max(1, PART // K)
+    if N > rows:            # rows don't depend on each other: a large output layer in parts, the search needs many times its size (Step 124)
+        parts = [quantize(w[i:i + rows], group, method, imp) for i in range(0, N, rows)]
+        return tuple(torch.cat(p) for p in zip(*parts))
     g = w.float().reshape(N, K // group, group)
     if method == "rtn":
         s, m = params_rtn(g)
@@ -163,9 +170,6 @@ class HessianRecorder:
         return self.H.div_(max(self.n, 1))
 
 
-NAMES = ("wqkv", "wo", "w_gate_up", "w_down")
-
-
 @torch.inference_mode()
 def calibrate(model, ids: list[int], window: int = 512, full: bool = True, lm_head: bool = False) -> dict:
     """Mean x^T x (full) or mean x^2 per input (not full) of every layer matrix's inputs, over `ids` in windows.
@@ -173,9 +177,9 @@ def calibrate(model, ids: list[int], window: int = 512, full: bool = True, lm_he
     position, so the forward pass runs lm_head on all positions, without computing the logits)."""
     recs = {}
     for i, L in enumerate(model.layers):
-        for n in NAMES:
-            recs[i, n] = HessianRecorder(getattr(L, n), full)
-            setattr(L, n, recs[i, n])
+        for n, owner, attr in L.matrices():
+            recs[i, n] = HessianRecorder(getattr(owner, attr), full)
+            setattr(owner, attr, recs[i, n])
     head = model.lm_head
     if lm_head:
         recs["lm_head"] = model.lm_head = HessianRecorder(head, full=False, output=False)
@@ -185,9 +189,9 @@ def calibrate(model, ids: list[int], window: int = 512, full: bool = True, lm_he
             if len(chunk) > 1:
                 model.forward(chunk, model.new_cache(len(chunk)), 0, all_logits=lm_head)
     finally:
-        for k, r in recs.items():
-            if k != "lm_head":
-                setattr(model.layers[k[0]], k[1], r.w)
+        for i, L in enumerate(model.layers):
+            for n, owner, attr in L.matrices():
+                setattr(owner, attr, recs[i, n].w)
         model.lm_head = head
     return {k: r.mean() for k, r in recs.items()}
 
@@ -212,6 +216,7 @@ def quantize_by_layer(model_dir, device: str, dtype: torch.dtype, ids: list[int]
 
     from ..model.config import ModelConfig
     from ..gpu.q4 import Q4Weight
+    from ..model import delta
     from ..model.transformer import Transformer
     folder = Path(model_dir)
     cfg = ModelConfig.from_dir(folder)
@@ -221,25 +226,32 @@ def quantize_by_layer(model_dir, device: str, dtype: torch.dtype, ids: list[int]
     files = sorted(set(json.loads(index.read_text())["weight_map"].values())) if index.exists() else ["model.safetensors"]
     opened = {f: safe_open(folder / f, framework="pt") for f in files}
     where = {name: f for f, o in opened.items() for name in o.keys()}
+    front = "model.language_model." if cfg.hybrid and any(n.startswith("model.language_model.") for n in where) else "model."
 
-    def get(name: str) -> torch.Tensor:
-        return opened[where[name]].get_tensor(name).to(device=device, dtype=dtype).contiguous()
+    def get(name: str) -> dict[str, torch.Tensor]:
+        """A tensor of the files, in Ember's form."""
+        t = opened[where[name]].get_tensor(name)
+        parts = delta.rename(cfg, name, t) if cfg.hybrid else [(name, t)]
+        return {n: t.to(device=device, dtype=torch.float32 if n.endswith((".A_log", ".dt_bias")) else dtype).contiguous() for n, t in parts}
 
     parts = [torch.tensor(ids[s:s + window]) for s in range(0, len(ids), window)]
     parts = [p for p in parts if len(p) > 1]
-    embed = opened[where["model.embed_tokens.weight"]].get_tensor("model.embed_tokens.weight")
+    embed = opened[where[front + "embed_tokens.weight"]].get_tensor(front + "embed_tokens.weight")
     states = [embed[p].to(device=device, dtype=dtype) for p in parts]
-    one, norm = replace(cfg, n_layers=1, windows=[]), get("model.norm.weight")
+    norm = get(front + "norm.weight")["model.norm.weight"]
     for i in range(cfg.n_layers):
-        p = f"model.layers.{i}."
-        w = {"model.layers.0." + name[len(p):]: get(name) for name in where if name.startswith(p) and "rotary_emb" not in name}
+        p = f"layers.{i}."
+        one = replace(cfg, n_layers=1, windows=[], linear_layers=cfg.linear_layers[i:i + 1])
+        w = {"model.layers.0." + new[len("model." + p):]: t for name in where if name.startswith(front + p) and "rotary_emb" not in name
+             for new, t in get(name).items()}
         w |= {"model.embed_tokens.weight": norm[None, :], "model.norm.weight": norm}         # not used here
         layer = Transformer(one, w, window, dtype)
         layer.kv_cache_mb = 64
         L = layer.layers[0]
-        recs = {n: HessianRecorder(getattr(L, n), full=False) for n in NAMES}
-        for n, r in recs.items():
-            setattr(L, n, r)
+        recs = {}
+        for n, owner, attr in L.matrices():
+            recs[n] = HessianRecorder(getattr(owner, attr), full=False)
+            setattr(owner, attr, recs[n])
         for k, x in enumerate(states):
             cache = layer.new_cache(len(x))
             cache.prepare_write(0, len(x))
@@ -247,10 +259,10 @@ def quantize_by_layer(model_dir, device: str, dtype: torch.dtype, ids: list[int]
             cache.free()
         for n, r in recs.items():
             yield f"layers.{i}.{n}", Q4Weight(r.w, group, "search_w", r.mean())
-        del layer, L, recs, r, w
+        del layer, L, recs, r, w, owner
     head = HessianRecorder(torch.empty(0, cfg.hidden_size, device=device), full=False, output=False)
     from ..model.layers import rms_norm
     for x in states:
         head(rms_norm(x, norm, cfg.rms_norm_eps))
-    name = "lm_head.weight" if "lm_head.weight" in where else "model.embed_tokens.weight"
-    yield "lm_head", Q4Weight(get(name), group, "search_w", head.mean())
+    name = "lm_head.weight" if "lm_head.weight" in where else front + "embed_tokens.weight"
+    yield "lm_head", Q4Weight(next(iter(get(name).values())), group, "search_w", head.mean())

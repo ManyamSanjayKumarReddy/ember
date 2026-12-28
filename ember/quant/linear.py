@@ -90,7 +90,8 @@ class Int8Embedding:
     """Embedding table stored as int8; only the looked-up rows are converted."""
 
     def __init__(self, w: torch.Tensor):
-        self.q, self.scale = quantize_rows(w)
+        parts = [quantize_rows(p) for p in w.split(2**15)]      # in parts: the 32-bit copy of a large table is several GB
+        self.q, self.scale = (torch.cat(t) for t in zip(*parts))
         self.shape = tuple(w.shape)
         self.nbytes = self.q.nbytes + self.scale.nbytes
 

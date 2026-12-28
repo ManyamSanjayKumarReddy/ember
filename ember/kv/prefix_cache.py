@@ -39,7 +39,7 @@ class PrefixCache:
             from .store import KVStore
             self.store = KVStore(self.pool, ram_bytes)
             self.pool.spill = self.store.save
-        self.states = SavedStates(state_bytes, self._has_kv) if model.cfg.hybrid and max_bytes > 0 else None
+        self.states = SavedStates(state_bytes, self._has_kv, pin=model.device.type == "cuda") if model.cfg.hybrid and max_bytes > 0 else None
         self.last_tokens: list[int] = []      # tokens of the most recent release (for tests/debugging)
 
     @property
@@ -78,7 +78,7 @@ class PrefixCache:
             known, reuse = reuse, 0
             cache.on_way = self.states.find(prompt, digests, known)
             if cache.on_way:
-                cache.state = self.states.use(cache.on_way[0]).copy(self.model.device)
+                cache.state.load(self.states.use(cache.on_way[0]))
                 reuse = cache.state.length
             cache.lost = known - reuse
         if reuse == 0:

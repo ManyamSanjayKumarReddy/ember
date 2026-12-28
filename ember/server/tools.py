@@ -78,7 +78,7 @@ def read_function(text: str, types: dict[str, dict] | None = None, cut: bool = F
             raise ValueError(f"it has the parameter {key!r} twice")
         out[key] = _value(m[2], known.get(key))
     rest = text[at:].strip()
-    if rest not in ("", "</function>"):
+    if rest.replace("</function>", "").strip():         # (Qwen3.5-9B wrote the end twice: nothing is unclear about that)
         raise ValueError(f"it cannot be understood from {rest[:40]!r} on")
     if cut and not rest:
         raise ValueError("it has no end")
@@ -139,6 +139,8 @@ def for_template(messages: list[dict], form: str | None) -> list[dict]:
         m, role = dict(m), m.get("role")
         if role not in ("system", "developer", "user", "assistant", "tool"):
             raise ValueError(f"message {i + 1} has the role {role!r}; there are system, developer, user, assistant and tool")
+        if role == "assistant" and m.get("reasoning") and not m.get("reasoning_content"):
+            m["reasoning_content"] = m["reasoning"]         # the other name for it; templates know only this one
         if role == "developer":             # the newer name of the same thing, which most templates would drop
             m["role"] = "system"
         if not m.get("tool_calls"):

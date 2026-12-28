@@ -12,6 +12,7 @@ from pathlib import Path
 
 BYTES_4BIT = 0.5 + 4 / 32       # per weight: 4 bits, and an fp16 scale and minimum for every 32
 OVERHEAD = 2**30                # on the GPU besides weights and KV cache: a step's working memory, CUDA graphs
+BIG_TABLE = 2**30               # numbers in an embedding table from which a 4-bit model keeps it in 8 bits: only a step's rows are read
 
 
 @dataclass
@@ -58,7 +59,7 @@ def sizes(folder: str | Path) -> tuple[int, int, bool]:
         with open(folder / name, "rb") as f:
             header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
         for key, t in header.items():
-            if key == "__metadata__":
+            if key == "__metadata__" or key.startswith(("model.visual.", "mtp.")):       # parts that Ember does not load
                 continue
             n = 1
             for d in t["shape"]:
@@ -69,12 +70,14 @@ def sizes(folder: str | Path) -> tuple[int, int, bool]:
                 small += t["data_offsets"][1] - t["data_offsets"][0]
                 continue
             full += 2 * n
-            if key == "model.embed_tokens.weight":
+            if key in ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"):
                 embed = n
             head += key == "lm_head.weight"
-            small += round(n * BYTES_4BIT) if key.endswith(("proj.weight", "lm_head.weight")) else 2 * n
+            small += round(n * BYTES_4BIT) if key.endswith(("proj.weight", "lm_head.weight", "in_proj_qkv.weight", "in_proj_z.weight")) else 2 * n
     if not head:
         small += round(embed * BYTES_4BIT)              # the output layer gets a 4-bit copy of its own
+    elif embed >= BIG_TABLE:
+        small -= embed                                  # kept in 8 bits (Step 124)
     return full, small, packed
 
 
@@ -161,8 +164,16 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve) -> Choice:
 AGENT = 32768                   # tokens a coding agent's conversation easily needs
 
 
+def state_slots(cfg, kv_cache_mb: float, max_batch: int) -> tuple[int, float]:
+    """A model with running states on a GPU (Step 124): (requests at once, MB for their states and a spare one). The states, 150 MB each
+    for a 27B model, are taken out of kv_cache_mb, a quarter of it at most; more requests wait."""
+    per = cfg.state_bytes() / 2**20
+    slots = max(1, min(max_batch, int(kv_cache_mb / 4 / per) - 1))
+    return slots, (slots + 1) * per
+
+
 def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, reserve: int = 0, gpu: Gpu | str | None = None,
-                advise: bool = True) -> list[str]:
+                advise: bool = True, max_batch: int = 128) -> list[str]:
     """What will be on the GPU, how many conversations that makes, and what to change: lines for the user, before anything is loaded.
     advise: a longer context may be suggested (the user did not choose one, and this is the only model)."""
     if c.device != "cuda" or Path(model).suffix == ".gguf":
@@ -179,18 +190,21 @@ def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, re
     pool = kv_cache_mb * 2**20
     gb = lambda n: f"{n / 1e9:.1f} GB"  # noqa: E731
     total = weights + reserve + pool + OVERHEAD
-    n = pool // (per_token * max_seq)
+    # a model with running states: they take their part of the pool, a quarter at most (Step 124)
+    running = lambda room: 0 if not cfg.hybrid else state_slots(cfg, room / 2**20, max_batch)[1] * 2**20  # noqa: E731
+    n = int(pool - running(pool)) // (per_token * max_seq)
     lines = [f"Memory: {gb(weights)} weights{f' + {gb(reserve)} draft model' if reserve else ''} + {gb(pool)} conversations + {gb(OVERHEAD)} for work = "
-             f"{gb(total)} of {gb(gpu.free)} free. " + (f"Room for {n} full conversation{'s' * (n != 1)} of {max_seq:,} tokens, or more short ones" if n else
+             f"{gb(total)} of {gb(gpu.free)} free. " + (f"{gb(running(pool))} of the conversations' part is for running states. " if running(pool) else "") + (f"Room for {n} full conversation{'s' * (n != 1)} of {max_seq:,} tokens, or more short ones" if n else
                                                        f"One conversation of {max_seq:,} tokens does not fit into it")]
     left = gpu.free - weights - reserve - OVERHEAD                  # what conversations could have at most
-    mb = lambda tokens: -(-tokens * per_token // 2**20) + 64  # noqa: E731
+    kv_share = 3 / 4 if cfg.hybrid else 1
+    mb = lambda tokens: int(-(-tokens * per_token // 2**20) / kv_share) + 64  # noqa: E731
     if total > gpu.free:
         lines.append(f"  That is more than there is: loading may fail. --kv-cache-mb {max(256, int(left / 2**20))} would fit" if left > 2**28 else
                      "  That is more than there is: loading may fail")
     elif not n:
         lines.append(f"  --kv-cache-mb {mb(max_seq)} gives it room" if mb(max_seq) * 2**20 <= left else
-                     f"  Not even with all the memory: the longest that fits is about --max-seq {(fits := (left - 2**26) // per_token // 1024 * 1024)} "
+                     f"  Not even with all the memory: the longest that fits is about --max-seq {(fits := int((left - 2**26) * kv_share) // per_token // 1024 * 1024)} "
                      f"--kv-cache-mb {mb(fits)}")
     elif advise and max_seq < min(AGENT, cfg.max_position_embeddings):
         long = min(AGENT, cfg.max_position_embeddings)

@@ -81,6 +81,29 @@ def test_memory_plan(model):
     assert memory_plan(model, Choice("cpu", "float32", "int8", ""), 4096, 1000, gpu=gpu(24)) == []
 
 
+def test_memory_plan_with_running_states():
+    """Step 124: the running states' part is not promised to conversations. Qwen3.5-27B's numbers."""
+    from types import SimpleNamespace
+
+    from ember.loading.choose import state_slots
+    cfg = SimpleNamespace(state_bytes=lambda: 150 * 2**20)
+    assert state_slots(cfg, 3000, 128) == (4, 750)
+    assert state_slots(cfg, 100000, 8) == (8, 1350)
+    assert state_slots(cfg, 100, 8)[0] == 1
+
+
+def test_big_embedding_in_8_bits(tmp_path):
+    def small(rows, tied=False):
+        header, at = {}, 0
+        for name in ("model.embed_tokens.weight",) + (() if tied else ("lm_head.weight",)):
+            header[name] = {"dtype": "BF16", "shape": [rows, 1024], "data_offsets": [at, at + 2 * rows * 1024]}
+            at += 2 * rows * 1024
+        text = json.dumps(header).encode()
+        (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+        return sizes(tmp_path)[1] / (rows * 1024)
+    assert small(2**20) == 1.625 and small(2**20 - 1) == pytest.approx(2.625) and small(2**20, tied=True) == 2.625
+
+
 def test_weights_missing(model):
     (model / "model.safetensors").unlink()
     with pytest.raises(ModelError, match="model.safetensors is missing"):

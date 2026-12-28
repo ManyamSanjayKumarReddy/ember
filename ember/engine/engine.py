@@ -190,15 +190,22 @@ class Engine:
             # Step 110: kv_cache_mb is for both, each with room for the same number of tokens
             a, b = self.model.kv_block_bytes(), dm.kv_block_bytes()
             self.model.kv_cache_mb, dm.kv_cache_mb = kv_cache_mb * a / (a + b), kv_cache_mb * b / (a + b)
+        self.cfg = self.model.cfg
+        gpu = self.model.device.type == "cuda"
+        if self.cfg.hybrid and (gpu or self.model.state_slots):
+            from ..loading.choose import state_slots
+            max_batch, mb = state_slots(self.cfg, kv_cache_mb, max_batch)
+            self.model.state_slots = max_batch
+            self.model.kv_cache_mb = max(0, self.model.kv_cache_mb - mb)
         if sleepable:
             self.model.make_sleepable(dm)
-        self.cfg = self.model.cfg
         # Max tokens processed per step (decode tokens + prompt chunks).
         # Prompt tokens per step (with the decode tokens): 256 on a CPU; 2,048 on a GPU, where a step of 2,048 rows
         # costs about as much as one of 256 and 128 users' prompts otherwise queue for ~64 steps (Step 71).
         # Prompt tokens per step: 8,192 on a GPU since Step 79 (vLLM's default too; 2,048 in Step 71), so a prompt
         # of up to 8k tokens is one step and a 4-bit model unpacks its weights once for it, not once per chunk.
-        self.prefill_chunk = prefill_chunk or (8192 if self.model.device.type == "cuda" else 256)
+        self.prefill_chunk = prefill_chunk or (((1024 if self.cfg.hidden_size > 4096 else 2048) if self.cfg.hybrid else 8192) if gpu else 256)
+        # (a running state needs work memory per prompt token, about 0.5 GB for 1,024 with a 27B model: Step 124)
         # Max sequences running at once; more wait in `self.waiting`.
         self.max_batch = max_batch
         # Keeps KV caches of finished requests so a prompt that starts the same
@@ -497,7 +504,7 @@ class Engine:
             self.drafter.warmup()
         autotune_cache.save()
         import sys
-        if self.model.device.type == "cuda" and not isinstance(self.model.layers[0].wqkv, torch.Tensor):
+        if self.model.device.type == "cuda" and not isinstance(self.model.layers[0].w_down, (torch.Tensor, type(None))):
             from ..gpu import q4_marlin           # Step 85: a 4-bit model says which kernel serves it, never silently
             if q4_marlin.available.cache_info().currsize == 0:
                 state = "not asked during warm-up (Triton kernels only)"
@@ -528,7 +535,9 @@ class Engine:
         m, rows = self.model, 1024
         while m.device.type == "cuda" and rows <= self.prefill_chunk:
             n = max(1, min(384, self.max_seq - 4))
-            shape = [n] * (rows * 3 // 4 // n)
+            if self.cfg.hybrid and rows * 3 // 4 // n > self.max_batch:         # fewer, longer ones: each needs a running state
+                n = max(1, min(rows * 3 // 4 // self.max_batch, self.max_seq - 4))
+            shape = [n] * min(rows * 3 // 4 // n, self.max_batch)
             if m.kv_pool().n_free < len(shape) * m.kv_pool().blocks_for(n):
                 break
             m.forward_batch([(list(range(10, 10 + n)), m.new_cache(), 0) for _ in shape], on_device=True)

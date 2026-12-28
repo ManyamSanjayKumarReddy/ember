@@ -23,7 +23,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from ..kv.blocks import BLOCK_SIZE, BlockPool, KVCache, _to_dev
-from ..kv.state import RunState
+from ..kv.state import RunState, StatePool
+from ..loading.choose import BIG_TABLE
 from ..quant.linear import SMALL_M, Int8Embedding, Int8Linear, fuse, linear
 from . import delta, moe
 from .config import ModelConfig
@@ -75,6 +76,12 @@ class LayerWeights:
     window: int = 0                   # how many positions a token sees, itself included (0: all)
     delta: delta.DeltaWeights | None = None     # Step 123: linear attention instead of wqkv and wo
     at: int = 0                       # which layer of the KV pool (or of the running state) this one writes
+
+    def matrices(self) -> list[tuple[str, object, str]]:
+        """(its name in a 4-bit file, where it is, the attribute there) of each matrix that can have 4 bits."""
+        mixer = [("w_in", self.delta, "w_in"), ("w_out", self.delta, "wo")] if self.delta is not None else \
+            [("wqkv", self, "wqkv"), ("wo", self, "wo")]
+        return mixer + [("w_gate_up", self, "w_gate_up"), ("w_down", self, "w_down")]
 
 
 class Transformer:
@@ -175,7 +182,9 @@ class Transformer:
                     continue
                 _, i, m = name.split(".")
                 p = f"model.layers.{i}."
-                skip.update({"wqkv": [p + f"self_attn.{x}_proj.weight" for x in "qkv"],
+                skip.update({"wqkv": [p + f"self_attn.{x}_proj.weight" for x in "qkvg"],
+                             "w_in": [p + f"linear_attn.{x}_proj.weight" for x in ("qkv", "z")],
+                             "w_out": [p + "linear_attn.out_proj.weight"],
                              "wo": [p + "self_attn.o_proj.weight"],
                              "w_gate_up": [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"],
                              "w_down": [p + "mlp.down_proj.weight"]}[m])
@@ -189,6 +198,8 @@ class Transformer:
                 weights[name] = Int8Embedding(t)
                 if cfg.tie_word_embeddings:   # output layer shares this matrix
                     weights.setdefault("lm_head.weight", Int8Linear(t))
+            elif quant == "q4" and name == "model.embed_tokens.weight" and not cfg.tie_word_embeddings and t.numel() >= BIG_TABLE:
+                weights[name] = Int8Embedding(t.to(device))         # Step 124: 1.3 GB less on the card for a 27B
             elif t.dtype == torch.uint8:            # MXFP4 (Step 104): packed, not numbers to convert
                 weights[name] = t.to(device).contiguous()
             else:
@@ -244,12 +255,12 @@ class Transformer:
                     for new, part in moe.rename_granite(cfg, raw_cfg, name, t):
                         plain(new, part)
             elif cfg.hybrid:
-                if quant == "q4":
-                    raise ValueError("4-bit weights for Qwen3.5 models are not there yet")
                 plain = add
 
                 def add(name: str, t: torch.Tensor) -> None:
                     for new, part in delta.rename(cfg, name, t):
+                        if new in skip:
+                            continue
                         if new.endswith((".A_log", ".dt_bias")):
                             weights[new] = part.to(device=device, dtype=torch.float32)
                         else:
@@ -273,7 +284,8 @@ class Transformer:
                 else:
                     _, i, m = name.split(".")
                     p = f"model.layers.{i}."
-                    weights[{"wqkv": p + "wqkv", "wo": p + "self_attn.o_proj.weight", "w_gate_up": p + "w_gate_up",
+                    weights[{"wqkv": p + "wqkv", "wo": p + "self_attn.o_proj.weight",
+                             "w_in": p + "linear_attn.w_in", "w_out": p + "linear_attn.out_proj.weight", "w_gate_up": p + "w_gate_up",
                              "w_down": p + "mlp.down_proj.weight"}[m]] = qw
         max_seq = min(max_seq, cfg.max_position_embeddings)
         model = cls(cfg, weights, max_seq, dtype)
@@ -356,11 +368,15 @@ class Transformer:
         """This model's KV block pool, made on first use."""
         if getattr(self, "_kv_pool", None) is None:
             width, per_block = self.tap.width if self.tap else 0, self.kv_block_bytes()
-            n = max(1, int(self.kv_cache_mb * 2**20 / per_block))
-            self._kv_pool = BlockPool(self.cfg, n, self.dtype, self.device,
-                                      self.sleeper.kv_arena(n * per_block) if self.sleeper else None, h_width=width)
+            n = max(1, int(self.kv_cache_mb * 2**20 / per_block)) if per_block else 4096       # (0: a layer without keys and values, alone)
+            states = self.state_slots if self.cfg.hybrid else 0
+            arena = self.sleeper.kv_arena(n * per_block + (states + 1) * self.cfg.state_bytes()) if self.sleeper else None
+            self._kv_pool = BlockPool(self.cfg, n, self.dtype, self.device, arena, h_width=width)
+            if states:
+                self._kv_pool.states = StatePool(self.cfg, states, self.dtype, self.device, arena)
         return self._kv_pool
 
+    state_slots = 0       # Step 124, a hybrid model: running states at fixed places, so many; 0: each cache has memory of its own
     tap = None            # Step 109: ember.speculative.eagle.Tap, keeps hidden states for a drafter
     sleeper = None        # Step 91: ember.hosting.sleep.Sleeper once make_sleepable was called
 
@@ -378,7 +394,8 @@ class Transformer:
         until written: blocks come from the pool as positions are filled."""
         cache = KVCache(self.kv_pool(), max_seq or self.max_seq)
         if self.cfg.hybrid:
-            cache.state = RunState.empty(self.cfg, self.dtype, self.device)
+            states = cache.pool.states
+            cache.state = states.take() if states is not None else RunState.empty(self.cfg, self.dtype, self.device)
         return cache
 
     def weight_bytes(self) -> int:
@@ -420,7 +437,7 @@ class Transformer:
     fused_ops = "auto"
 
     def _use_fused(self) -> bool:
-        if self.fused_ops == "off" or self.layers[0].q_norm is not None:
+        if self.fused_ops == "off" or self.cfg.hybrid or self.layers[0].q_norm is not None:
             return False
         from ..gpu.fused import supported
         return supported(self.cfg) and (self.fused_ops == "on" or self.device.type == "cuda")
@@ -434,6 +451,8 @@ class Transformer:
     def _use_gemv(self) -> bool:
         from ..gpu.q4 import Q4Weight
         ok = (torch.Tensor, Q4Weight)
+        if self.cfg.hybrid:
+            return False                    # (4-bit matrices of one layout choose their own kernel)
         return (self.gemv != "off" and isinstance(self.lm_head, ok) and isinstance(self.layers[0].wo, ok)
                 and (self.gemv == "on" or self.device.type == "cuda"))
 
@@ -448,7 +467,7 @@ class Transformer:
         input's mean square. The gptq methods hold every matrix's full x^T x at once (~10 GB for Qwen2.5-1.5B).
         groups: a different group size for some matrices, e.g. {"w_down": 16}."""
         from ..gpu.q4 import Q4Weight
-        from ..quant.quantize4 import NAMES, calibrate
+        from ..quant.quantize4 import calibrate
         if self.has_moe:
             raise ValueError("4-bit weights for mixture-of-experts models are not there yet")
         Hs = {}
@@ -458,9 +477,9 @@ class Transformer:
             Hs = calibrate(self, calib_ids, full=method.startswith("gptq"), lm_head=lm_head)
         groups = groups or {}
         for i, L in enumerate(self.layers):
-            for name in NAMES:
-                w = getattr(L, name)
-                setattr(L, name, Q4Weight(w, groups.get(name, group), method, Hs.pop((i, name), None)))
+            for name, owner, attr in L.matrices():
+                w = getattr(owner, attr)
+                setattr(owner, attr, Q4Weight(w, groups.get(name, group), method, Hs.pop((i, name), None)))
                 del w
         if lm_head:     # Step 65: weighted by its inputs' mean squares when calibrated (a separate copy if tied)
             H = Hs.pop("lm_head", None)
@@ -492,15 +511,18 @@ class Transformer:
                           write_block=buf[2 * n:3 * n].long(), write_slot=buf[3 * n:4 * n].long())
         L = DecodeGraphs.logit_rows(n)
         out_rows = buf[5 * n + n * W:5 * n + n * W + L].long()
+        if self.cfg.hybrid:
+            meta.slots = buf[7 * n + n * W + L:].long()
         if n >= PREFILL_FROM:
-            meta.tiles = buf[5 * n + n * W + L:].view(n, 2)
+            meta.tiles = buf[5 * n + n * W + L:7 * n + n * W + L].view(n, 2)
         cos, sin = self.rope_cos[positions], self.rope_sin[positions]
         return self._rows_forward(self.embed[tokens].to(self.dtype), cos, sin, meta, out_rows)
 
     def _rows_forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, meta: "DecodeMeta",
-                      out_rows: torch.Tensor | None) -> torch.Tensor:
+                      out_rows: torch.Tensor | None, seqs: list = (), lens: list[int] = ()) -> torch.Tensor:
         """Every layer for the rows in x (one new token each, any mix of sequences: Step 67), attention through
-        the kernel and `meta`; then lm_head on `out_rows` (None: on every row). Graph-safe: no host reads."""
+        the kernel and `meta`; then lm_head on `out_rows` (None: on every row). Graph-safe: no host reads.
+        seqs, lens: which rows belong together, for the running states of a hybrid model if rows are not one per sequence."""
         eps = self.cfg.rms_norm_eps
         if self._use_fused():
             h = self._decode_layers_fused(x, cos, sin, meta)          # already through the final norm
@@ -517,13 +539,22 @@ class Transformer:
         for i, L in enumerate(self.layers):
             if self.tap is not None and i in self.tap.layers:
                 states.append(x)
-            x = x + self._attention(rms_norm(x, L.attn_norm, eps), L, i, None, ones, cos, sin, meta)
+            h = rms_norm(x, L.attn_norm, eps)
+            if L.delta is None:
+                x = x + self._attention(h, L, i, None, ones, cos, sin, meta)
+            elif meta.slots is not None:
+                x = x + L.delta.step(h, self.cfg, self.kv_pool().states, L.at, meta.slots)
+            else:
+                x = x + L.delta(h, self.cfg, [c.state for _, c, _ in seqs], L.at, lens)
             x = x + self._mlp(rms_norm(x, L.mlp_norm, eps), L)
         if states:
             self.tap.write(states, self.kv_pool(), meta.write_block, meta.write_slot)
+        n = None
         if out_rows is not None:
+            n, out_rows = out_rows.numel(), _pad_rows(out_rows)
             x = x[out_rows]
-        return linear(rms_norm(x, self.final_norm, eps), self.lm_head)
+        y = linear(rms_norm(x, self.final_norm, eps), self.lm_head)
+        return y if n is None or n == y.shape[0] else y[:n]
 
     def _pick_mm(self, n: int):
         """The matrix product of a fused step with n rows."""
@@ -581,14 +612,13 @@ class Transformer:
         from ..gpu.attention import paged_decode_attention, paged_prefill_attention
         pool, scale = self.kv_pool(), self.cfg.head_dim ** -0.5
         only = {"sinks": self.layers[layer].sinks, "window": self.layers[layer].window}
+        layer = self.layers[layer].at
         if meta.tiles is not None and self.prefill_attention != "off":
             return paged_prefill_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, meta.tiles, scale, **only)
         return paged_decode_attention(q, pool.k, pool.v, layer, meta.tables, meta.lens, scale,
                                       splits=1 if self.attention_splits == "off" else None, **only)
 
     def _use_attention_kernel(self, lens: list[int]) -> bool:
-        if self.cfg.hybrid:
-            return False                    # no kernels for these layers yet (ROADMAP 5.9)
         if self.attention_kernel == "off" or (self.fused_prompts == "off" and any(T != 1 for T in lens)):
             return False
         return self.attention_kernel == "on" or self.device.type == "cuda"
@@ -615,7 +645,7 @@ class Transformer:
         if R >= PREFILL_FROM:
             from ..gpu.attention import prefill_tiles
             G = self.cfg.n_heads // self.cfg.n_kv_heads
-            buf = np.concatenate([buf, np.asarray(prefill_tiles(lens, G=G), dtype=np.int32).reshape(-1)])
+            buf = np.concatenate([buf, np.asarray(prefill_tiles(lens, G=G, D=self.cfg.head_dim), dtype=np.int32).reshape(-1)])
         t = _to_dev(torch.from_numpy(buf), self.device)
         e = R * W + 3 * R
         return DecodeMeta(tables=t[:R * W].view(R, W), lens=t[R * W:R * W + R],
@@ -649,10 +679,12 @@ class Transformer:
             # Step 56: one indexed write stores every user's new key/value in its block, then one
             # kernel does every user's attention, reading the pool through the block tables.
             pool = self.kv_pool()
-            pool.k[meta.write_block, layer_idx, meta.write_slot] = k
-            pool.v[meta.write_block, layer_idx, meta.write_slot] = v
-            out = self._kernel_attention(q, layer_idx, meta)
-            return linear(out.reshape(N, H * D), L.wo, L.bo)
+            pool.k[meta.write_block, L.at, meta.write_slot] = k
+            pool.v[meta.write_block, L.at, meta.write_slot] = v
+            out = self._kernel_attention(q, layer_idx, meta).reshape(N, H * D)
+            if gate:
+                out = out * gate[0].sigmoid()
+            return linear(out, L.wo, L.bo)
 
         # Attention itself is per sequence: each has its own cache and length.
         outs, off = [], 0
@@ -798,14 +830,18 @@ class Transformer:
         for (_, cache, start), T in zip(seqs, lens):
             cache.prepare_write(start, start + T)   # new blocks, copy-on-write of shared ones
 
+        for _, cache, _ in seqs if self.cfg.hybrid else ():
+            cache.state.length = -1                         # until the step is complete
+        # (a recorded step of a hybrid model has one token per sequence, whose running state is in the pool)
         if (on_device or not all_logits) and self._use_attention_kernel(lens) and \
+                (not self.cfg.hybrid or (max(lens) == 1 and all(c.state.slot is not None for _, c, _ in seqs))) and \
                 self._use_graphs(sum(lens), len(seqs) if out_rows is None else len(out_rows)):
             # Step 57: a step as one CUDA graph replay (inputs copied in, logits copied out); since Step 67 also
             # prompt chunks and mixed batches (rows, not users).
             logits = self._decode_graphs().run(seqs, on_device=on_device, tokens_dev=tokens_dev, raw=raw,
                                                out_rows=out_rows)
             for (_, cache, start), T in zip(seqs, lens):
-                cache.length = start + T
+                cache.filled(start + T)
             return logits
 
         if tokens_dev is not None:
@@ -839,18 +875,14 @@ class Transformer:
             meta = self._decode_meta(seqs, lens)
             pick = None if all_logits else _to_dev(torch.tensor(lens), self.device).cumsum(0) - 1 if out_rows is None \
                 else _to_dev(torch.tensor(out_rows), self.device)
-            logits = self._rows_forward(x, cos, sin, meta, pick)
+            logits = self._rows_forward(x, cos, sin, meta, pick, seqs, lens)
             for (_, cache, start), T in zip(seqs, lens):
-                cache.length = start + T
+                cache.filled(start + T)
             return out(logits)
         else:
-            for _, cache, _ in seqs if self.cfg.hybrid else ():
-                cache.state.length = -1                     # until the step is complete
             x = self._plain_layers(x, seqs, lens, cos, sin)
         for (_, cache, start), T in zip(seqs, lens):
-            cache.length = start + T
-            if cache.state is not None:
-                cache.state.length = start + T
+            cache.filled(start + T)
 
         if out_rows is None:
             # Row index of each sequence's last token in the stacked matrix.

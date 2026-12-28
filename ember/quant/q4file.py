@@ -3,7 +3,7 @@
 `ember/q4.safetensors`, in a subfolder of the model's folder, holds every 4-bit matrix of `Transformer.to_4bit` as three
 tensors: `<name>.q` (uint8 [N, K/2], two weights per byte), `<name>.scale` and `<name>.min` (fp16 [N, K/group]).
 Names: `layers.<i>.wqkv`, `layers.<i>.wo`, `layers.<i>.w_gate_up`, `layers.<i>.w_down` (the engine's fused
-matrices) and `lm_head` if it is 4-bit. The norms, biases and the embedding still come from the model's files.
+matrices), in linear attention layers `w_in` and `w_out` instead of the first two (Step 124), and `lm_head` if it is 4-bit. The norms, biases and the embedding still come from the model's files.
 
 The metadata (all strings, as safetensors wants) says how the file was made and for which model:
 format, version, group, method, calib_tokens, lm_head ("1"/"0") and config_sha256, a hash of the model's
@@ -28,7 +28,6 @@ from safetensors.torch import save_file
 FILE_NAME = "ember/q4.safetensors"
 OLD_FILE_NAME = "ember-q4.safetensors"
 FORMAT, VERSION = "ember-q4", "1"
-NAMES = ("wqkv", "wo", "w_gate_up", "w_down")
 
 
 def config_sha(model_dir: str | Path) -> str:
@@ -68,8 +67,8 @@ def save(model, model_dir: str | Path, path: str | Path | None = None, calib_tok
 
     def matrices():
         for i, L in enumerate(model.layers):
-            for n in NAMES:
-                yield f"layers.{i}.{n}", getattr(L, n)
+            for n, owner, attr in L.matrices():
+                yield f"layers.{i}.{n}", getattr(owner, attr)
         if isinstance(model.lm_head, Q4Weight):
             yield "lm_head", model.lm_head
     return write(matrices(), model_dir, path, calib_tokens)

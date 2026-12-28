@@ -20,8 +20,9 @@ class RunState:
     """S: [linear layers, value heads, key dim, value dim], float32. conv: [linear layers, kernel - 1, channels].
     length: how many tokens it has seen; -1 while a step is changing it (a step that failed leaves a state nobody may use)."""
 
-    def __init__(self, S: torch.Tensor, conv: torch.Tensor, length: int = 0):
-        self.S, self.conv, self.length = S, conv, length
+    def __init__(self, S: torch.Tensor, conv: torch.Tensor, length: int = 0, slot: int | None = None):
+        """slot: its place in a StatePool, whose memory S and conv are then."""
+        self.S, self.conv, self.length, self.slot = S, conv, length, slot
 
     @staticmethod
     def shapes(cfg: ModelConfig) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -43,11 +44,43 @@ class RunState:
         to = (lambda t: t.clone()) if device is None or torch.device(device) == self.S.device else (lambda t: t.to(device))
         return RunState(to(self.S), to(self.conv), self.length)
 
+    @torch.inference_mode()
+    def load(self, saved: "RunState") -> None:
+        """Become a copy of a saved state. On a GPU without waiting: steps launched later run after the copy."""
+        self.S.copy_(saved.S, non_blocking=True)
+        self.conv.copy_(saved.conv, non_blocking=True)
+        self.length = saved.length
+
+    @torch.inference_mode()
     def reset(self) -> None:
         self.S.zero_()
         self.conv.zero_()
         self.length = 0
 
+
+
+class StatePool:
+    """The running states of the requests at work, on a GPU: S [slots, layers, ...] and conv, at addresses that never change, so that a
+    recorded step finds them. The last slot belongs to nobody: rows that only fill a recorded step up write there."""
+
+    def __init__(self, cfg: ModelConfig, slots: int, dtype: torch.dtype, device, arena=None):
+        s, c = RunState.shapes(cfg)
+        empty = arena.empty if arena is not None else lambda shape, d: torch.empty(shape, dtype=d, device=device)
+        self.S, self.conv = empty((slots + 1, *s), torch.float32), empty((slots + 1, *c), dtype)
+        self.slots = self.spare = slots
+        self.free = list(range(slots - 1, -1, -1))
+
+    def take(self) -> RunState:
+        if not self.free:
+            raise RuntimeError(f"all {self.slots} running states are in use")
+        i = self.free.pop()
+        state = RunState(self.S[i], self.conv[i], slot=i)
+        state.reset()
+        return state
+
+    def give_back(self, state: RunState) -> None:
+        self.free.append(state.slot)
+        state.slot, state.length = None, -1
 
 
 class SavedStates:
@@ -60,8 +93,10 @@ class SavedStates:
     No room: first go states whose keys and values are gone, then the `spent` ones (a later state of the same conversation has taken
     their place), then the ones not used for the longest time. So a long conversation does not push out another one's only state."""
 
-    def __init__(self, max_bytes: int, alive):
-        """alive(fingerprint): does anybody still hold the keys and values up to there?"""
+    def __init__(self, max_bytes: int, alive, pin: bool = False):
+        """pin: for states on a GPU; pinned RAM, which is used again and again since pinning takes long."""
+        # alive(fingerprint): does anybody still hold the keys and values up to there?
+        self.pin, self.spares = pin, []
         self.max_bytes, self.alive = max_bytes, alive
         self.kept: OrderedDict[tuple[bytes, tuple[int, ...]], RunState] = OrderedDict()     # oldest use first
         self.tails: dict[bytes, set[tuple[int, ...]]] = {}
@@ -97,13 +132,20 @@ class SavedStates:
         while self.nbytes() + state.nbytes > self.max_bytes:
             self._drop(next((n for n in self.kept if n[0] and not self.alive(n[0])), None)
                        or next((n for n in self.kept if n in self.spent), None) or next(iter(self.kept)))
-        self.kept[name] = state.copy("cpu")
+        if self.pin:
+            to = self.spares.pop() if self.spares else RunState(*(torch.empty(t.shape, dtype=t.dtype, pin_memory=True) for t in (state.S, state.conv)))
+            to.load(state)                      # the GPU writes it when the steps launched so far are done
+        else:
+            to = state.copy()
+        self.kept[name] = to
         self.tails.setdefault(name[0], set()).add(name[1])
         self.saves += 1
         return True
 
     def _drop(self, name) -> None:
-        del self.kept[name]
+        gone = self.kept.pop(name)
+        if self.pin:
+            self.spares.append(gone)            # (copies into and out of it run in the order they were asked for)
         self.spent.discard(name)
         self.tails[name[0]].discard(name[1])
         if not self.tails[name[0]]:
@@ -111,6 +153,7 @@ class SavedStates:
 
     def clear(self) -> None:
         self.kept.clear()
+        self.spares.clear()
         self.tails.clear()
         self.spent.clear()
 

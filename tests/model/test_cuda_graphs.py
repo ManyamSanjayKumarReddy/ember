@@ -91,7 +91,8 @@ def test_fill_decode():
     import torch
     from ember.model import graphs as M
     W = M.BlockPool.blocks_for(2048)
-    g = types.SimpleNamespace(W=W, spare=7, logit_rows=DecodeGraphs.logit_rows, G=6)
+    g = types.SimpleNamespace(W=W, spare=7, logit_rows=DecodeGraphs.logit_rows, G=6, pool=types.SimpleNamespace(states=None),
+                              model=types.SimpleNamespace(cfg=types.SimpleNamespace(head_dim=64)))
     g._fill_decode = DecodeGraphs._fill_decode
     for B, n in ((1, 1), (3, 4), (40, 64), (128, 128)):
         seqs = [([11 + i], types.SimpleNamespace(blocks=list(range(1000 + 200 * i, 1128 + 200 * i))), 15 + 13 * i)

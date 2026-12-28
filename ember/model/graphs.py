@@ -23,6 +23,7 @@ class DecodeMeta:
     lens: torch.Tensor          # int32 [rows]: positions the row sees, incl. its own (= position + 1)
     write_block: torch.Tensor   # int64 [rows]: block of the row's new key/value
     write_slot: torch.Tensor    # int64 [rows]: its slot in that block
+    slots: torch.Tensor | None = None   # int64 [rows]: a hybrid model's running state in the pool (Step 124), one row per sequence
     tiles: torch.Tensor | None = None   # int32 [tiles, 2]: (first row, rows) for the tiled prompt kernel (Step 68)
 
 
@@ -117,9 +118,13 @@ class DecodeGraphs:
         tables = host[5 * n:5 * n + n * W].reshape(n, W)
         tables[:] = self.spare
         out = host[5 * n + n * W:5 * n + n * W + L]
-        tiles = host[5 * n + n * W + L:].reshape(n, 2)
+        tiles = host[5 * n + n * W + L:7 * n + n * W + L].reshape(n, 2)
+        if self.pool.states is not None:                     # after everything else: each row's running state (Step 124)
+            slots = host[7 * n + n * W + L:]
+            slots[:] = self.pool.states.spare
+            slots[:len(seqs)] = [c.state.slot for _, c, _ in seqs]
         from ..gpu.attention import prefill_tiles
-        for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs], G=self.G)):
+        for t, tile in enumerate(prefill_tiles([len(tok) for tok, _, _ in seqs], G=self.G, D=self.model.cfg.head_dim)):
             tiles[t] = tile
         if seqs and n_rows_all_one(seqs):
             return self._fill_decode(host, n, seqs, tables, out)
@@ -150,7 +155,7 @@ class DecodeGraphs:
 
     def _setup(self, n: int) -> tuple:
         m = self.model
-        host_t = torch.zeros(n * (7 + self.W) + self.logit_rows(n), dtype=torch.int32, pin_memory=self.record)
+        host_t = torch.zeros(n * (7 + self.W + (self.pool.states is not None)) + self.logit_rows(n), dtype=torch.int32, pin_memory=self.record)
         host = host_t.numpy()
         self._fill(host, n, [])                              # all padding: warm-up writes only the spare block
         buf = host_t.to(m.device)

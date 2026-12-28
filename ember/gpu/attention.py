@@ -305,17 +305,24 @@ PREFILL_EXP2 = True
 LOG2E = 1.4426950408889634
 
 
-def tile_rows(G: int) -> int:
-    """Rows per prompt tile for G query heads per KV head, as the kernel is set now."""
+PREFILL_M_WIDE = 64     # Step 124: with heads wider than 128 (Qwen3.5: 256), whose 128 queries do not fit in shared memory in float32
+
+
+def query_slots(D: int) -> int:
+    return PREFILL_M if D <= 128 else min(PREFILL_M, PREFILL_M_WIDE)
+
+
+def tile_rows(G: int, D: int = 128) -> int:
+    """Rows per prompt tile for G query heads (each D wide) per KV head, as the kernel is set now."""
     if PREFILL_PACK:
-        return max(1, PREFILL_M // G)
+        return max(1, query_slots(D) // G)
     return PREFILL_TM
 
 
-def prefill_tiles(row_counts: list[int], tm: int | None = None, G: int | None = None) -> list[tuple[int, int]]:
-    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm (default: tile_rows(G) as the
+def prefill_tiles(row_counts: list[int], tm: int | None = None, G: int | None = None, D: int = 128) -> list[tuple[int, int]]:
+    """(first row, rows) of each tile: every sequence's rows cut into tiles of up to tm (default: tile_rows(G, D) as the
     kernel is set now, so the tiles match it; G is needed only when the layout is packed); tiles never span two."""
-    tm = tm or (tile_rows(G) if G else PREFILL_TM)
+    tm = tm or (tile_rows(G, D) if G else PREFILL_TM)
     tiles, r = [], 0
     for T in row_counts:
         for a in range(0, T, tm):
@@ -328,7 +335,7 @@ def paged_prefill_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch
                             tables: torch.Tensor, lens: torch.Tensor, tiles: torch.Tensor, scale: float,
                             sinks: torch.Tensor | None = None, window: int = 0) -> torch.Tensor:
     """Like paged_decode_attention for many rows (prompt chunks): q [R, H, D], tables [R, W], lens [R] per row as
-    there; tiles: int32 [T, 2] (first row, row count) from prefill_tiles(..., G=H // KVH); rows of a tile belong to
+    there; tiles: int32 [T, 2] (first row, row count) from prefill_tiles(..., G=H // KVH, D=D); rows of a tile belong to
     one sequence and are consecutive positions. Rows with count 0 are skipped (graph padding)."""
     R, H, D = q.shape
     _, _, BS, KVH, D2 = k_pool.shape
@@ -341,16 +348,16 @@ def paged_prefill_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch
     out = torch.empty_like(q)
     sb, sl, ss, sk, _ = k_pool.stride()
     tiles = tiles.reshape(-1, 2).contiguous()
-    TM = tile_rows(G)
+    TM = tile_rows(G, D)
     G_PAD = max(triton.next_power_of_2(G), 16 // PREFILL_TM)
-    M = PREFILL_M if PREFILL_PACK else PREFILL_TM * G_PAD
+    M = query_slots(D) if PREFILL_PACK else PREFILL_TM * G_PAD
     if PREFILL_PACK and TM * G > M:
         raise ValueError(f"{G} heads per KV head do not fit {M} query slots")
     _paged_prefill[(tiles.shape[0], KVH)](q, k_pool, v_pool, tables, lens, tiles, out,
                                           q if sinks is None else sinks, LOG2E if PREFILL_EXP2 else 1.0, layer,
                                           scale * LOG2E if PREFILL_EXP2 else scale,
                                           tables.stride(0), sb, sl, ss, sk, G=G, G_PAD=G_PAD, TM=TM,
-                                          KVH=KVH, D=D, BS=BS, BN=max(PREFILL_BN, BS),
+                                          KVH=KVH, D=D, BS=BS, BN=max(PREFILL_BN // 2 if D > 128 and q.dtype == torch.float32 else PREFILL_BN, BS),
                                           IEEE=q.dtype == torch.float32, M=M, PACK=PREFILL_PACK,
                                           SPLIT=PREFILL_SPLIT, EXP2=PREFILL_EXP2, SINK=sinks is not None, WINDOW=window, num_warps=PREFILL_WARPS)
     return out

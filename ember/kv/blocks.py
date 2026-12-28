@@ -68,6 +68,7 @@ class BlockPool:
         # until that has passed, the blocks are still being copied away and wait here.
         self.spill = None
         self.leaving: deque[tuple[object, list[int]]] = deque()
+        self.states = None              # ember.kv.state.StatePool of a hybrid model on a GPU (Step 124)
         self.n_blocks = n_blocks
         self.refs = [0] * n_blocks
         self.free = list(range(n_blocks - 1, -1, -1))   # a stack: pop() gives block 0 first
@@ -233,6 +234,15 @@ class KVCache:
             self.pool.release(b)
         self.blocks = []
         self._table = None
+        state = getattr(self, "state", None)
+        if state is not None and state.slot is not None:
+            self.pool.states.give_back(state)
+
+    def filled(self, n: int) -> None:
+        """A step is complete: the first n positions hold their tokens."""
+        self.length = n
+        if self.state is not None:
+            self.state.length = n
 
     def _must_copy(self, b: int) -> bool:
         """Writing into block b needs a private copy first: someone else uses it, or it is a full

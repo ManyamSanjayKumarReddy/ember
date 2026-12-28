@@ -14,10 +14,20 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer as HFTokenizer
 
 from ..server.tools import Call, bare_call, for_template, read_arguments, read_call, read_function, tool_form
+
+
+class _Generation(Extension):
+    """{% generation %} ... {% endgeneration %}: transformers' mark for what the model wrote (Qwen3.6, 3.8). Only its content matters here."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 def _token_str(value) -> str | None:
@@ -56,7 +66,7 @@ class Tokenizer:
             print(f"[ember] this model has no chat template. Chats are sent as plain text, which only base models expect", file=sys.stderr)
         if template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                                extensions=["jinja2.ext.loopcontrols"])
+                                                extensions=["jinja2.ext.loopcontrols", _Generation])
             env.globals["raise_exception"] = _raise
             # Jinja's own filter sorts the keys and writes < as \u003c; the models learned from transformers' form
             env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(

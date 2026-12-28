@@ -64,6 +64,27 @@ def test_templates():
         assert got == want, f"{folder}\n{got}\n---\n{want}"
 
 
+def test_family_templates():
+    """Qwen3.6's and 3.8's templates (with transformers' {% generation %} marks): the same prompt as transformers, and it goes on like the last one.
+    QWEN_TEMPLATES: a folder with a folder per model, each with its tokenizer and template."""
+    from transformers import AutoTokenizer
+    root = Path(os.environ.get("QWEN_TEMPLATES", Path.home() / ".cache/ember-dev/tpl"))
+    for folder in sorted(root.glob("Qwen3*")) if root.exists() else ():
+        tk, theirs = Tokenizer(folder), AutoTokenizer.from_pretrained(folder)
+        assert tk.tool_form == "function"
+        chat = json.loads(json.dumps(CALLED))
+        chat[2]["tool_calls"][0]["function"]["arguments"] = {"path": "a.py", "first": 1}
+        chat[2]["reasoning_content"] = "I look."
+        for more in ({}, {"enable_thinking": False}, {"preserve_thinking": True}):
+            for n in (2, 4):
+                want = theirs.apply_chat_template(chat[:n], tools=TOOLS, add_generation_prompt=True, tokenize=False, **more)
+                assert tk.apply_chat_template(chat[:n], tools=TOOLS, **more) == want, (folder.name, more, n)
+        reply = "I look.\n</think>\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=first>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"
+        first = tk.encode_chat(chat[:2], tools=TOOLS, enable_thinking=True) + tk.encode(reply, add_special_tokens=False)
+        assert tk.encode_chat(chat, tools=TOOLS, enable_thinking=True)[:len(first)] == first, folder.name
+        print(folder.name, "ok")
+
+
 def test_messages():
     tk = Tokenizer(QWEN)
     assert "Be brief" in tk.apply_chat_template([{"role": "developer", "content": "Be brief"}, {"role": "user", "content": "x"}])
@@ -148,6 +169,7 @@ def test_function():
     assert one(call())[2] == [("edit", {})] and len(one(call(line="1") + "\n" + call(line="2"))[2]) == 2
     good = call(path="a.py", line="1")
     assert one(good.replace("\n</function>\n</tool_call>", ""))[2] == [("edit", {"path": "a.py", "line": 1})]
+    assert one(good.replace("</function>", "</function>\n</function>"))[2] == [("edit", {"path": "a.py", "line": 1})]
     for text, why in [(good.replace("<function=edit>", ""), "begin"), (good.replace("</parameter>\n</f", "</f"), "understood"),
                       (good.replace("line", "path"), "twice")]:
         content, _, calls, problem, _ = one(text)

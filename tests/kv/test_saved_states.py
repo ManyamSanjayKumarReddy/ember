@@ -1,9 +1,11 @@
 """Step 123: the prefix cache of a model with a running state (Qwen3.5): it goes on only from saved places, and never gives another answer.
 
 A tiny model with random weights and Qwen3.5's own tokenizer; what the cache gives is compared with an engine that has none.
+On a GPU, or with EMBER_TEST_KERNELS=1 through Triton's interpreter, the same with our kernels, recorded steps and the pool of states.
 Run:  python tests/kv/test_saved_states.py      (needs models/Qwen3.5-0.8B for its tokenizer; `python -m ember pull Qwen/Qwen3.5-0.8B`)
 """
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -13,11 +15,19 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+GPU = torch.cuda.is_available()
+KERNELS = GPU or os.environ.get("EMBER_TEST_KERNELS") == "1"
+if KERNELS and not GPU:
+    os.environ["TRITON_INTERPRET"] = "1"
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from ember import Engine, SamplingParams  # noqa: E402
 from ember.kv.state import RunState, places  # noqa: E402
 from ember.model.config import ModelConfig  # noqa: E402
+from ember.model.transformer import Transformer  # noqa: E402
+
+if KERNELS and not GPU:
+    Transformer.state_slots, Transformer.attention_kernel, Transformer.cuda_graphs = 8, "on", "on"
 
 REAL = ROOT / "models/Qwen3.5-0.8B"
 pytestmark = pytest.mark.skipif(not REAL.exists(), reason="needs models/Qwen3.5-0.8B (its tokenizer)")
@@ -60,7 +70,7 @@ def tiny() -> str:
 def engine(states: int = 40, **kw) -> Engine:
     """With room for so many saved states."""
     mb = states * ModelConfig.from_dir(tiny()).state_bytes() / 2**20
-    return Engine(tiny(), **{"prefix_cache_mb": 64, "kv_cache_mb": 64, "state_ram_mb": mb, "max_seq": 8192, **kw})
+    return Engine(tiny(), **{"prefix_cache_mb": 64, "kv_cache_mb": 64, "state_ram_mb": mb, "max_seq": 2048, "device": "cuda" if GPU else "cpu", **kw})
 
 
 def run(eng, ids, n=12, stop=None):
@@ -150,6 +160,29 @@ def test_thinking_dropped_retry_and_new_talk():
     assert cached == 0 and seq.stats.no_state >= system - 41 and got == run(ref, cut)[0]
 
 
+def test_compaction():
+    """An agent's history gets too long: it asks for a summary of all of it, and goes on with its instructions and the summary."""
+    eng, ref = engine(), engine(prefix_cache_mb=0)
+    t = Talk(eng)
+    system = places(t.prompt(), *eng._marks)[0]
+    for k in range(4):
+        p = t.prompt()
+        got = run(eng, p)[0]
+        t.tool(got, f"result {k} " * 10)
+    t.ids += t.t("<|im_start|>user\nSummarize the work so far.<|im_end|>\n")
+    summary, cached, _ = run(eng, t.prompt())
+    assert cached == len(p) + len(got) - 1 and summary == run(ref, t.prompt())[0], "the request for the summary reads only what is new"
+    new = Talk(eng, first="So far: ")
+    new.ids = new.ids[:-2] + summary + new.t("<|im_end|>\n")
+    before = system
+    for k in range(3):
+        p = new.prompt()
+        got, cached, _ = run(eng, p)
+        assert cached == before and got == run(ref, p)[0], (k, cached, before)
+        before = len(p) + len(got) - 1
+        new.tool(got, f"after {k}")
+
+
 def test_two_agents_in_turns_with_little_room():
     """Room for nine states; each agent needs four. The spent ones go, so neither pushes the other out."""
     eng, ref = engine(states=9), engine(prefix_cache_mb=0)
@@ -196,12 +229,16 @@ def test_at_once_and_cancelled():
     p = prompts[0] + [7] * 300
     assert run(eng, p)[0] == run(ref, p)[0]
     pool = eng.model.kv_pool()
-    assert pool.n_free == pool.n_blocks and not any(pool.refs)
+    spare = 1 if KERNELS else 0                                 # recorded steps keep one block
+    assert pool.n_free == pool.n_blocks - spare and sum(pool.refs) == spare
 
 
 def test_kv_gone_or_in_ram_and_pause():
     ref = engine(prefix_cache_mb=0)
     small = dict(kv_cache_mb=ref.model.kv_block_bytes() * 36 / 2**20)             # room for 576 tokens
+    if KERNELS:
+        small["kv_cache_mb"] += 2 * ref.cfg.state_bytes() / 2**20       # the pool of states is taken out of it
+        small["max_batch"] = 1
     for ram in (0, 32):
         eng = engine(kv_ram_mb=ram, **small)
         a, b = Talk(eng, first="A"), Talk(eng, system="Something else entirely. " * 120, first="B")
