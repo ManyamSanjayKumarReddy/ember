@@ -94,6 +94,8 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             if val is not None:
                 setattr(p, key, val)
         p.tools = tools
+        if tools:
+            p.tool_types = {t["function"]["name"]: (t["function"].get("parameters") or {}).get("properties") or {} for t in body.tools}
         # An agent's reply may be a whole file, and a call that was cut is worth nothing: no limit unless it names one
         p.max_tokens = body.max_completion_tokens or body.max_tokens or (-1 if tools else defaults.max_tokens)
         if p.max_tokens < -1:

@@ -17,7 +17,7 @@ from pathlib import Path
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer as HFTokenizer
 
-from ..server.tools import Call, bare_call, for_template, read_arguments, read_call, tool_form
+from ..server.tools import Call, bare_call, for_template, read_arguments, read_call, read_function, tool_form
 
 
 def _token_str(value) -> str | None:
@@ -97,15 +97,18 @@ class Tokenizer:
             "eos_token": self.eos_token or "",
         })
 
-    def decoder_for(self, prompt_ids: list[int], tools: tuple[str, ...] = ()) -> "StreamDecoder":
+    def decoder_for(self, prompt_ids: list[int], tools: tuple[str, ...] = (), types: dict | None = None) -> "StreamDecoder":
         """The decoder for a reply to this prompt: gpt-oss answers a chat in channels (Step 104); Qwen thinks and calls between tags
-        (Step 120a). tools: the names of the functions it may call."""
+        (Step 120a). tools: the names of the functions it may call; types: their parameters' schemas."""
         start = self._tk.token_to_id("<|start|>")
         if start is not None and start in prompt_ids[-2:] and self._tk.token_to_id("<|channel|>") is not None:
             return HarmonyDecoder(self, tools)
         turn = self._tk.token_to_id("<|im_start|>")
-        if tools or (turn is not None and turn in prompt_ids[-3:] and self._tk.token_to_id("<think>") is not None):
-            return TagDecoder(self, tools)
+        think, end = self._tk.token_to_id("<think>"), self._tk.token_to_id("</think>")
+        tail = prompt_ids[-8:]              # the opened reply; Qwen3.5's template also writes <think>, or an empty thought (Step 123b)
+        reply = tail[len(tail) - tail[::-1].index(turn):] if turn is not None and turn in tail else []
+        if tools or (think is not None and (turn in prompt_ids[-3:] or think in reply)):
+            return TagDecoder(self, tools, types, thinking=think in reply and end not in reply)
         return StreamDecoder(self)
 
     def encode_chat(self, messages: list[dict], go_on: bool = False, tools: list | None = None, **more) -> list[int]:
@@ -270,13 +273,15 @@ class CallDecoder(StreamDecoder):
 
 
 class TagDecoder(CallDecoder):
-    """Qwen2.5 and Qwen3: <think>...</think> before the answer, <tool_call>...</tool_call> in it. Each mark is one token."""
+    """Qwen: <think>...</think> before the answer, <tool_call>...</tool_call> in it. Each mark is one token.
+    thinking: the prompt has opened the thought already."""
 
-    def __init__(self, tokenizer: Tokenizer, tools: tuple[str, ...] = ()):
+    def __init__(self, tokenizer: Tokenizer, tools: tuple[str, ...] = (), types: dict | None = None, thinking: bool = False):
         super().__init__(tokenizer, tools)
+        self.types = types
         self.think, self.think_end = tokenizer.token_id("<think>"), tokenizer.token_id("</think>")
         self.call, self.call_end = (tokenizer.token_id("<tool_call>"), tokenizer.token_id("</tool_call>")) if tools else (None, None)
-        self.where = "text"
+        self.where = "thinking" if thinking else "text"
         self.raw = ""                           # the call being written
         self.trim = False                       # the line breaks after </think>
 
@@ -309,7 +314,8 @@ class TagDecoder(CallDecoder):
 
     def end_call(self, end: str, reason: str = "stop") -> str:
         try:
-            self.calls.append(read_call(self.raw))
+            self.calls.append(read_function(self.raw, self.types, cut=reason == "length" and not end) if self.tk.tool_form == "function"
+                              else read_call(self.raw))
             return ""
         except ValueError as e:
             return self.failed("<tool_call>" + self.raw + end, self.cut_or(reason, e))

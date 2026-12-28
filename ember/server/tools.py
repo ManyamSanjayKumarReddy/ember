@@ -1,8 +1,10 @@
 """Tool calling (Step 120a): what the agent sends becomes what the model's template expects, and what the model writes becomes calls.
 
 A model cannot run anything. It writes a small text in its family's own form, the server hands it to the agent as data, the agent runs
-the function and sends the result back as a message. Two forms so far:
+the function and sends the result back as a message. Three forms so far:
   "tags"      Qwen2.5, Qwen3:   <tool_call>\\n{"name": "read_file", "arguments": {"path": "a.py"}}\\n</tool_call>
+  "function"  Qwen3.5 to 3.8, Qwen3-Coder (Step 123b):
+              <tool_call>\\n<function=read_file>\\n<parameter=path>\\na.py\\n</parameter>\\n</function>\\n</tool_call>
   "harmony"   gpt-oss:          <|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{"path": "a.py"}<|call|>
 
 The rule here: nothing gets lost. A call that cannot be read comes back as the text the model wrote, with the reason (`problem`).
@@ -25,8 +27,8 @@ def tool_form(template: str | None, token_id) -> str | None:
     """How this model writes calls, or None if Ember does not know. token_id: text -> id or None."""
     if token_id("<|channel|>") is not None and token_id("<|call|>") is not None:
         return "harmony"
-    if template and "<tool_call>" in template and "<function=" not in template and token_id("<tool_call>") is not None:
-        return "tags"       # ("<function=" is Qwen3-Coder's and Qwen3.5's form)
+    if template and "<tool_call>" in template and token_id("<tool_call>") is not None:
+        return "function" if "<function=" in template else "tags"
     return None
 
 
@@ -58,8 +60,68 @@ def read_call(text: str) -> Call:
     return Call(call["name"], read_arguments(call.get("arguments", {})))
 
 
+_PARAMETER = re.compile(r"\s*<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>(?=\s*(?:<parameter=|</function>|$))", re.S)
+
+
+def read_function(text: str, types: dict[str, dict] | None = None, cut: bool = False) -> Call:
+    """<function=NAME><parameter=KEY>value</parameter>...</function> -> Call; ValueError says what is wrong. Values are plain text: what
+    kind each one is, says the tool's description (types: function -> its parameters' schemas). cut: the reply ended at its limit, so
+    a call without its end may lack parameters."""
+    head = re.match(r"\s*<function=([^>\n]+)>", text)
+    if not head:
+        raise ValueError("it does not begin with <function=name>")
+    name, at, out = head[1].strip(), head.end(), {}
+    known = (types or {}).get(name, {})
+    while m := _PARAMETER.match(text, at):
+        key, at = m[1].strip(), m.end()
+        if key in out:
+            raise ValueError(f"it has the parameter {key!r} twice")
+        out[key] = _value(m[2], known.get(key))
+    rest = text[at:].strip()
+    if rest not in ("", "</function>"):
+        raise ValueError(f"it cannot be understood from {rest[:40]!r} on")
+    if cut and not rest:
+        raise ValueError("it has no end")
+    return Call(name, json.dumps(out, ensure_ascii=False))
+
+
+def _kinds(schema) -> set[str]:
+    if not isinstance(schema, dict):
+        return set()
+    kind = schema.get("type")
+    out = {kind} if isinstance(kind, str) else set(kind or ())
+    for part in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
+        out |= _kinds(part)
+    return out
+
+
+def _value(text: str, schema):
+    """The text of a parameter as the kind its schema asks for. What does not fit stays text: the agent then says what is wrong with it."""
+    kinds, plain = _kinds(schema), text.strip()
+    if "null" in kinds and plain in ("null", "None"):
+        return None
+    if "string" in kinds or not kinds:
+        return text
+    if "boolean" in kinds and plain in ("true", "True", "false", "False"):
+        return plain in ("true", "True")
+    try:
+        value = json.loads(plain, strict=False, parse_constant=lambda c: None)
+    except json.JSONDecodeError:
+        return text
+    if isinstance(value, float) and "number" not in kinds and value.is_integer():
+        value = int(value)
+    fits = {"integer": int, "number": (int, float), "object": dict, "array": list}
+    ok = any(isinstance(value, fits[k]) for k in kinds if k in fits) and not isinstance(value, bool)
+    return value if ok else text
+
+
 def bare_call(text: str, names) -> bool:
     """Is the whole reply a call without the marks around it? Small models do that."""
+    if text.strip().startswith("<function="):
+        try:
+            return read_function(text.replace("</tool_call>", "")).name in names
+        except ValueError:
+            return False
     text = re.sub(r"^```\w*\s*|\s*```$", "", text.strip())
     if not (text.startswith("{") and text.endswith("}")):
         return False

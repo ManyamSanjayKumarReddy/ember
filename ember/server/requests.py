@@ -53,7 +53,7 @@ def refuse_missing(body: _Common, tool_form: str | None = None) -> None:
     """Step 119b: what Ember cannot do gets an error. Without it an agent would only see a model that never calls its tools.
     tool_form: how the model writes tool calls (tools.tool_form), if Ember can read them."""
     messages = getattr(body, "messages", [])
-    no_calls = "" if tool_form else " with this model (it can with Qwen2.5, Qwen3 and gpt-oss)"
+    no_calls = "" if tool_form else " with this model (it can with Qwen2.5, Qwen3, Qwen3.5 and gpt-oss)"
     parts = [p for m in messages if isinstance(m.get("content"), list) for p in m["content"]]
     missing = [
         ("tools (tool calling)" + no_calls, body.tools and body.tool_choice != "none" and not tool_form),

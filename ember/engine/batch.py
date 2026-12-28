@@ -89,7 +89,7 @@ class Sequence:
         self.max_new = min(params.max_tokens, room) if params.max_tokens >= 0 else room      # -1: as long as there is room (Step 119b)
         self.stop_ids = set() if params.ignore_eos else stop_ids
         self.sampler = Sampler(params)
-        self.decoder = tokenizer.decoder_for(prompt_ids, params.tools)
+        self.decoder = tokenizer.decoder_for(prompt_ids, params.tools, params.tool_types)
         self.thought = 0                   # how much of the decoder's `thinking` was emitted (gpt-oss, Step 104)
         self.called = 0                    # how many of the decoder's `calls` were emitted (Step 120a)
         self.stats = GenerationStats(prompt_tokens=len(prompt_ids))

@@ -18,6 +18,7 @@ def cached(name):
 
 
 QWEN = ROOT / "models/Qwen2.5-0.5B-Instruct"
+QWEN35 = ROOT / "models/Qwen3.5-0.8B"
 QWEN3 = Path(os.environ["QWEN3"]) if "QWEN3" in os.environ else cached("Qwen/Qwen3-0.6B")
 GPT_OSS = Path(os.environ["GPT_OSS"]) if "GPT_OSS" in os.environ else cached("openai/gpt-oss-20b")
 
@@ -32,14 +33,14 @@ CALLED = [
     {"role": "tool", "tool_call_id": "c1", "content": "1: print('<ü>')"}]
 
 
-def play(folder, text, tools=("read_file",), reason_cut=False, ask="hi"):
+def play(folder, text, tools=("read_file",), reason_cut=False, ask="hi", types=None, **more):
     """The model writes `text`; what comes out? -> (content, thinking, calls, problem, finish reason)"""
     tk = Tokenizer(folder)
-    prompt = tk.encode_chat([{"role": "user", "content": ask}])
+    prompt = tk.encode_chat([{"role": "user", "content": ask}], **more)
     ids = tk.encode(text, add_special_tokens=False)
     end = tk.token_id("<|call|>") if tk.tool_form == "harmony" else tk.token_id("<|im_end|>")
     stops = {i for i in (end, tk.token_id("<|return|>")) if i is not None}
-    seq = Sequence(prompt, SamplingParams(max_tokens=len([i for i in ids if i not in stops]) if reason_cut else 9999, tools=tools),
+    seq = Sequence(prompt, SamplingParams(max_tokens=len([i for i in ids if i not in stops]) if reason_cut else 9999, tools=tools, tool_types=types),
                    tokenizer=tk, stop_ids=stops, max_seq=20000)
     for i in [*ids, *([] if reason_cut else [end])]:
         if seq.done:
@@ -53,8 +54,8 @@ def play(folder, text, tools=("read_file",), reason_cut=False, ask="hi"):
 def test_templates():
     """The same prompt as transformers makes, with tools, a call and its result."""
     from transformers import AutoTokenizer
-    for folder in (QWEN, QWEN3, GPT_OSS):
-        if folder is None:
+    for folder in (QWEN, QWEN3, QWEN35, GPT_OSS):
+        if folder is None or not folder.exists():
             continue
         theirs = json.loads(json.dumps(CALLED))
         theirs[2]["tool_calls"][0]["function"]["arguments"] = {"path": "a.py", "first": 1}
@@ -124,6 +125,59 @@ def test_thinking():
     assert play(QWEN3, "<think>\nI could use <tool_call> here.\n</think>\n\nNo need.")[0] == "No need."
 
 
+def test_function():
+    """Qwen3.5's form: values are plain text, and the tool's description says what kind they are."""
+    if not QWEN35.exists():
+        return
+    types = {"edit": {"path": {"type": "string"}, "line": {"type": "integer"}, "all": {"type": "boolean"}, "size": {"type": "number"},
+                      "todo": {"type": "array"}, "opt": {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "to": {"type": ["string", "null"]}}}
+
+    def call(**p):
+        return "<tool_call>\n<function=edit>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in p.items()) + "</function>\n</tool_call>"
+
+    def one(text, **kw):
+        return play(QWEN35, text, tools=("edit",), types=types, **kw)
+    got = one("I edit.\n\n" + call(path="a.py", line="12", all="true", size="0.5", todo='[{"a": 1}]', opt="null", to="5"))
+    assert got == ("I edit.", "", [("edit", dict(path="a.py", line=12, all=True, size=0.5, todo=[{"a": 1}], opt=None, to="5"))], None, "stop"), got
+    # code stays as it is: spaces and empty lines at both ends, line breaks, marks of this very form inside
+    for code in ("    x = 1\n\n    return x\n", "\n\nif a < b:\n\tpass\n\n", "", "a </parameter> b <parameter=x> c", "see <function=f>\n</function> there",
+                 '{"path": "1"}', "007", "true"):
+        assert one(call(path=code, line="1"))[2] == [("edit", {"path": code, "line": 1})], repr(code)
+    assert one(call(line="twelve", all="maybe"))[2] == [("edit", {"line": "twelve", "all": "maybe"})]          # not lost: the agent refuses it
+    assert one(call(line="3.0", other="[1]"))[2] == [("edit", {"line": 3, "other": "[1]"})]
+    assert one(call())[2] == [("edit", {})] and len(one(call(line="1") + "\n" + call(line="2"))[2]) == 2
+    good = call(path="a.py", line="1")
+    assert one(good.replace("\n</function>\n</tool_call>", ""))[2] == [("edit", {"path": "a.py", "line": 1})]
+    for text, why in [(good.replace("<function=edit>", ""), "begin"), (good.replace("</parameter>\n</f", "</f"), "understood"),
+                      (good.replace("line", "path"), "twice")]:
+        content, _, calls, problem, _ = one(text)
+        assert content == text and not calls and why in problem, (content, problem)
+    # cut by the limit after a complete parameter: never a call with a part missing
+    content, _, calls, problem, end = one(good[:good.index("<parameter=line")], reason_cut=True)
+    assert not calls and "max_tokens" in problem and end == "length" and "a.py" in content
+    assert "did not mark" in one(good.replace("<tool_call>\n", "").replace("\n</tool_call>", ""))[3]
+    # the prompt opens the thought itself
+    assert one("Hm.\n</think>\n\n" + good, enable_thinking=True)[:2] == ("", "Hm.\n")
+    assert play(QWEN35, "Hm.\n</think>\n\nHello.", tools=(), enable_thinking=True) == ("Hello.", "Hm.\n", [], None, "stop")
+    assert play(QWEN35, "Hello.", tools=()) == ("Hello.", "", [], None, "stop")
+
+
+def test_next_prompt_begins_like_the_last():
+    """What the model wrote, sent back by the agent, gives the same tokens: else its state and cache would be lost at every step."""
+    if not QWEN35.exists():
+        return
+    tk = Tokenizer(QWEN35)
+    types = {"read_file": TOOLS[0]["function"]["parameters"]["properties"]}
+    reply = "Look at it.\n</think>\n\nI read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na b.py\n</parameter>\n<parameter=first>\n1\n</parameter>\n</function>\n</tool_call>"
+    first = tk.encode_chat(CALLED[:2], tools=TOOLS, enable_thinking=True)
+    text, thinking, calls, _, _ = play(QWEN35, reply, types=types, enable_thinking=True)
+    back = {"role": "assistant", "content": text, "reasoning_content": thinking,
+            "tool_calls": [{"id": "c1", "function": {"name": n, "arguments": json.dumps(a)}} for n, a in calls]}
+    second = tk.encode_chat([*CALLED[:2], back, CALLED[3]], tools=TOOLS, enable_thinking=True)
+    wrote = first + tk.encode(reply + "<|im_end|>", add_special_tokens=False)
+    assert second[:len(wrote)] == wrote, tk.decode(second)
+
+
 def test_harmony():
     if not GPT_OSS:
         return
@@ -152,8 +206,8 @@ def test_server():
 
     from ember import Engine
     from ember.server.app import create_app
-    for folder in (QWEN, QWEN3):
-        if folder is None:
+    for folder in (QWEN, QWEN3, QWEN35):
+        if folder is None or not folder.exists():
             continue
         server = uvicorn.Server(uvicorn.Config(create_app(Engine(str(folder), kv_cache_mb=256, max_seq=2048, sleepable=True)), port=8129, log_level="error"))
         thread = threading.Thread(target=server.run)
