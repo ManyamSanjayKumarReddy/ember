@@ -81,7 +81,7 @@ The `usage` of every reply has a part `ember`, and `GET /v1/requests` lists the 
 ```
 
 - `waited`: for other requests; `woke`: until the sleeping model was back; `read`: the prompt; `wrote`: the reply. `at_once`: most requests computed together with it.
-- `read_again` is there when text that was known had to be read once more. The causes: something changed near the start of the prompt (often a date or a time: move it to the end), there was no room to keep the conversation, no state was saved before the change ([Qwen3.5 to 3.8](memory.md#qwen35-to-38-saved-states)), or the model had been unloaded.
+- `read_again` is there when text that was known had to be read once more. The causes: something changed near the start of the prompt (often a date or a time: move it to the end), there was no room to keep the conversation, no state was saved before the change ([Qwen3.5 to 3.8](memory.md#saved-states)), or the model had been unloaded.
 - Only your own requests count: with API keys, nobody learns about another key's prompts. The server's own output names slow requests without any text of theirs.
 
 ## Keys

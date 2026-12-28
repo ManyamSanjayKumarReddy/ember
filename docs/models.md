@@ -26,15 +26,17 @@ Models that others trained further from these run too, as long as their design i
 - **GGUF** files of Llama, Qwen2 and Qwen3 models, on a CPU. Not those of Llama 3.1 and later, which store their positions in another way: take the safetensors.
 - **Not read:** ready-made AWQ, GPTQ and FP8 weights. Take the original model with `--quant q4`.
 
-## Qwen3.5 to 3.8
+## The newer Qwen models
 
-- **Text only.** These models can also see pictures. Ember does not load that part.
+Qwen3.5, 3.6 and 3.8 share one design.
+
+- **Text only.** They can also see pictures. Ember does not load that part.
 - **Not the mixture-of-experts versions,** for example Qwen3.5-35B-A3B.
 - **No speculative decoding** with them, neither with `--draft` nor with the head inside the model: a wrong guess cannot be taken back from their running state.
 - **The 27B on a 24 GB card:** Ember makes 4-bit weights by itself. The first start downloads about 56 GB, makes the weights (9 minutes on an NVIDIA L4) and keeps another 16 GB on disk. Later starts took under 2 minutes.
 - **What 4 bits cost in quality** we have measured only for the 0.8B, where it is a lot for a small model: perplexity 19.7 instead of 18.3. Not yet for the 9B and the 27B.
 
-How they use memory: [saved states](memory.md#qwen35-to-38-saved-states).
+How they use memory: [saved states](memory.md#saved-states).
 
 ## Not planned yet
 

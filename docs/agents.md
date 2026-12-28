@@ -106,7 +106,7 @@ ember serve Qwen/Qwen3.6-27B --max-seq 32768 --kv-cache-mb 3000 --prefix-cache-m
 ember serve Qwen/Qwen3.5-9B --quant q4 --max-seq 65536 --kv-cache-mb 8000 --prefix-cache-mb 8000
 ```
 
-The 27B is slow on this card: it took 28 s until the first token of the very first message, then 0.4 to 2.1 s at each step. Its first start takes long too ([models](models.md#qwen35-to-38)).
+The 27B is slow on this card: it took 28 s until the first token of the very first message, then 0.4 to 2.1 s at each step. Its first start takes long too ([models](models.md#the-newer-qwen-models)).
 
 Tool calls work with Qwen2.5, Qwen3, Qwen3.5 to 3.8 and gpt-oss. Small models often answer in text where a call is expected.
 
@@ -122,7 +122,7 @@ curl http://localhost:8000/v1/requests
 |---|---|---|
 | `read` is large, with `read_again` | something near the start of the prompt changes at every step, often a date or a time | move it to the end; the report shows the place |
 | `read_again` says there was no room | the conversation could not be kept | raise `--prefix-cache-mb` |
-| `read_again` speaks of a saved state | an older message was changed (Qwen3.5 to 3.8) | nothing, if you changed it yourself; [why](memory.md#qwen35-to-38-saved-states) |
+| `read_again` speaks of a saved state | an older message was changed (Qwen3.5 to 3.8) | nothing, if you changed it yourself; [why](memory.md#saved-states) |
 | `waited` is large | other requests were first | |
 | `woke` is large | the model was asleep | `--sleep-after off` keeps it on the GPU |
 

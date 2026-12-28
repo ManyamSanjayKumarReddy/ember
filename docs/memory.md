@@ -55,9 +55,9 @@ An agent sends the whole conversation again at every step. Ember finds the part 
 
 Conversations are also kept while the model [sleeps](api.md#sleep-and-wake). A restart of Ember forgets them.
 
-## Qwen3.5 to 3.8: saved states
+## Saved states
 
-Most layers of these models do not remember every token. They keep one **running state** that each new token changes, so long conversations take little memory. But a state cannot be cut back to an earlier place. Ember therefore saves copies of it where an agent's next message will begin:
+Most layers of Qwen3.5 to 3.8 do not remember every token. They keep one **running state** that each new token changes, so long conversations take little memory. But a state cannot be cut back to an earlier place. Ember therefore saves copies of it where an agent's next message will begin:
 
 - after the instructions and tools
 - after the last thing you wrote
