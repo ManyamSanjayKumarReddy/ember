@@ -1,6 +1,6 @@
 # Ember
 
-**The local engine for agents.** Ember runs open models on your own NVIDIA GPU, for coding agents, your own apps, or a chat. It reads only what is new in a long conversation, and tells you why when something is slow.
+**Run coding agents on your own GPU. Know why when something goes wrong.** Ember runs open models on your NVIDIA GPU, for agents, your own apps, or a chat. It reads only what is new in a long conversation, and tells you why when something is slow.
 
 ```bash
 pip install "ember-llm[gpu]"
