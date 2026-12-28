@@ -10,8 +10,10 @@ stand behind them (`back_with`): then the contents come back by themselves when 
 from __future__ import annotations
 
 import ctypes as C
+import gc
 import mmap
 import weakref
+from contextlib import contextmanager
 
 import torch
 
@@ -47,6 +49,21 @@ def _cu(name: str, *args) -> None:
         raise GPUMemoryFull(f"{name}: not enough free GPU memory")
     if rc:
         raise RuntimeError(f"{name} failed: CUDA error {rc}")
+
+
+@contextmanager
+def recording(graph, **how):
+    """torch.cuda.graph with the garbage collector off (Step 120e): freeing an old model's GPU memory in the middle makes CUDA throw
+    the recording away ("previous error during capture"). PyTorch 2.7 collected before each recording, newer versions do not. Not
+    collected here: the 4-bit kernels are timed in hundreds of small recordings."""
+    on = gc.isenabled()
+    gc.disable()
+    try:
+        with torch.cuda.graph(graph, **how):
+            yield
+    finally:
+        if on:
+            gc.enable()
 
 
 def spare_bytes() -> int:

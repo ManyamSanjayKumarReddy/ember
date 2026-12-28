@@ -116,6 +116,10 @@ TRACE = __import__("os").environ.get("EMBER_TRACE") == "1"
 ASYNC = __import__("os").environ.get("EMBER_ASYNC", "1") != "0"
 
 
+AHEAD = 1024            # Step 120f: tokens of its reply a request has room for in the KV pool; it gets as many again when they are used up
+MARGIN = 64             # ... or nearly: the steps launched ahead (Step 80b) and guessed tokens (Stage 6) are written before they are known
+
+
 def _install_gc_trace() -> None:
     import gc
     import sys
@@ -341,7 +345,11 @@ class Engine:
         when they are admitted again only their last token is read again."""
         if self._chain is not None:
             self._chain_step(time.perf_counter(), launch=False)
-        paused, self.running = self.running, []
+        self._step_back(self.running)
+
+    def _step_back(self, paused: list[Sequence]) -> None:
+        paused = list(paused)
+        self.running = [s for s in self.running if s not in paused]
         for seq in paused:
             for d in self._drafters():
                 d.retire(seq)
@@ -388,8 +396,8 @@ class Engine:
     def submit(self, seq: Sequence) -> None:
         pool = self.model.kv_pool()
         if seq.params.max_tokens < 0:           # Step 119b: as long as there is room. The pool keeps blocks for the longest reply
-            share = max(512, pool.n_blocks * BLOCK_SIZE // 4)            # possible, so one request may ask for a quarter of it at most:
-            left = pool.n_blocks * BLOCK_SIZE - len(seq.prompt)          # the others would wait
+            share = max(512, pool.n_blocks * BLOCK_SIZE // 4)            # possible, so one request may write a quarter of it at most:
+            left = pool.n_blocks * BLOCK_SIZE - len(seq.prompt)          # a model that never stops would push the others out
             seq.max_new = max(1, min(seq.max_new, share, left))
         need = pool.blocks_for(len(seq.prompt) + seq.max_new)
         if need > pool.n_blocks:
@@ -403,8 +411,30 @@ class Engine:
         return bool(self.running or self.waiting or self._chain)
 
     def _reserved_blocks(self) -> int:
-        """Pool blocks the running requests may still take, up to their maximum length."""
-        return sum(s.cache.blocks_needed(len(s.prompt) + s.max_new) for s in self.running)
+        """Pool blocks the running requests may still take, up to where they have room (Step 120f)."""
+        return sum(s.cache.blocks_needed(s.room) for s in self.running)
+
+    @staticmethod
+    def _short(seq: Sequence) -> bool:
+        """Is this request about to pass the place up to which it has room?"""
+        return seq.room < len(seq.prompt) + seq.max_new and len(seq.history) + MARGIN > seq.room
+
+    def _make_room(self) -> None:
+        """Step 120f: running requests that used up their room get more. If there is none, the request that came last steps back to the
+        front of the queue (its blocks become cached ones, so usually little is read again); the first one always goes on."""
+        if not any(map(self._short, self.running)):
+            return
+        pool = self.model.kv_pool()
+        for seq in sorted(self.running, key=lambda s: s.t_arrival):
+            if seq not in self.running or not self._short(seq):         # (it may have stepped back meanwhile)
+                continue
+            seq.room = seq.room_for(AHEAD)
+            while not self._has_room(pool, self._reserved_blocks()) and len(self.running) > 1:
+                last = max(self.running, key=lambda s: s.t_arrival)
+                last.stats.stepped_back += 1
+                self._step_back([last])
+                if last is seq:
+                    break
 
     @staticmethod
     def _has_room(pool, blocks: int) -> bool:
@@ -414,7 +444,7 @@ class Engine:
 
     def _admit(self) -> None:
         # Admission control (Step 53): start a request only if the pool can hold every running
-        # request at its maximum length plus this one, so no step can run out of blocks.
+        # request up to where it has room, plus this one, so no step can run out of blocks.
         # (Conservative: blocks this request will share from the prefix cache are counted too.)
         pool = self.model.kv_pool()
         if not self.waiting or len(self.running) >= self.max_batch:
@@ -434,7 +464,8 @@ class Engine:
             if filling and _waits_for_prefix(tokens, filling):
                 i += 1
                 continue
-            need = pool.blocks_for(len(seq.prompt) + seq.max_new)
+            seq.room = seq.room_for(AHEAD)
+            need = pool.blocks_for(seq.room)
             if not self._has_room(pool, reserved + need):
                 if not self.running:   # nothing will ever free blocks: a bug, not a wait
                     raise RuntimeError(f"KV pool: {pool.n_free} of {pool.n_blocks} blocks free with no "
@@ -447,12 +478,16 @@ class Engine:
             seq.computed = reused
             if tokens is seq.prompt:                # not after a pause (Step 94)
                 seq.stats.cached_tokens = reused
+                seq.stats.waited_seconds = time.perf_counter() - seq.t_arrival
             seq.slot, seq.seen_done = self.seen.take(clear=False), 0
             new_slots.append(seq.slot)
             self.running.append(seq)
-            reserved += seq.cache.blocks_needed(len(seq.prompt) + seq.max_new)
+            reserved += seq.cache.blocks_needed(seq.room)
             if seq.prefilling and self.prefix_cache.enabled:
                 filling.append(seq)
+        if new_slots:
+            for s in self.running:
+                s.stats.at_once = max(s.stats.at_once, len(self.running))
         self.seen.clear(new_slots)          # one call, not one per request (Step 78)
 
     def _retire(self, seq: Sequence) -> None:
@@ -576,6 +611,7 @@ class Engine:
         if self._chain is not None:
             return self._chain_step(t0)
         self._cleanup()
+        self._make_room()
         n_waiting = len(self.waiting)
         self._admit()
         if not self.running:
@@ -698,7 +734,7 @@ class Engine:
             return False
         if len(prev.seqs) != len(self.running) or any(a is not b for a, b in zip(prev.seqs, self.running)):
             return False
-        return all(not s.cancelled and not s.done and s.stats.completion_tokens + 1 < s.max_new
+        return all(not s.cancelled and not s.done and s.stats.completion_tokens + 1 < s.max_new and not self._short(s)
                    for s in prev.seqs)
 
     def _chain_step(self, t0: float, launch: bool = True) -> bool:

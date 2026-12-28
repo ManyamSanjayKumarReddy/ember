@@ -15,13 +15,13 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 | **Ember cannot run this architecture** | See the list in the [quickstart](quickstart.md#4-choose-a-model) |
 | **AWQ or GPTQ weights** | Take the original model and `--quant q4` |
 | **The prompt has … tokens, but a conversation can have …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too. Agents often send 20,000 tokens or more |
-| **Ember does not support this yet** | The request asked for tools, structured output, pictures, `n` above 1 or `logprobs`. Until those exist, turn them off in the client |
+| **Ember does not support this yet** | The request asked for structured output, tools with a model whose calls Ember cannot read, pictures, `n` above 1 or `logprobs`. Until those exist, turn them off in the client |
 | **The reply stops in the middle** | Over the API the limit is 512 tokens unless the request has `max_tokens` (-1: until the model ends) or the server `--max-tokens`. The chat page has no limit but the conversation's |
 | **401** | The server has keys: put one into the chat page's settings, or send `Authorization: Bearer KEY` |
 | **429** | The key is over its limit; `Retry-After` says for how many seconds |
 | **address already in use** | `--port 8001` |
 
-**The first start on a GPU is slow.** Ember compiles its kernels for your GPU and measures which of them is fastest for each matrix. That takes 30 seconds to a few minutes, once; the results are in `~/.cache/ember` and `~/.triton`.
+**The first start on a GPU is slow.** Ember compiles its kernels for your GPU and measures which of them is fastest for each matrix. That takes 30 seconds to several minutes (longest: a 4-bit model whose sizes Ember does not know yet; it then prints a line every 20 seconds), once; the results are in `~/.cache/ember` and `~/.triton`.
 
 **The first request after a pause is slow.** The model was asleep ([sleep](api.md#sleep-and-wake)). `--sleep-after off` keeps it awake.
 

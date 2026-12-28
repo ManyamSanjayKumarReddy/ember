@@ -14,7 +14,7 @@ stats) lives here, so the engine only has to schedule.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import torch
@@ -32,6 +32,10 @@ class GenerationStats:
     completion_tokens: int = 0
     prefill_seconds: float = 0.0   # arrival -> first token (time to first token)
     decode_seconds: float = 0.0    # first token -> finished
+    waited_seconds: float = 0.0    # of prefill_seconds: until the first part of the prompt could be read (Step 120b)
+    longest_pause: float = 0.0     # between two steps' tokens
+    stepped_back: int = 0          # how often it made room for others in the KV pool (Step 120f)
+    at_once: int = 1               # most requests that were computed together with it, itself included
     spec_rounds: int = 0           # speculative decoding (Stage 6): rounds run,
     spec_drafted: int = 0          # tokens guessed by the drafter,
     spec_accepted: int = 0         # and guesses the target model accepted
@@ -65,6 +69,8 @@ class Chunk:
     token_id: int | None = None
     finish_reason: str | None = None    # set on the final chunk: "stop" or "length"
     stats: GenerationStats | None = None
+    calls: list = field(default_factory=list)       # new tool calls, each complete (tools.Call; Step 120a)
+    problem: str | None = None          # on the final chunk: why a call could not be read; what the model wrote is in the text
     thinking: str = ""                  # new text of the model's thinking, which is not part of the answer (Step 104)
 
 
@@ -82,10 +88,12 @@ class Sequence:
         self.max_new = min(params.max_tokens, room) if params.max_tokens >= 0 else room      # -1: as long as there is room (Step 119b)
         self.stop_ids = set() if params.ignore_eos else stop_ids
         self.sampler = Sampler(params)
-        self.decoder = tokenizer.decoder_for(prompt_ids)
+        self.decoder = tokenizer.decoder_for(prompt_ids, params.tools)
         self.thought = 0                   # how much of the decoder's `thinking` was emitted (gpt-oss, Step 104)
+        self.called = 0                    # how many of the decoder's `calls` were emitted (Step 120a)
         self.stats = GenerationStats(prompt_tokens=len(prompt_ids))
 
+        self.room = 0                      # the KV pool keeps blocks for history[:room] (Engine._make_room, Step 120f)
         # history[i] is the token at position i. `computed` = positions whose K/V
         # are in the cache (always equal to cache.length).
         self.history = list(prompt_ids)
@@ -109,10 +117,15 @@ class Sequence:
         self.owner = None                  # whoever submitted it (e.g. the HTTP request)
         self.t_arrival = time.perf_counter()
         self.t_first: float | None = None
+        self.t_last = 0.0                  # when the last token came
         self.slot: int | None = None       # row in the engine's SeenTokens (Step 71), while running
         self.seen_done = 0                 # history[:seen_done] is marked in that row
 
     # ------------------------------------------------------------- state
+    def room_for(self, ahead: int) -> int:
+        """The end of the next `ahead` tokens, but not past its longest reply."""
+        return min(len(self.prompt) + self.max_new, len(self.history) + ahead)
+
     @property
     def prefilling(self) -> bool:
         return self.computed < self.fill
@@ -139,9 +152,13 @@ class Sequence:
 
     def take(self, token: int) -> None:
         """The token sampled for this step (the engine samples all sequences at once, Step 71)."""
+        now = time.perf_counter()
         if self.t_first is None:
-            self.t_first = time.perf_counter()
-            self.stats.prefill_seconds = self.t_first - self.t_arrival
+            self.t_first = now
+            self.stats.prefill_seconds = now - self.t_arrival
+        elif now - self.t_last > self.stats.longest_pause:
+            self.stats.longest_pause = now - self.t_last
+        self.t_last = now
         self._accept(token)
 
     # ----------------------------------------------------------- output
@@ -161,8 +178,8 @@ class Sequence:
                 return self._finish("stop")
         # Hold back the last few characters: they might be the start of a stop string.
         safe = max(self.sent, len(self.text) - self.hold) if self.stops else len(self.text)
-        if safe > self.sent or len(getattr(self.decoder, "thinking", "")) > self.thought:
-            self._emit(Chunk(self.text[self.sent:safe], token_id=token, thinking=self._new_thinking()))
+        if safe > self.sent or len(self.decoder.thinking) > self.thought or len(self.decoder.calls) > self.called:
+            self._emit(Chunk(self.text[self.sent:safe], token_id=token, calls=self._new_calls(), thinking=self._new_thinking()))
             self.sent = safe
         if self.stats.completion_tokens >= self.max_new:
             self._finish("length")
@@ -170,13 +187,20 @@ class Sequence:
     def _finish(self, reason: str) -> None:
         self.finish_reason = reason
         self.stats.decode_seconds = time.perf_counter() - (self.t_first or self.t_arrival)
-        self._emit(Chunk(self.text[self.sent:], finish_reason=reason, stats=self.stats, thinking=self._new_thinking()))
+        self.text += self.decoder.close(reason)
+        self._emit(Chunk(self.text[self.sent:], finish_reason=reason, stats=self.stats, calls=self._new_calls(), problem=self.decoder.problem,
+                         thinking=self._new_thinking()))
         self.sent = len(self.text)
 
     def _new_thinking(self) -> str:
-        text = getattr(self.decoder, "thinking", "")[self.thought:]
+        text = self.decoder.thinking[self.thought:]
         self.thought += len(text)
         return text
+
+    def _new_calls(self) -> list:
+        calls = self.decoder.calls[self.called:]
+        self.called += len(calls)
+        return calls
 
     def _emit(self, chunk: Chunk) -> None:
         if self.on_chunk is not None:

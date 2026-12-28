@@ -25,10 +25,12 @@ Open <http://localhost:8000> and chat, or point any OpenAI client at `http://loc
 - **Several models on one GPU:** those that fit stay awake, the others take turns.
 - **Speculative decoding** for one or many users: copied from the text (on by default; at worst 2% slower where nothing repeats), a smaller model, or an EAGLE-3 head.
 - **CPU too:** 8-bit weights or 4-bit GGUF files on Rust kernels, about as fast as llama.cpp.
+- **Tool calling for agents** with Qwen2.5, Qwen3 and gpt-oss. A call that cannot be read comes back as text with the reason, never as an empty answer.
+- **It says why it was slow:** every reply reports where its time went, and why a known prompt had to be read again.
 - **For more than yourself:** API keys, limits per key, Prometheus metrics, one YAML file for all settings.
 
-**Which models:** Llama 2 and 3, Mistral, Qwen2, Qwen2.5, Qwen3, SmolLM, gpt-oss-20b, Qwen3-MoE, Granite-MoE.
-**Not there yet:** tool calling, structured output, images (a request for one of these gets a clear error), several GPUs, AMD GPUs, Windows and macOS.
+**Which models:** Llama 2 and 3, Mistral, Qwen2, Qwen2.5, Qwen3, SmolLM, gpt-oss-20b, Qwen3-MoE, Granite-MoE. How each was checked, and what comes next: [models](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/models.md).
+**Not there yet:** structured output, images (a request for one of these gets a clear error), several GPUs, AMD GPUs, Windows and macOS.
 
 ## Results against vLLM 0.35
 
@@ -97,7 +99,7 @@ Ember where a text repeats and many users are there: 2,215 tokens/s for the 7B's
 - the slowest answers of three awake models that share the GPU (0.44 s against 0.28);
 - the 4-bit 7B without guessing: 2% with one user, 4% with 8, 9% with 32;
 - speculative decoding of new text for many: 6-8% on gpt-oss-20b (32 users; code from 8 on), 5% on the 7B's code with 32; and 12% against vLLM's `suffix` method when they all edit a text;
-- and vLLM runs many more models, on many GPUs, with tools and structured output. For a large production service, use vLLM.
+- and vLLM runs many more models, on many GPUs, with structured output. For a large production service, use vLLM.
 
 ## Documentation
 

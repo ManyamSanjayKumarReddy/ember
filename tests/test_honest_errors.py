@@ -21,10 +21,9 @@ def chat(c, messages=ASK, **more):
 
 
 CANNOT = [
-    ({"tools": [TOOL]}, "tool calling"),
-    ({"tools": [TOOL], "stream": True}, "tool calling"),
-    ({"functions": [TOOL["function"]]}, "tool calling"),
-    ({"messages": [*ASK, {"role": "tool", "tool_call_id": "a", "content": "sunny"}]}, "tool calls or their results"),
+    ({"tools": [TOOL], "tool_choice": "required"}, "tool_choice"),
+    ({"tools": [TOOL], "tool_choice": {"type": "function", "function": {"name": "weather"}}, "stream": True}, "tool_choice"),
+    ({"functions": [TOOL["function"]]}, "old form of tools"),
     ({"response_format": {"type": "json_object"}}, "structured output"),
     ({"n": 2}, "n above 1"),
     ({"logprobs": True}, "logprobs"),
@@ -39,6 +38,8 @@ def refused(client):
 
 
 def runs(client):
+    r = chat(client, messages=[*ASK, {"role": "tool", "tool_call_id": "a", "content": "sunny"}])
+    assert r.status_code == 400 and "no message before it" in r.json()["error"]["message"]
     r = chat(client, tools=[], tool_choice="auto", n=1, logprobs=False, response_format={"type": "text"},
              messages=[{"role": "user", "content": [{"type": "text", "text": "Hi"}]}])
     assert r.status_code == 200
@@ -67,6 +68,22 @@ def go_on(client):
     assert first + r["choices"][0]["message"]["content"] == whole
     assert r["usage"]["prompt_tokens_details"]["cached_tokens"] >= r["usage"]["prompt_tokens"] - 2
     assert chat(client, continue_final_message=True).status_code == 400          # the last message is the user's
+
+
+def test_a_model_without_calls():
+    """SmolLM2 has no form for calls: a clear error, not an answer that ignores them."""
+    from ember.server import ChatBody, HTTPException, refuse_missing
+    from ember.tokenizer import Tokenizer
+    form = Tokenizer(Path(MODEL).with_name("SmolLM2-135M-Instruct")).tool_form
+    assert form is None
+    for body in (ChatBody(messages=ASK, tools=[TOOL]), ChatBody(messages=[{"role": "tool", "content": "x"}])):
+        try:
+            refuse_missing(body, form)
+        except HTTPException as e:
+            assert "Qwen2.5" in e.detail
+        else:
+            raise AssertionError
+    refuse_missing(ChatBody(messages=ASK, tools=[TOOL], tool_choice="none"), form)
 
 
 def test_share_of_the_pool():

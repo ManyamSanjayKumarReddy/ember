@@ -69,6 +69,16 @@ class ModelConfig:
         n_heads = raw["num_attention_heads"]
         model_type = raw.get("model_type", "llama")
 
+        # transformers 5 writes theta and the scaling together, under another name (Step 119c)
+        rope = dict(raw.get("rope_parameters") or raw.get("rope_scaling") or {})
+        theta = rope.pop("rope_theta", None) or raw.get("rope_theta", 10000.0)
+        if rope.get("rope_type", rope.get("type", "default")) == "default":
+            rope = {}
+        # Mistral 7B v0.1 lets a token see only the last 4,096: the same as everything, up to there
+        longest = raw.get("max_position_embeddings", 4096)
+        if model_type == "mistral" and raw.get("sliding_window"):
+            longest = min(longest, raw["sliding_window"])
+
         # The model can stop on more than one token, and different files list
         # different ones. Collect all of them.
         eos: set[int] = set()
@@ -88,9 +98,9 @@ class ModelConfig:
             n_kv_heads=raw.get("num_key_value_heads", n_heads),
             head_dim=raw.get("head_dim") or raw["hidden_size"] // n_heads,
             rms_norm_eps=raw.get("rms_norm_eps", 1e-6),
-            rope_theta=raw.get("rope_theta", 10000.0),
-            rope_scaling=raw.get("rope_scaling"),
-            max_position_embeddings=raw.get("max_position_embeddings", 4096),
+            rope_theta=theta,
+            rope_scaling=rope or None,
+            max_position_embeddings=longest,
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
             qkv_bias=raw.get("attention_bias", model_type == "qwen2"),
             qk_norm=model_type in ("qwen3", "qwen3_moe"),

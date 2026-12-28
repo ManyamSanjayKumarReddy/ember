@@ -24,6 +24,7 @@ class SamplingParams:
     max_tokens: int = 512
     stop: list[str] = field(default_factory=list)  # stop when any of these strings appear
     seed: int | None = None
+    tools: tuple[str, ...] = ()   # names of the functions the model may call (Step 120a); the prompt describes them
     ignore_eos: bool = False      # don't stop at end-of-sequence; only max_tokens ends it (benchmarks, Step 70)
 
 

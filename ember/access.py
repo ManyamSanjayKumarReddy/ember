@@ -153,6 +153,7 @@ class Gate:
                 return await self.app(scope, receive, send)
             return await self.refuse(send, 401, "No API key, or a wrong one. Send it as `Authorization: Bearer KEY`.", "invalid_api_key",
                                      [(b"www-authenticate", b"Bearer")])
+        scope["ember_key"] = key.name
         if is_admin_path(path) and method not in ("GET", "HEAD") and not key.admin:
             return await self.refuse(send, 403, "This key may not change the state of models.", "admin_only")
         if path not in COUNTED or method != "POST":

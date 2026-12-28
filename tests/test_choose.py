@@ -64,6 +64,23 @@ def test_choices(model, monkeypatch, tmp_path):
     assert choose(model, gpu=gpu(4.5), kv_cache_mb=1000, reserve=10**9).quant == "q4"      # a draft model needs room too
 
 
+def test_memory_plan(model):
+    """Step 120c: 2 GB of weights; 10 layers x 2 x 10 heads x 100 x 2 bytes = 40 KB per token."""
+    from ember.choose import Choice, memory_plan
+    c = Choice("cuda", "bfloat16", "none", "")
+    cfg = json.loads((model / "config.json").read_text())
+    (model / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 131072}))
+    said = lambda free, max_seq=4096, kv=1000, **kw: memory_plan(model, c, max_seq, kv, gpu=gpu(free), **kw)  # noqa: E731
+    a = said(24)
+    assert "2.0 GB weights + 1.0 GB conversations + 1.1 GB for work = 4.1 GB of 24.0 GB free" in a[0] and "Room for 6 full" in a[0], a
+    assert "--max-seq 32768" in a[1] and "(3 conversations" in a[1]
+    assert len(said(24, advise=False)) == 1 and len(said(4.2)) == 1                       # no room for a long one: no advice
+    assert "does not fit" in (b := said(24, 32768))[0] and "--kv-cache-mb 1314" in b[1], b
+    assert "about --max-seq 20480 --kv-cache-mb" in (d := said(4.0, 32768, kv=500))[1], d
+    assert "loading may fail. --kv-cache-mb" in (e := said(3.6))[1], e
+    assert memory_plan(model, Choice("cpu", "float32", "int8", ""), 4096, 1000, gpu=gpu(24)) == []
+
+
 def test_weights_missing(model):
     (model / "model.safetensors").unlink()
     with pytest.raises(ModelError, match="model.safetensors is missing"):

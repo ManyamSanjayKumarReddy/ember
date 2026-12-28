@@ -20,6 +20,7 @@ import torch
 from .engine import Engine
 from .host_memory import trim
 from .metrics import Metrics
+from .report import Reports
 from .model import release_graph_memory
 from .sampler import SamplingParams
 
@@ -60,6 +61,7 @@ class ModelHost:
         self.deep_error: Exception | None = None    # why the last deep sleep failed
         self.deep_retry = 0.0                       # perf_counter() before which the pool does not try again
         self.metrics = Metrics()
+        self.reports = Reports(self.tokenizer)
 
     # ------------------------------------------------------------------ changing state (worker thread)
     def touch(self) -> None:

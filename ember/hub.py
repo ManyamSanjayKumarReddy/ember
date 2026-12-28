@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 NAME = re.compile(r"[\w.-]+/[\w.-]+(@[\w./-]+)?(:[\w.-]+)?")
-SMALL = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chbranchtemplate.jinja")
+SMALL = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
 QUANTIZED = {"awq": "AWQ", "gptq": "GPTQ", "bitsandbytes": "bitsandbytes", "fp8": "FP8", "compressed-tensors": "compressed-tensors"}
 
 

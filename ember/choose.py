@@ -155,3 +155,47 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve) -> Choice:
         quant = "none"
     tail = "" if not can_4bit or quant != "none" else " (--quant q4: 4 bits, less memory and faster, a little less exact)"
     return Choice(device, dtype16, quant, f"on the {name}, {dtype16 if quant == 'none' else quant} ({gb(full)}){tail}")
+
+
+# ------------------------------------------------------------------------------------------------ Step 120c: the memory plan
+AGENT = 32768                   # tokens a coding agent's conversation easily needs
+
+
+def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, reserve: int = 0, gpu: Gpu | str | None = None,
+                advise: bool = True) -> list[str]:
+    """What will be on the GPU, how many conversations that makes, and what to change: lines for the user, before anything is loaded.
+    advise: a longer context may be suggested (the user did not choose one, and this is the only model)."""
+    if c.device != "cuda" or Path(model).suffix == ".gguf":
+        return []
+    gpu = gpu or find_gpu()
+    if isinstance(gpu, str):
+        return []
+    from .config import ModelConfig
+    cfg = ModelConfig.from_dir(model)
+    full, small, _ = sizes(model)
+    weights = small if c.quant == "q4" else 2 * full if c.dtype == "float32" else full
+    per_token = 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim * (4 if c.dtype == "float32" else 2)
+    max_seq = min(max_seq, cfg.max_position_embeddings)
+    pool = kv_cache_mb * 2**20
+    gb = lambda n: f"{n / 1e9:.1f} GB"  # noqa: E731
+    total = weights + reserve + pool + OVERHEAD
+    n = pool // (per_token * max_seq)
+    lines = [f"Memory: {gb(weights)} weights{f' + {gb(reserve)} draft model' if reserve else ''} + {gb(pool)} conversations + {gb(OVERHEAD)} for work = "
+             f"{gb(total)} of {gb(gpu.free)} free. " + (f"Room for {n} full conversation{'s' * (n != 1)} of {max_seq:,} tokens, or more short ones" if n else
+                                                       f"One conversation of {max_seq:,} tokens does not fit into it")]
+    left = gpu.free - weights - reserve - OVERHEAD                  # what conversations could have at most
+    mb = lambda tokens: -(-tokens * per_token // 2**20) + 64  # noqa: E731
+    if total > gpu.free:
+        lines.append(f"  That is more than there is: loading may fail. --kv-cache-mb {max(256, int(left / 2**20))} would fit" if left > 2**28 else
+                     "  That is more than there is: loading may fail")
+    elif not n:
+        lines.append(f"  --kv-cache-mb {mb(max_seq)} gives it room" if mb(max_seq) * 2**20 <= left else
+                     f"  Not even with all the memory: the longest that fits is about --max-seq {(fits := (left - 2**26) // per_token // 1024 * 1024)} "
+                     f"--kv-cache-mb {mb(fits)}")
+    elif advise and max_seq < min(AGENT, cfg.max_position_embeddings):
+        long = min(AGENT, cfg.max_position_embeddings)
+        k = min(3, int(left // (mb(long) * 2**20)))
+        if k:
+            lines.append(f"  For agents and long texts: --max-seq {long} --kv-cache-mb {mb(long * k)} --prefix-cache-mb {mb(long * k)} "
+                         f"({k} conversation{'s' * (k != 1)} of {long:,} tokens at once)")
+    return lines

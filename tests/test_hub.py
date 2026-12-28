@@ -10,7 +10,7 @@ import pytest
 from ember import hub
 
 LLAMA = {"architectures": ["LlamaForCausalLM"]}
-FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json")
+FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja")
 
 
 def fake_hub(monkeypatch, tmp_path, files: dict[str, int], config: dict = LLAMA, error: Exception | None = None):

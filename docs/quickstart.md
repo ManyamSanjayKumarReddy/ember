@@ -56,7 +56,7 @@ A model is a name from huggingface.co, a folder or a `.gguf` file:
 | `./my-model` | a folder with `config.json` and `.safetensors` files |
 | `./model-q4_k_m.gguf` | a GGUF file (runs on the CPU) |
 
-**What runs:** Llama 2 and 3, Mistral, Qwen2, Qwen2.5, Qwen3, SmolLM; the mixture-of-experts models gpt-oss-20b, Qwen3-MoE and Granite-MoE. Ember reads the model's `config.json` first and says at once if it
+**What runs:** Llama 2 and 3, Mistral, Qwen2, Qwen2.5, Qwen3, SmolLM; the mixture-of-experts models gpt-oss-20b, Qwen3-MoE and Granite-MoE ([how each was checked](models.md)). Ember reads the model's `config.json` first and says at once if it
 does not know the architecture. Ready-made AWQ and GPTQ files are not read: Ember makes its own 4-bit weights.
 
 **4 bits:** `--quant q4` makes the weights a quarter as large and one user's reply about 2.5 times as fast on a GPU, for a small loss of quality (Qwen2.5-1.5B: perplexity 12.36 instead of 11.72). They are made at the first start

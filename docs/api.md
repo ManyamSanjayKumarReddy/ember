@@ -9,11 +9,12 @@
 | `GET /v1/models` | the models here: state, memory, last use |
 | `POST /v1/models/{name}/sleep`, `/wake`, `/unload`, `/sleep_after` | [sleep](#sleep-and-wake) |
 | `GET /health` | `ok`, for load balancers |
+| `GET /v1/requests` | the last 64 requests of your key: [where their time went](#why-was-this-slow) |
 | `GET /metrics` | numbers for Prometheus |
 | `GET /` | the chat page |
 
-**Fields it knows:** `model`, `messages` (text; not images), `prompt`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`; and `top_k`, `min_p`,
-`repetition_penalty`, `ignore_eos`, `continue_final_message` as vLLM has them. **Not there yet:** tools, structured output, `n` above 1, `logprobs`, pictures: a request with one of these gets status 400 and the reason. Embeddings are missing too. Other fields are ignored.
+**Fields it knows:** `model`, `messages` (text; not images), `prompt`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`, `tools`, `tool_choice` (`auto` or `none`); and `top_k`, `min_p`,
+`repetition_penalty`, `ignore_eos`, `continue_final_message`, `chat_template_kwargs` (for Qwen3: `{"enable_thinking": false}`) as vLLM has them. **Not there yet:** structured output, `tool_choice: "required"`, `n` above 1, `logprobs`, pictures: a request with one of these gets status 400 and the reason. Embeddings are missing too. Other fields are ignored.
 
 ```python
 from openai import OpenAI
@@ -25,13 +26,49 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-- `max_tokens`: 512 when it is missing; -1 means until the model ends, as far as there is room (at most a quarter of `--kv-cache-mb` for one reply).
+- `max_tokens`: 512 when it is missing (with `tools`: no limit); -1 means until the model ends, as far as there is room (at most a quarter of `--kv-cache-mb` for one reply). Long replies share the memory: if it runs out, the request that came last pauses and goes on later, with the same text (`usage.ember.stepped_back`).
 - `continue_final_message: true`: the last message is a reply that was cut, and the model goes on where it ends. Not for gpt-oss.
 - A prompt longer than `--max-seq` gets status 400 with the code `context_length_exceeded`.
 - With one model, any `model` name will do; with several it chooses one.
-- gpt-oss thinks before it answers. The thinking comes in `reasoning_content`, beside `content`.
+- gpt-oss and Qwen3 think before they answer. The thinking comes in `reasoning_content`, beside `content`.
 - `usage.prompt_tokens_details.cached_tokens`: how much of the prompt did not have to be read again.
 - A client that hangs up stops its reply.
+
+## Tool calling
+
+With **Qwen2.5**, **Qwen3** and **gpt-oss**. Send `tools` as to OpenAI; a call comes back in `tool_calls`, with `finish_reason: "tool_calls"`. Run the function and send the result as a message with `role: "tool"`.
+
+```python
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "The weather in a city now",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+messages = [{"role": "user", "content": "What is the weather in Paris?"}]
+reply = client.chat.completions.create(model="Qwen/Qwen3-8B", messages=messages, tools=tools).choices[0].message
+call = reply.tool_calls[0]                    # .function.name, .function.arguments (JSON)
+messages += [reply, {"role": "tool", "tool_call_id": call.id, "content": "17 degrees, rain"}]
+print(client.chat.completions.create(model="Qwen/Qwen3-8B", messages=messages, tools=tools).choices[0].message.content)
+```
+
+- **Nothing gets lost.** Models sometimes write a call that is not valid. Then `content` has exactly what the model wrote, and `tool_call_error` beside `finish_reason` says what is wrong with it.
+- Ember reads calls, it does not force them: a small model may answer in text where you expect a call.
+- In a stream, a call arrives in one piece, when it is complete.
+- Other models get status 400 when a request has `tools`.
+- Agents send long prompts: start with the `--max-seq` that Ember suggests at the start.
+
+## Why was this slow?
+
+The `usage` of every reply has a part `ember`, and `GET /v1/requests` lists the last ones:
+
+```json
+{"seconds": {"total": 4.57, "waited": 0.0, "woke": 0.0, "read": 4.51, "wrote": 0.06},
+ "prompt": {"tokens": 1557, "from_cache": 10, "read": 1547},
+ "reply": {"tokens": 3, "per_second": 35.3, "longest_pause": 0.057}, "at_once": 1,
+ "read_again": "about 1,536 tokens that were known had to be read again: the prompt changed at token 10 of 1,557, and what comes after a change counts as new. The place, in this prompt: \"…: 10:32. Line 0: …\""}
+```
+
+- `waited`: for other requests; `woke`: until the sleeping model was back; `read`: the prompt; `wrote`: the reply. `at_once`: most requests computed together with it.
+- `read_again` is there when text that was known had to be read once more. The causes: something changed near the start of the prompt (often a date or a time: move it to the end), there was no room to keep the conversation, or the model had been unloaded.
+- Only your own requests count: with API keys, nobody learns about another key's prompts. The server's own output names slow requests without any text of theirs.
 
 ## Keys
 

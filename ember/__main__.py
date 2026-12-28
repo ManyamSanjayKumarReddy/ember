@@ -92,7 +92,7 @@ def make_q4(model_dir: str, device: str, dtype: str, *, method: str = "search_w"
     return path
 
 
-def prepare(args) -> None:
+def prepare(args, alone: bool = True) -> None:
     """Step 113: a model's name becomes a path, `auto` a device and a format, and missing 4-bit weights are made."""
     from . import choose, eagle, q4file
     from .hub import resolve
@@ -108,6 +108,9 @@ def prepare(args) -> None:
     c = choose.choose(args.model, args.device, args.dtype, args.quant, args.kv_cache_mb, reserve=reserve)
     args.device, args.dtype, args.quant = c.device, c.dtype, c.quant
     print(f"{getattr(args, 'name', None) or Path(args.model).name}: {c.why}", file=sys.stderr)
+    for line in choose.memory_plan(args.model, c, args.max_seq, args.kv_cache_mb, reserve,
+                                   advise=alone and args.max_seq == settings.BY_NAME["max-seq"].default):
+        print(line, file=sys.stderr)
     if c.quant == "q4":
         # float32 activations, as every 4-bit file so far (Step 66); bf16 where memory is short
         if c.make_q4:
@@ -235,7 +238,7 @@ def cmd_serve(args):
     keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once)
     access.warn_if_open(args.host, keys)
     for a in models:
-        prepare(a)
+        prepare(a, alone=len(models) == 1)
         # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless sleep-after is off.
         a.sleep_after = None if a.sleep_after == float("inf") else a.sleep_after
     names = [a.name or Path(a.model).name for a in models]

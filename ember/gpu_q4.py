@@ -23,6 +23,8 @@ Debug without a GPU: TRITON_INTERPRET=1 (set before importing); a fixed configur
 from __future__ import annotations
 
 import os
+import sys
+import time
 
 import torch
 import torch.nn.functional as F
@@ -776,7 +778,7 @@ def _flush() -> None:
 def _replays(calls, reps: int):
     """A function that replays `calls` x reps recorded as one CUDA graph, and how many rounds one replay holds;
     eager calls (launches included) if this cannot record."""
-    from .gpu_memory import side_stream
+    from .gpu_memory import recording, side_stream
     try:
         side = side_stream()
         side.wait_stream(torch.cuda.current_stream())
@@ -785,7 +787,7 @@ def _replays(calls, reps: int):
                 c()
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with recording(graph):
             for _ in range(reps):
                 for c in calls:
                     c()
@@ -807,6 +809,23 @@ def _median_ms(run, per: int, n: int) -> float:
     return sorted(times)[len(times) // 2]
 
 
+_told = [0, 0.0, 0.0]        # measurements so far, when the first one began, when the last line was printed
+
+
+def _tell(every: float = 20.0) -> None:
+    """Step 120f: the first start of a model on a GPU measures for minutes. Say so, and keep what is known already."""
+    now = time.perf_counter()
+    if not _told[0]:
+        _told[1:] = now, now
+        print("Measuring which 4-bit kernels are fastest for this model on this GPU. This takes a few minutes, only the first time: "
+              "the results are kept in " + str(autotune_cache.path()), file=sys.stderr, flush=True)
+    elif now - _told[2] > every:
+        _told[2] = now
+        print(f"  still measuring: {_told[0]} done, {now - _told[1]:.0f} s", file=sys.stderr, flush=True)
+        autotune_cache.save()
+    _told[0] += 1
+
+
 def _time(fn, reps: int = 10, cold: bool = COLD_TIMING) -> float:
     """GPU milliseconds per call, after one untimed call (it may autotune or compile). The calls are recorded as one
     CUDA graph and its replays timed, as they run when serving: timing calls launched one by one from Python also
@@ -816,6 +835,7 @@ def _time(fn, reps: int = 10, cold: bool = COLD_TIMING) -> float:
     L2; cold pays the flush's dirty lines; in a graph kernels also run slower), so the L4's decode choices are made
     by timing the real step instead (gpu/tune_step.py, Step 86b); this timing stays for shapes met first when
     serving."""
+    _tell()
     fn()
     torch.cuda.synchronize()
     if not cold:
