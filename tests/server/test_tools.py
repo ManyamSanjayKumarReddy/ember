@@ -92,7 +92,6 @@ def test_messages():
         ([{"role": "critic", "content": "x"}], "role 'critic'"),
         ([*CALLED[:3], {**CALLED[3], "tool_call_id": "zz"}], "'zz'"),
         ([CALLED[1], CALLED[3]], "no message before it"),
-        ([*CALLED[:2], {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": "{"}}]}], "not valid JSON"),
     ]
     for messages, words in bad:
         try:
@@ -101,6 +100,12 @@ def test_messages():
             assert words in str(e), e
         else:
             raise AssertionError(words)
+    for arguments in ('{"path": "a.py", "content": "one', "[1]"):       # Step 127: a cut-off call does not end the conversation
+        cut = [*CALLED[:2], {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": arguments}}]},
+               {"role": "tool", "tool_call_id": "a", "content": "Error: not valid JSON"}]
+        for t in [tk] + ([Tokenizer(GPT_OSS)] if GPT_OSS else []):
+            text = t.apply_chat_template(cut, tools=TOOLS)
+            assert "unreadable_arguments" in text and "Error: not valid JSON" in text, text
     if GPT_OSS:             # two calls in one message, both results after it; thinking and text beside a call; a late system message
         two = [*CALLED[:2], {"role": "assistant", "content": "I look.", "reasoning_content": "Two files.", "tool_calls": [
             {"id": "1", "function": {"name": "read_file", "arguments": "{\"path\": \"A\"}"}},

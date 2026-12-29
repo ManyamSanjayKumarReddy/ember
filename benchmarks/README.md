@@ -4,8 +4,7 @@ What Ember does with a coding agent, and how fast it is beside vLLM, also where 
 
 ## A coding agent
 
-[OpenCode](https://opencode.ai) 1.19.6 works on a small Python project with four bugs. Ember serves the model on one NVIDIA L4 (24 GB). **One run per task: this shows that it works, it does not rank models or engines.** The same test with Ollama and
-llama.cpp is still to come.
+[OpenCode](https://opencode.ai) 1.19.6 works on a small Python project with four bugs. Ember serves the model on one NVIDIA L4 (24 GB). **One run per task: this shows that it works, it does not rank models or engines.** [Beside llama.cpp and Ollama](#beside-llamacpp-and-ollama).
 
 | | gpt-oss-20b | Qwen3-8B, 4 bit |
 |---|---|---|
@@ -37,6 +36,39 @@ This was the 9B's second run. In the first one it closed a tool call twice, Embe
 | ... of these, another tool than we expected | 12 | 2 |
 | A call that is not valid: its text comes back, with the reason | 0 | 1 |
 | Still thinking at the test's limit of 4,096 tokens | 0 | 5 |
+
+## Beside llama.cpp and Ollama
+
+The same coding tasks for all three, one after the other on one NVIDIA L4: OpenCode 1.19.6 repairs a project, adds a feature, explains the files, and our own tests check the result. Ember 0.1.0rc5 (its fixes since then are named below), llama.cpp 1.2.0, Ollama 0.40.26, each started as its own guide says for agents. gpt-oss-20b has the same weights everywhere; the 9B is `Q4_K_M` for llama.cpp and Ollama, Ember's own 4 bits for Ember.
+
+| | Ember | llama.cpp | Ollama |
+|---|---|---|---|
+| gpt-oss-20b, solved | 9 of 9 | 9 of 9 | 6 of 9 |
+| ... wait for the first token, from the second step on | **0.16 s** | 0.26 s | 0.39 s |
+| ... writing, tokens/s | 63 | **73** | 55 |
+| Qwen3.5-9B, the same sampling for all, solved | 7 of 8 | 6 of 8 | 7 of 8 |
+| ... wait for the first token, from the second step on | 0.36 s | **0.25 s** | 0.28 s |
+| ... writing, tokens/s | 31 | **37** | 36 |
+| known text that was read again | practically none | none | practically none |
+
+**These numbers do not rank the engines by what they solve:** it is the same model, and three or four runs per task differ by chance. With each engine's own sampling the 9B solved 9, 6 and 8 of 9.
+
+| What users report | Ember | llama.cpp | Ollama |
+|---|---|---|---|
+| Two sessions in turns | nothing read again | the same | the same |
+| A clock at the top of the prompt | all read again, and Ember says at which token the prompt changed | all read again | all read again |
+| A tool call cut off by the token limit | its text comes back | a broken call is sent on, or nothing | nothing, once an error 500 |
+| The next request, with that broken call in it | goes on ¹ | refused, error 500 | refused, error 400 |
+| Started without any settings | works ¹ | works | does not: 4,096 tokens of context on this card |
+
+¹ Fixed in 0.1.0rc6, because of this comparison. Before, Ember refused such a request too, and gave a conversation only 4,096 tokens unless told otherwise, too few for an agent's first message. With the fix, gpt-oss-20b solved 3 of 3 tasks without any settings, Qwen3.5-9B in 16 bits 2 of 3: the third ran out of time. Since rc6 the 9B starts in 4 bits on such a card.
+
+Repeat it with any server that has an OpenAI-style address:
+
+```bash
+python benchmarks/agents.py tasks http://127.0.0.1:8000 MODEL results/ --rounds 3
+python benchmarks/agents.py cases http://127.0.0.1:8000 MODEL results/ --context 65536
+```
 
 ## Qwen3.5 and 3.6 beside llama.cpp
 

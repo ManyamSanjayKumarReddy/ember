@@ -84,12 +84,13 @@ models:
 #dtype: auto
 
 # weights in fewer bits. q4 = 4 bits, for GPUs, made at the first start; int8 = 8 bits, for CPUs; gguf = a .gguf
-# file's own formats; none = as dtype says; auto = on a GPU none, or q4 if that does not fit; on a CPU int8; gguf for
-# .gguf files [per model]
+# file's own formats; none = as dtype says; auto = on a GPU none, or q4 if that does not fit or leaves little room; on
+# a CPU int8; gguf for .gguf files [per model]
 #quant: auto
 
-# longest conversation, in tokens (prompt and reply) [per model]
-#max-seq: 4096
+# longest conversation, in tokens (prompt and reply) (default: one model on a GPU: up to 65536, as the memory allows;
+# else 4096) [per model]
+#max-seq:
 
 # most requests computed together (default: 128 on cuda, 8 on cpu) [per model]
 #max-batch:
@@ -109,11 +110,13 @@ models:
 
 # ---- Memory
 
-# memory for running conversations and those kept for their next turn [per model]
-#kv-cache-mb: 2048
+# memory for running conversations and those kept for their next turn (default: one model on a GPU: room for up to 3
+# of the longest; else 2048) [per model]
+#kv-cache-mb:
 
-# how much of it finished conversations may keep, so that their next turn is not read again; 0 = none [per model]
-#prefix-cache-mb: 512
+# how much of it finished conversations may keep, so that their next turn is not read again; 0 = none (default: one
+# model on a GPU: all of it; else 512) [per model]
+#prefix-cache-mb:
 
 # RAM for conversations that leave the GPU (default: up to 4096 if the model can sleep, on a CPU up to prefix-cache-
 # mb, else 0) [per model]

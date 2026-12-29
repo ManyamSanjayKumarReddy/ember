@@ -153,8 +153,8 @@ def for_template(messages: list[dict], form: str | None) -> list[dict]:
                     raise ValueError(f"message {i + 1}: a tool call without a function name")
                 try:
                     arguments = json.loads(read_arguments(f.get("arguments") or {}))
-                except ValueError as e:
-                    raise ValueError(f"message {i + 1}: the call of {f['name']}: {e}") from None
+                except ValueError:          # a call that was cut off, from another server: the conversation goes on, the model sees what it wrote
+                    arguments = {"unreadable_arguments": str(f["arguments"])}
                 names[c.get("id")] = f["name"]
                 calls.append({"id": c.get("id"), "type": "function", "function": {"name": f["name"], "arguments": arguments}})
             m["tool_calls"] = calls

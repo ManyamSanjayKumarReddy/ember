@@ -85,6 +85,42 @@ def test_memory_plan(model):
     assert memory_plan(model, Choice("cpu", "float32", "int8", ""), 4096, 1000, gpu=gpu(24)) == []
 
 
+def test_room_for_agents(model):
+    """Step 127: `ember serve MODEL` alone must take an agent's first message (6,000 tokens). 40 KB per token, 2 GB of weights."""
+    from ember.loading.choose import Choice, memory_plan, room
+    c = Choice("cuda", "bfloat16", "none", "")
+    cfg = json.loads((model / "config.json").read_text())
+    (model / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 131072}))
+    said = lambda free, seq=None, kv=None, prefix=None, **kw: room(model, c, seq, kv, prefix, gpu=gpu(free), **kw)  # noqa: E731
+    assert said(24) == (65536, 3 * 2564, 3 * 2564)
+    assert said(10)[0] == 65536 and said(6)[0] == 32768 and said(4.2)[0] == 16384
+    for free in (24, 10, 6, 4.2):                                          # what it chose fits, and it says nothing more
+        seq, kv, _ = said(free)
+        assert len(plan := memory_plan(model, c, seq, kv, gpu=gpu(free))) == 1 and "Room for" in plan[0], plan
+    # what the user says is kept
+    assert said(24, seq=5000)[0] == 5000 and said(24, kv=3000) == (32768, 3000, 3000) and said(24, prefix=0)[2] == 0
+    assert said(24, seq=100000, kv=500) == (100000, 500, 512)
+    # several models, a CPU: as before
+    assert said(24, alone=False) == (4096, 2048, 512)
+    assert room(model, Choice("cpu", "float32", "int8", ""), None, None, None, gpu=gpu(24)) == (4096, 2048, 512)
+    (model / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 8192}))
+    assert said(24)[0] == 8192
+
+
+def test_4_bits_where_16_leave_little_room(model):
+    """Step 128: 2 GB in 16 bits; two conversations of 65,536 tokens take 5.4 GB."""
+    cfg = json.loads((model / "config.json").read_text())
+    (model / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 131072}))
+    pick = lambda free, **kw: choose(model, gpu=gpu(free), **{"kv_cache_mb": 1000, "agents": True, **kw})  # noqa: E731
+    assert pick(24).quant == pick(9.2).quant == "none"
+    assert (c := pick(8.5)).quant == "q4" and "little room" in c.why and "--quant none" in c.why
+    assert pick(8.5, agents=False).quant == "none"                          # the user chose the room, or there are several models
+    assert pick(8.5, quant="none").quant == "none" and pick(8.5, dtype="bfloat16").quant == "none"
+    assert "do not fit" in pick(3.5).why
+    (model / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 8192}))
+    assert pick(5).quant == "none"                                          # a model with short conversations needs less
+
+
 def test_memory_plan_with_running_states():
     """Step 124: the running states' part is not promised to conversations. Qwen3.5-27B's numbers."""
     from types import SimpleNamespace

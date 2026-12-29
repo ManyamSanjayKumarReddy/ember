@@ -9,7 +9,7 @@ ember serve openai/gpt-oss-20b --max-seq 65536 \
   --kv-cache-mb 6000 --prefix-cache-mb 6000
 ```
 
-This is what we tested, on an NVIDIA L4 with 24 GB. The options give the agent room for long conversations: its first message alone was about 6,200 tokens.
+This is what we tested, on an NVIDIA L4 with 24 GB. An agent needs room for long conversations: its first message alone was about 6,200 tokens. Without the options, Ember chooses that room by itself, as large as your GPU allows.
 
 For another model, see [which model](#which-model). When Ember starts, it prints how many full conversations fit, and what to change if they do not ([memory](memory.md)).
 

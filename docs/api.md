@@ -67,7 +67,7 @@ print(client.chat.completions.create(model="Qwen/Qwen3-8B", messages=messages, t
 - Ember reads calls, it does not force them: a small model may answer in text where you expect a call.
 - In a stream, a call arrives in one piece, when it is complete.
 - Other models get status 400 when a request has `tools`.
-- Agents send long prompts: start with the `--max-seq` that Ember suggests at the start.
+- Agents send long prompts. With one model on a GPU, Ember makes room for them by itself; with several models, or on a CPU, set `--max-seq` ([memory](memory.md)).
 
 ## Why was this slow?
 

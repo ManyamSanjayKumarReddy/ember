@@ -121,8 +121,9 @@ TABLE = [
       "numbers the model computes with; auto = bfloat16 on a GPU, float32 on a CPU", per_model=True),
     S("quant", "auto", one_of("auto", "none", "int8", "gguf", "q4"),
       "weights in fewer bits. q4 = 4 bits, for GPUs, made at the first start; int8 = 8 bits, for CPUs; gguf = a .gguf file's own formats; "
-      "none = as dtype says; auto = on a GPU none, or q4 if that does not fit; on a CPU int8; gguf for .gguf files", per_model=True),
-    S("max-seq", 4096, integer(16), "longest conversation, in tokens (prompt and reply)", per_model=True),
+      "none = as dtype says; auto = on a GPU none, or q4 if that does not fit or leaves little room; on a CPU int8; gguf for .gguf files", per_model=True),
+    S("max-seq", None, integer(16), "longest conversation, in tokens (prompt and reply) (default: one model on a GPU: up to 65536, as the memory allows; "
+      "else 4096)", per_model=True),
     S("max-batch", None, integer(1), "most requests computed together (default: 128 on cuda, 8 on cpu)", per_model=True),
     S("threads", None, integer(1), "CPU threads (default: the fast cores)"),
     S("prefill", "auto", one_of("auto", "w8a16", "w8a8"),
@@ -130,8 +131,10 @@ TABLE = [
     S("prefill-chunk", None, integer(1), "prompt tokens read per step (default: 8192 on cuda, 256 on cpu)", per_model=True),
     S("warmup", None, flag, "run every step shape once before serving (default: true on cuda)", per_model=True, serve_only=True),
 
-    S("kv-cache-mb", 2048, integer(1), "memory for running conversations and those kept for their next turn", per_model=True, group="Memory"),
-    S("prefix-cache-mb", 512, integer(0), "how much of it finished conversations may keep, so that their next turn is not read again; 0 = none", per_model=True),
+    S("kv-cache-mb", None, integer(1), "memory for running conversations and those kept for their next turn (default: one model on a GPU: room for up "
+      "to 3 of the longest; else 2048)", per_model=True, group="Memory"),
+    S("prefix-cache-mb", None, integer(0), "how much of it finished conversations may keep, so that their next turn is not read again; 0 = none "
+      "(default: one model on a GPU: all of it; else 512)", per_model=True),
     S("kv-ram-mb", None, integer(0), "RAM for conversations that leave the GPU (default: up to 4096 if the model can sleep, on a CPU up to prefix-cache-mb, "
       "else 0)", per_model=True, serve_only=True),
     S("sleep-after", 300.0, seconds_or_off, "seconds without requests before a model leaves the GPU for RAM (on a CPU: RAM for a file); the next request wakes it. "

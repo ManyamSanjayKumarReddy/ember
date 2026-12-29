@@ -171,7 +171,7 @@ How the next token is picked from the probabilities:
 
 ### Context window (context length)
 The maximum number of tokens (prompt + reply) the model can handle in **one request**. Ours defaults
-to 4096 (`--max-seq`). Every request has **its own** context window. See Stage 5.
+to what `--max-seq` says (one model on a GPU: up to 65,536). Every request has **its own** context window. See Stage 5.
 
 ### KV cache
 When generating token 500, attention needs the keys and values of tokens 1–499. Recomputing them each time

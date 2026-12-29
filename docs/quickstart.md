@@ -19,6 +19,8 @@ Make a fresh environment, then install:
 python3 -m venv env && . env/bin/activate
 ```
 
+On Ubuntu and Debian this may ask for one more package: `sudo apt install python3-venv`, then run the line again.
+
 | Your machine | Command |
 |---|---|
 | **with an NVIDIA GPU** | `pip install "ember-llm[gpu]"` |
@@ -70,6 +72,6 @@ A model is a name from huggingface.co, a folder or a `.gguf` file:
 does not know the architecture. Ready-made AWQ and GPTQ files are not read: Ember makes its own 4-bit weights.
 
 **4 bits:** `--quant q4` makes the weights a quarter as large and one user's reply about 2.5 times as fast on a GPU, for a small loss of quality (Qwen2.5-1.5B: perplexity 12.36 instead of 11.72). They are made at the first start
-(1 to 4 minutes) and kept in `~/.cache/ember`. When a model does not fit in 16 bits, Ember does this by itself.
+(1 to 4 minutes) and kept in `~/.cache/ember`. When a model does not fit in 16 bits, or would leave little room for long conversations, Ember does this by itself; `--quant none` keeps 16 bits.
 
 Next: [what fits on your GPU](memory.md) · [all settings](configuration.md) · [Docker](docker.md) · [several models on one GPU](configuration.md#several-models)

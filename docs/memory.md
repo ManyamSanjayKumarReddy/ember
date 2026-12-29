@@ -13,10 +13,12 @@ If something does not fit, the next line says which setting to change.
 | Part | How large | Setting |
 |---|---|---|
 | **Weights** | the model itself | `--quant q4` makes them 4 bits |
-| **Conversations** (the KV cache) | what the model remembers of every text it is working on | `--kv-cache-mb`, 2048 by default |
+| **Conversations** (the KV cache) | what the model remembers of every text it is working on | `--kv-cache-mb` |
 | **Work** | about 1 GB | none |
 
 `--max-seq` is the longest conversation, `--kv-cache-mb` the room for all of them together. An agent needs both to be large.
+
+**With one model on a GPU, Ember chooses both by itself:** conversations of 65,536 tokens if two of them fit, otherwise shorter ones, and room for up to three. If the model in 16 bits leaves too little room for that, Ember takes 4 bits (`--quant none` keeps 16). What you set yourself is kept. With several models, or on a CPU, it is 4,096 tokens and 2,048 MB until you change it.
 
 ## How much a conversation takes
 
@@ -34,6 +36,8 @@ The first three ran on a card with 24 GB. The sizes per token are calculated fro
 
 ## Three starts for a 24 GB card
 
+These are the settings we tested. Without them, Ember picks similar ones.
+
 ```bash
 # fast, with long conversations
 ember serve openai/gpt-oss-20b --max-seq 65536 --kv-cache-mb 6000 --prefix-cache-mb 6000
@@ -49,7 +53,7 @@ ember serve Qwen/Qwen3.5-9B --quant q4 --max-seq 65536 --kv-cache-mb 8000 --pref
 
 An agent sends the whole conversation again at every step. Ember finds the part it knows and reads only the rest.
 
-1. **On the GPU.** A finished conversation stays there, up to `--prefix-cache-mb`. For one agent, set it as high as `--kv-cache-mb`.
+1. **On the GPU.** A finished conversation stays there, up to `--prefix-cache-mb`.
 2. **In RAM.** When the GPU is full, the one that was not used for longest moves to RAM, up to `--kv-ram-mb` (by default up to 4 GB). Coming back is a copy, much quicker than reading again.
 3. **Gone.** When RAM is full too, the oldest is forgotten and read again next time. [The report](api.md#why-was-this-slow) then says so.
 

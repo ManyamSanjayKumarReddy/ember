@@ -108,11 +108,13 @@ def prepare(args, alone: bool = True) -> None:
         if not args.draft.endswith(".gguf"):
             reserve = choose.sizes(args.draft)[args.quant == "q4"]
             helper = None if eagle.is_head(args.draft) else args.draft
-    c = choose.choose(args.model, args.device, args.dtype, args.quant, args.kv_cache_mb, reserve=reserve)
+    c = choose.choose(args.model, args.device, args.dtype, args.quant, args.kv_cache_mb or choose.KV_MB, reserve=reserve,
+                      agents=alone and args.max_seq is None and args.kv_cache_mb is None)
     args.device, args.dtype, args.quant = c.device, c.dtype, c.quant
     print(f"{getattr(args, 'name', None) or Path(args.model).name}: {c.why}", file=sys.stderr)
-    for line in choose.memory_plan(args.model, c, args.max_seq, args.kv_cache_mb, reserve,
-                                   advise=alone and args.max_seq == settings.BY_NAME["max-seq"].default):
+    open_ = args.max_seq is None
+    args.max_seq, args.kv_cache_mb, args.prefix_cache_mb = choose.room(args.model, c, args.max_seq, args.kv_cache_mb, args.prefix_cache_mb, reserve, alone=alone)
+    for line in choose.memory_plan(args.model, c, args.max_seq, args.kv_cache_mb, reserve, advise=alone and open_):
         print(line, file=sys.stderr)
     if c.quant == "q4":
         # float32 activations, as every 4-bit file so far (Step 66); bf16 where memory is short
