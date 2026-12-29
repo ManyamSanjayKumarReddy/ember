@@ -80,9 +80,14 @@ def test_memory_plan(model):
     assert "--max-seq 32768" in a[1] and "(3 conversations" in a[1]
     assert len(said(24, advise=False)) == 1 and len(said(4.2)) == 1                       # no room for a long one: no advice
     assert "does not fit" in (b := said(24, 32768))[0] and "--kv-cache-mb 1314" in b[1], b
-    assert "about --max-seq 20480 --kv-cache-mb" in (d := said(4.0, 32768, kv=500))[1], d
+    assert "about --max-seq 18432 --kv-cache-mb" in (d := said(4.0, 32768, kv=500))[1], d
     assert "loading may fail. --kv-cache-mb" in (e := said(3.6))[1], e
     assert memory_plan(model, Choice("cpu", "float32", "int8", ""), 4096, 1000, gpu=gpu(24)) == []
+    # Step 129: what Ember took by itself is never followed by a suggestion for more (that one ran out of memory)
+    from ember.loading.choose import room
+    for tenth in range(35, 120):
+        seq, kv, _ = room(model, c, None, None, None, gpu=gpu(tenth / 10))
+        assert len(plan := said(tenth / 10, seq, kv)) == 1 or seq == 4096, plan
 
 
 def test_room_for_agents(model):

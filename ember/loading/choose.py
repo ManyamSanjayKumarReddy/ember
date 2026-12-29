@@ -251,7 +251,7 @@ def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, re
     lines = [f"Memory: {gb(weights)} weights{f' + {gb(reserve)} draft model' if reserve else ''} + {gb(pool)} conversations + {gb(work(cfg))} for work = "
              f"{gb(total)} of {gb(gpu.free)} free. " + (f"{gb(running(pool))} of the conversations' part is for running states. " if running(pool) else "") + (f"Room for {n} full conversation{'s' * (n != 1)} of {max_seq:,} tokens, or more short ones" if n else
                                                        f"One conversation of {max_seq:,} tokens does not fit into it")]
-    left = gpu.free - weights - reserve - work(cfg)                  # what conversations could have at most
+    left = memory_left(cfg, weights, gpu, reserve) * 2**20          # what conversations could have at most, as in `room`: a suggestion must work
     kv_share = 3 / 4 if cfg.hybrid else 1
     mb = lambda tokens: conversation_mb(cfg, c.dtype, tokens)  # noqa: E731
     if total > gpu.free:
