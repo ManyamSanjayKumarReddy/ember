@@ -26,6 +26,7 @@ from ..settings import SettingsError, integer
 
 LIMITS = ("requests-per-minute", "requests-at-once")
 SHORTEST = 16                   # characters; a shorter key can be guessed
+NO_KEY = "No API key, or a wrong one. Send it as `Authorization: Bearer KEY`; with curl: -H \"Authorization: Bearer $EMBER_API_KEY\""
 COUNTED = ("/v1/chat/completions", "/v1/completions")
 
 
@@ -96,7 +97,8 @@ def load_keys(file: str | None, per_minute: int | None = None, at_once: int | No
     keys = _read_file(Path(file).expanduser(), per_minute, at_once) if file else []
     for i, secret in enumerate(filter(None, (s.strip() for s in os.environ.pop("EMBER_API_KEY", "").split(","))), 1):
         if len(secret) < SHORTEST:
-            raise SettingsError(f"EMBER_API_KEY: a key needs at least {SHORTEST} characters")
+            raise SettingsError(f"EMBER_API_KEY: a key needs at least {SHORTEST} characters, so that nobody can guess it; this one has {len(secret)}. "
+                                "To make a good one: export EMBER_API_KEY=$(openssl rand -hex 24)")
         keys.append(Key(f"environment-{i}", _digest(secret), per_minute, at_once, admin=True))
     if not keys and (per_minute or at_once):
         raise SettingsError("requests-per-minute and requests-at-once count per key, but there are no keys: "
@@ -117,8 +119,8 @@ def is_admin_path(path: str) -> bool:
 
 
 class Gate:
-    def __init__(self, app, keys: list[Key]):
-        self.app, self.keys = app, keys
+    def __init__(self, app, keys: list[Key], log=None):
+        self.app, self.keys, self.log = app, keys, log
 
     def find(self, headers: list[tuple[bytes, bytes]]) -> Key | None:
         given = next((v for k, v in headers if k == b"authorization"), b"")
@@ -130,7 +132,9 @@ class Gate:
                 found = k
         return found if scheme.lower() == b"bearer" else None
 
-    async def refuse(self, send, status: int, message: str, code: str, headers: list = []):
+    async def refuse(self, scope, send, status: int, message: str, code: str, headers: list = []):
+        if self.log is not None:
+            self.log.refused(scope["method"], scope["path"], status, message.split(". ")[0])
         body = json.dumps(error_body(status, message, code)).encode()
         await send({"type": "http.response.start", "status": status,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), *headers]})
@@ -151,17 +155,17 @@ class Gate:
                 return await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})
             if method in ("GET", "HEAD") and path in OPEN:
                 return await self.app(scope, receive, send)
-            return await self.refuse(send, 401, "No API key, or a wrong one. Send it as `Authorization: Bearer KEY`.", "invalid_api_key",
+            return await self.refuse(scope, send, 401, NO_KEY, "invalid_api_key",
                                      [(b"www-authenticate", b"Bearer")])
         scope["ember_key"] = key.name
         if is_admin_path(path) and method not in ("GET", "HEAD") and not key.admin:
-            return await self.refuse(send, 403, "This key may not change the state of models.", "admin_only")
+            return await self.refuse(scope, send, 403, "This key may not change the state of models.", "admin_only")
         if path not in COUNTED or method != "POST":
             return await self.app(scope, receive, send)
         now = time.monotonic()
         wait = key.wait(now)
         if wait is not None:
-            return await self.refuse(send, 429, f"This key has {wait[1]}. Try again in {math.ceil(wait[0])} s.", "rate_limit_exceeded",
+            return await self.refuse(scope, send, 429, f"This key has {wait[1]}. Try again in {math.ceil(wait[0])} s.", "rate_limit_exceeded",
                                      [(b"retry-after", str(math.ceil(wait[0])).encode())])
         key.recent.append(now)
         key.running += 1

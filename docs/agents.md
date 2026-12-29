@@ -5,17 +5,18 @@ Let a coding agent work with a model on your own GPU. You start Ember, tell the 
 ## 1. Start Ember
 
 ```bash
-ember serve openai/gpt-oss-20b --max-seq 65536 \
-  --kv-cache-mb 6000 --prefix-cache-mb 6000
+ember serve openai/gpt-oss-20b
 ```
 
-This is what we tested, on an NVIDIA L4 with 24 GB. An agent needs room for long conversations: its first message alone was about 6,200 tokens. Without the options, Ember chooses that room by itself, as large as your GPU allows.
+On a card with 24 GB, Ember makes room for conversations of 65,536 tokens by itself. An agent needs that: its first message alone was about 6,200 tokens. At the start it prints how many such conversations fit ([memory](memory.md)). For another model, see [which model](#which-model).
 
-For another model, see [which model](#which-model). When Ember starts, it prints how many full conversations fit, and what to change if they do not ([memory](memory.md)).
+Two settings are useful for agents. `--max-tokens 8192` allows long replies when the agent names no limit, and `--sleep-after off` keeps the model on the GPU while you think:
 
-## 2. Connect your agent
+```bash
+ember serve openai/gpt-oss-20b --max-tokens 8192 --sleep-after off
+```
 
-### OpenCode
+## 2. Connect OpenCode
 
 Open a second terminal, go to your project's folder, and run:
 
@@ -29,15 +30,33 @@ It asks Ember which models it has and writes them into OpenCode's settings, `ope
 opencode
 ```
 
+Ember's model is chosen already. Write a small task, and watch the first terminal: Ember prints a line when a request comes, while it works, and when it is done.
+
+### Another port, a key, another machine
+
+| Your Ember | What you run |
+|---|---|
+| on port 9000 | `ember connect opencode --url http://localhost:9000` |
+| has a key | first `export EMBER_API_KEY=THE_KEY`, then `ember connect opencode`, then `opencode`, all in the same terminal |
+| on another machine | `ember connect opencode --url http://HOST:8000`, with the key as above. There, Ember must run with `--host 0.0.0.0` |
+| only reachable by SSH | `ssh -N -L 8000:localhost:8000 USER@HOST` in one terminal; then everything works as if Ember were here |
+
+The key itself is not written into `opencode.json`: OpenCode reads it from `EMBER_API_KEY` each time it starts.
+
+### Where Ember is in OpenCode's menus
+
+- **`/models`** lists Ember's models, after `ember connect opencode`. Change the model there.
+- **`/connect`** does not list Ember. That list is made by OpenCode, for services it knows. OpenCode 2 has no entry there for a server of your own; the one in OpenCode 1 ("Other") only stores a key, and you still need the settings file. `ember connect` writes that file for you.
+- **In every folder:** `ember connect opencode --global` writes `~/.config/opencode/opencode.json` instead.
+
 **Good to know**
 
-- **For all your projects at once:** `ember connect opencode --global`. It writes `~/.config/opencode/opencode.json`.
+- **A new file lets OpenCode use only Ember,** so that nothing goes to a cloud model by accident. To see your other providers too, take the line `enabled_providers` out.
 - **You already have the file?** What is in it stays, and a copy is kept as `opencode.json.bak`. If the file has comments, Ember leaves it alone and prints the part to add.
-- **You started Ember with another model or another `--max-seq`?** Run the command again.
-- **Ember is on another machine:** `--url http://HOST:8000`. If it has a key, set `EMBER_API_KEY` first.
+- **You started Ember with another model, port or `--max-seq`?** Run the command again.
 - **Extra tool servers cost time.** They make every message longer. With two of them our first message had 35,848 tokens.
 
-We ran whole coding tasks with OpenCode 1.19.6. With OpenCode 2.6.7 we checked `ember connect` with a simple question.
+We ran whole coding tasks with OpenCode 1.19.6. With OpenCode 2.7.0 we checked `ember connect`, a key, another port and a simple question.
 
 ### OpenCode by hand
 
@@ -71,19 +90,46 @@ This is the file that the command writes. You can also write it yourself:
 - **Keep `enabled_providers`.** Without it OpenCode can use a cloud model of its own when it does not find your settings, and send it what it reads. That happened to us in a test.
 - **`context` must not be larger than `--max-seq`** from step 1.
 
-### Another agent
+## 3. Or connect another agent
 
-Look in its settings for "OpenAI-compatible", and fill in three values:
+Every agent that can use an "OpenAI-compatible" server works the same way. It needs three values:
 
 | Setting | Value |
 |---|---|
-| Base URL | `http://localhost:8000/v1` |
-| API key | any text, for example `none` |
-| Model | `openai/gpt-oss-20b` |
+| Base URL | `http://localhost:8000/v1` (with `/v1` at the end, and your port) |
+| API key | your key; without one any text, for example `none` |
+| Model | `openai/gpt-oss-20b`, as `curl http://localhost:8000/v1/models` shows it |
 
-We have tested only OpenCode so far. These do not work yet:
+**Aider**, in a terminal. Put `openai/` in front of the model's name, also if it begins with that already:
 
-- agents that need Anthropic's API or OpenAI's Responses API: Ember speaks OpenAI's chat completions
+```bash
+export OPENAI_API_BASE=http://localhost:8000/v1
+export OPENAI_API_KEY=none
+aider --model openai/openai/gpt-oss-20b
+```
+
+**Cline**, in VS Code: open its settings (the gear) and choose the API provider **OpenAI Compatible**. Fill in the three values. Under *Model Configuration*, set the context window to the number that Ember printed, for example 65536.
+
+**Continue**, in VS Code or JetBrains: add this to its `config.yaml`:
+
+```yaml
+models:
+  - name: Ember
+    provider: openai
+    model: openai/gpt-oss-20b
+    apiBase: http://localhost:8000/v1
+    apiKey: none
+    capabilities: [tool_use]
+    roles: [chat, edit, apply]
+```
+
+**Your own agent:** [call Ember from Python](apps.md#call-it-from-python), with [tools](api.md#tool-calling).
+
+**What we tested:** OpenCode with whole tasks; Aider 0.86.2 only for its connection, with a small model. The settings for Cline and Continue are from their own guides; we have not run them.
+
+**These do not work yet:**
+
+- agents that need Anthropic's API or OpenAI's Responses API, such as Claude Code and Codex: Ember speaks OpenAI's chat completions
 - agents that need structured output or `tool_choice: "required"`: they get a clear error
 
 ## Which model?
@@ -116,6 +162,7 @@ Ask Ember where the time of the last requests went:
 
 ```bash
 curl http://localhost:8000/v1/requests
+curl http://localhost:8000/v1/requests -H "Authorization: Bearer $EMBER_API_KEY"      # if Ember has a key
 ```
 
 | What you see | What it means | What to do |

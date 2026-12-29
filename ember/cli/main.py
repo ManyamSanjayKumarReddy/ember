@@ -234,6 +234,7 @@ def cmd_serve(args):
     from ..loading.hub import ModelError
     from ..hosting.lifecycle import ModelHost
     from ..server.app import create_app
+    from ..server.log import RequestLog
     path = args.config or os.environ.get("EMBER_CONFIG")
     file = settings.read_file(path) if path else None
     models, hosts = settings.for_models(args, [*args.models, *(args.model or [])], file), []
@@ -281,10 +282,16 @@ def cmd_serve(args):
     here = f"http://{'localhost' if args.host in ('0.0.0.0', '127.0.0.1', '::') else args.host}:{args.port}"
     print(f"Chat page: {here}   OpenAI-compatible API: {here}/v1   (models: {', '.join(h.name for h in hosts)})"
           + (f", {len(keys)} API key{'s' * (len(keys) > 1)}" if keys else ""), file=sys.stderr)
+    from ..loading.choose import AGENT
+    if any(h.max_seq >= AGENT for h in hosts):
+        print(f"Coding agent: in your project's folder, run: ember connect opencode{'' if args.port == 8000 else f' --url {here}'}"
+              + ("   (with EMBER_API_KEY set there too)" if keys else ""), file=sys.stderr)
+    if keys:
+        print(f'With a key: curl -H "Authorization: Bearer $EMBER_API_KEY" {here}/v1/models', file=sys.stderr)
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()
     app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
-                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys)
+                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys, log=RequestLog(args.log_requests))
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

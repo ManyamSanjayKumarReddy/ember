@@ -30,6 +30,7 @@ from ..gpu.memory import GPUMemoryFull
 from ..hosting.lifecycle import ModelHost, Refused
 from ..hosting.pool import ModelPool
 from .access import Gate, error_body, from_another_site
+from .log import RequestLog
 from .metrics import render
 from .requests import BadRequest, ChatBody, CompletionBody, _Common, _text_content, refuse_missing, tool_names
 from .scheduler import _DONE, Scheduler
@@ -53,23 +54,28 @@ class SleepAfterBody(BaseModel):
 
 def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None = None,
                sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0,
-               ram_reserve: int | None = None, keys: list | None = None) -> FastAPI:
+               ram_reserve: int | None = None, keys: list | None = None, log: RequestLog | None = None) -> FastAPI:
     """models: one engine (defaults, sleep_after, load: see lifecycle.ModelHost), or several models' hosts (Step 94;
     limit_bytes, turn, ram_reserve: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
-    not free it. keys: who is let in (access.load_keys, Step 115); none: everybody."""
+    not free it. keys: who is let in (access.load_keys, Step 115); none: everybody.
+    log: where a line about each request goes; none: nowhere."""
+    log = log or RequestLog(False)
     app = FastAPI(title="ember", docs_url=None, redoc_url=None, openapi_url=None)
     if keys:
-        app.add_middleware(Gate, keys=keys)
+        app.add_middleware(Gate, keys=keys, log=log)
 
     @app.exception_handler(StarletteHTTPException)          # FastAPI's is a subclass; an unknown path raises this one
     async def http_error(request, e: StarletteHTTPException):
+        log.refused(request.method, request.url.path, e.status_code, str(e.detail))
         return JSONResponse(error_body(e.status_code, str(e.detail), getattr(e, "code", None)), e.status_code, headers=e.headers)
 
     @app.exception_handler(RequestValidationError)
     async def bad_body(request, e: RequestValidationError):
         first = e.errors()[0]
         where = ".".join(str(x) for x in first["loc"] if x != "body")
-        return JSONResponse(error_body(422, f"{where}: {first['msg']}" if where else first["msg"]), 422)
+        message = f"{where}: {first['msg']}" if where else first["msg"]
+        log.refused(request.method, request.url.path, 422, message)
+        return JSONResponse(error_body(422, message), 422)
 
     hosts = models if isinstance(models, list) else [ModelHost(models, sleep_after, load, defaults)]
     del models
@@ -113,6 +119,8 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                              "context_length_exceeded")
         req = sched.submit(host, prompt_ids, params_from(body, host, tools), t0)
         rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
+        line = log.start(name, len(prompt_ids))
+        line.watch(req)
         me, before = host.reports.arrived(http_req.scope.get("ember_key", ""), prompt_ids)
         created = int(time.time())
         kind = "chat.completion" if is_chat else "text_completion"
@@ -125,9 +133,10 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             args = (rid, me, before, req.seq.history, c.stats, total, req.wake_s, req.found, engine is None or engine.prefix_cache.enabled, c.problem)
             # comparing long prompts takes milliseconds: not on the event loop
             reported.update(await asyncio.to_thread(host.reports.finished, *args) if before and len(prompt_ids) > 2000 else host.reports.finished(*args))
-            line = host.reports.slow(reported)
-            if line:
-                print(f"[ember] {name}, {line}", file=sys.stderr, flush=True)
+            line.done(reported, c.finish_reason)
+            slow = host.reports.slow(reported)
+            if slow:
+                print(f"[ember] {name}, {slow}", file=sys.stderr, flush=True)
 
         async def chunks():
             try:
@@ -142,6 +151,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                     yield item
             finally:
                 me.done = True
+                line.left()
                 req.cancelled = True   # client went away or we finished: stop the worker
 
         def headers() -> dict:

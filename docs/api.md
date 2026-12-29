@@ -13,6 +13,14 @@
 | `GET /metrics` | numbers for Prometheus |
 | `GET /` | the chat page |
 
+**If Ember has a key,** every one of these needs it, except `/health` and the chat page:
+
+```bash
+curl http://localhost:8000/v1/requests -H "Authorization: Bearer $EMBER_API_KEY"
+```
+
+`$EMBER_API_KEY` must be set in the terminal where you type this. In Python, give it to the client: `api_key="YOUR_KEY"`. How to make one: [keys](#keys).
+
 ## Send a message
 
 ```python
@@ -50,7 +58,7 @@ for chunk in stream:
 
 ## Tool calling
 
-With **Qwen2.5**, **Qwen3** and **gpt-oss**. Send `tools` as to OpenAI; a call comes back in `tool_calls`, with `finish_reason: "tool_calls"`. Run the function and send the result as a message with `role: "tool"`.
+With **Qwen2.5**, **Qwen3**, **Qwen3.5 to 3.8** and **gpt-oss**. Send `tools` as to OpenAI; a call comes back in `tool_calls`, with `finish_reason: "tool_calls"`. Run the function and send the result as a message with `role: "tool"`.
 
 ```python
 tools = [{"type": "function", "function": {
@@ -82,7 +90,20 @@ The `usage` of every reply has a part `ember`, and `GET /v1/requests` lists the 
 
 - `waited`: for other requests; `woke`: until the sleeping model was back; `read`: the prompt; `wrote`: the reply. `at_once`: most requests computed together with it.
 - `read_again` is there when text that was known had to be read once more. The causes: something changed near the start of the prompt (often a date or a time: move it to the end), there was no room to keep the conversation, no state was saved before the change ([Qwen3.5 to 3.8](memory.md#saved-states)), or the model had been unloaded.
-- Only your own requests count: with API keys, nobody learns about another key's prompts. The server's own output names slow requests without any text of theirs.
+- Only your own requests count: with API keys, nobody learns about another key's prompts. The server's own output has numbers only, never any text ([the log](#what-the-server-prints)).
+
+## What the server prints
+
+A line when a request comes, one every 10 seconds while it runs, and one when it is done or refused:
+
+```
+12:04:31 #7 openai/gpt-oss-20b: started, prompt of 6,204 tokens
+12:04:41 #7 openai/gpt-oss-20b: writing, 590 tokens so far
+12:04:44 #7 openai/gpt-oss-20b: done in 13.2 s, read 204 tokens in 0.2 s (6,000 from cache), wrote 815 tokens at 63 per second, tool call
+12:05:02 refused, 401: GET /v1/requests: No API key, or a wrong one
+```
+
+`--no-log-requests` turns it off (in the file: `log-requests: false`). To keep it: `ember serve ... 2>> ember.log`.
 
 ## Keys
 
@@ -92,6 +113,15 @@ Without keys everybody who reaches the port is let in. By default that is only y
 export EMBER_API_KEY=$(openssl rand -hex 24)
 ember serve Qwen/Qwen2.5-1.5B-Instruct --host 0.0.0.0
 ```
+
+The key must have at least 16 characters. Try it in a second terminal, where you set `EMBER_API_KEY` to the same value:
+
+| | |
+|---|---|
+| curl | `curl http://localhost:8000/v1/models -H "Authorization: Bearer $EMBER_API_KEY"` |
+| Python | `OpenAI(base_url="http://localhost:8000/v1", api_key="YOUR_KEY")` |
+| OpenCode | `ember connect opencode`, then `opencode`, both with `EMBER_API_KEY` set |
+| the chat page | its settings have a field for the key |
 
 For several people, a file with one line per key, `ember serve ... --api-keys-file keys.txt`:
 

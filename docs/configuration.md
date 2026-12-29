@@ -18,7 +18,41 @@ ember serve --config ember.yaml
 
 A mistake is found before anything is loaded: `ember.yaml, line 3: there is no setting 'kv-cache-md' at the top; did you mean 'kv-cache-mb'?`
 
+## One model, one file
+
+A whole server for a coding agent. Save it as `ember.yaml`:
+
+```yaml
+model: openai/gpt-oss-20b     # a name from huggingface.co, a folder or a .gguf file
+
+# where it listens
+host: 127.0.0.1               # 0.0.0.0 lets other machines in; then set a key
+port: 8000                    # change it here, or with --port 9000
+
+# how long things may be
+max-seq: 65536                # longest conversation, in tokens: prompt and reply
+max-tokens: 8192              # longest reply, if a request does not say
+
+# memory on the GPU
+kv-cache-mb: 6300             # room for all conversations: about 2 of 65,536 tokens with this model
+prefix-cache-mb: 6300         # how much of it finished ones may keep for their next turn
+
+sleep-after: off              # stay on the GPU; or seconds without requests, for example 600
+```
+
+```bash
+ember config ember.yaml              # checks it and shows what it changes
+ember serve --config ember.yaml
+ember serve --config ember.yaml --port 9000      # a flag wins over the file
+```
+
+- **Only `model` is needed.** Leave out `max-seq`, `kv-cache-mb` and `prefix-cache-mb`, and Ember chooses them for your GPU. Set them when you want the same every time.
+- **The key does not go into this file.** Set `EMBER_API_KEY`, or name a file with keys: `api-keys-file: keys.txt` ([keys](api.md#keys)).
+- **For another model** change the first line and take out the three memory lines, since every model needs a different amount ([memory](memory.md)).
+
 ## Several models
+
+With more than one, `models:` is a list, and each can have settings of its own:
 
 ```yaml
 models:
@@ -37,7 +71,7 @@ A request names the model it wants. If they do not all fit on the GPU, the one u
 
 ## Memory
 
-A model needs its weights, `kv-cache-mb` for the conversations, and about 1 GB to work in. The KV cache of Qwen2.5-1.5B takes 28 KB per token in 16 bits, that of the 7B 56 KB: the default of 2048 MB holds 75,000 or 37,000 tokens of all users together.
+A model needs its weights, `kv-cache-mb` for the conversations, and 1 to 2 GB to work in. The KV cache of Qwen2.5-1.5B takes 28 KB per token in 16 bits, that of the 7B 56 KB: the default of 2048 MB holds 75,000 or 37,000 tokens of all users together.
 When it is full, new requests wait. More, with examples for a 24 GB card: [Memory](memory.md).
 
 ## Every setting
@@ -49,8 +83,9 @@ What `ember config` prints. `[per model]` can also stand in a model's entry.
 # Every setting is here with its default; take away the # in front of one to change it. An empty value: Ember decides.
 # A flag (--port 9000) wins over this file, this file over an environment variable (EMBER_PORT).
 
-# The models to serve: names from huggingface.co, folders or .gguf files. Settings marked [per model] can also stand
-# in a model's entry, and count for that model alone.
+# The model to serve. For one model this line is enough; `model: NAME` does the same.
+# Names come from huggingface.co; a folder or a .gguf file works too. With several models, settings marked [per model] can
+# also stand in a model's entry, and count for that model alone.
 models:
   - Qwen/Qwen2.5-1.5B-Instruct
   # - model: Qwen/Qwen2.5-0.5B-Instruct
@@ -74,6 +109,10 @@ models:
 
 # limit for each key without its own (default: none)
 #requests-at-once:
+
+# a line in the server's output when a request comes, every 10 seconds while it runs, and when it is done; never any
+# of its text
+#log-requests: true
 
 # ---- How models run
 

@@ -116,6 +116,9 @@ TABLE = [
     S("requests-per-minute", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
     S("requests-at-once", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
 
+    S("log-requests", True, flag, "a line in the server's output when a request comes, every 10 seconds while it runs, and when it is done; never any of its text",
+      serve_only=True),
+
     S("device", "auto", text, "cpu or cuda; auto = cuda if there is a GPU and the model fits", group="How models run"),
     S("dtype", "auto", one_of("auto", "float32", "bfloat16", "float16"),
       "numbers the model computes with; auto = bfloat16 on a GPU, float32 on a CPU", per_model=True),
@@ -271,8 +274,13 @@ def read_file(path: str | Path) -> File:
 
     top, models = {}, []
     if root is not None:
-        for key, k, v in pairs(root, ["models", *BY_NAME], "at the top"):
-            if key == "models":
+        for key, k, v in pairs(root, ["model", "models", *BY_NAME], "at the top"):
+            if key in ("model", "models") and models:
+                fail(k, "`model:` is for one model, `models:` for several; this file has both")
+            if key == "model":                              # Step 130: one model needs no list
+                if value(v) is not None:
+                    models = [model(v)] if isinstance(v, yaml.ScalarNode) else fail(v, "`model:` is one name; for several, or a model with a `name:`, use `models:`")
+            elif key == "models":
                 if isinstance(v, yaml.SequenceNode):
                     models = [model(n) for n in v.value]
                 elif value(v) is not None:
@@ -355,8 +363,9 @@ def default_file() -> str:
     out = ["# Ember's settings. Start with: ember serve --config ember.yaml",
            "# Every setting is here with its default; take away the # in front of one to change it. An empty value: Ember decides.",
            "# A flag (--port 9000) wins over this file, this file over an environment variable (EMBER_PORT).", "",
-           "# The models to serve: names from huggingface.co, folders or .gguf files. Settings marked [per model] can also stand",
-           "# in a model's entry, and count for that model alone.",
+           "# The model to serve. For one model this line is enough; `model: NAME` does the same.",
+           "# Names come from huggingface.co; a folder or a .gguf file works too. With several models, settings marked [per model] can",
+           "# also stand in a model's entry, and count for that model alone.",
            "models:", "  - Qwen/Qwen2.5-1.5B-Instruct",
            "  # - model: Qwen/Qwen2.5-0.5B-Instruct", "  #   name: small             # what requests call it", "  #   sleep-after: 60"]
     for s in TABLE:

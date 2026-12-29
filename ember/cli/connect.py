@@ -24,7 +24,8 @@ def served(url: str, key: str | None) -> list[dict]:
             models = json.load(r)["data"]
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise ModelError(f"the server at {url} wants a key: put it into EMBER_API_KEY, for this command and for OpenCode") from None
+            raise ModelError(f"the server at {url} wants a key, the one it was started with. Set it here, for this command and for OpenCode: "
+                             "export EMBER_API_KEY=THE_KEY") from None
         raise ModelError(f"the server at {url} answered with an error ({e.code}); is it Ember?") from None
     except (OSError, ValueError, KeyError, TypeError):
         raise ModelError(f"no Ember found at {url}. Start it first, in another terminal: ember serve openai/gpt-oss-20b "

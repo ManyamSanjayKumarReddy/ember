@@ -8,7 +8,7 @@ from ember import settings
 from ember.settings import BY_NAME, PER_MODEL, TABLE, SettingsError, default_file, for_models, read_file
 
 # for every setting a value that is not its default, as text and as Ember reads it
-OTHER = {"host": "0.0.0.0", "port": 9000, "api-keys-file": "/keys", "requests-per-minute": 5, "requests-at-once": 6, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
+OTHER = {"host": "0.0.0.0", "port": 9000, "api-keys-file": "/keys", "requests-per-minute": 5, "requests-at-once": 6, "log-requests": False, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
          "prefill": "w8a16", "prefill-chunk": 64, "warmup": True, "kv-cache-mb": 100, "prefix-cache-mb": 7, "kv-ram-mb": 9, "sleep-after": 12.5,
          "gpu-mb": 1000, "ram-reserve-mb": 5, "turn": 0.5, "draft": "none", "spec-k": 3, "fixed-k": True, "temperature": 0.25, "top-k": 11,
          "top-p": 0.5, "min-p": 0.125, "repetition-penalty": 1.5, "max-tokens": 77, "seed": 42}
@@ -47,7 +47,7 @@ def test_every_setting_in_every_way(s, tmp_path, monkeypatch):
     def get(args, file=None, spec="m"):
         return getattr(for_models(args, [spec], file)[0], s.key)
     assert get(parse()) == s.default
-    assert get(parse(*(["--" + s.name] if v is True else ["--" + s.name, shown]))) == v
+    assert get(parse(*(["--" + s.name] if v is True else ["--no-" + s.name] if v is False else ["--" + s.name, shown]))) == v
     assert get(parse(), read_file(write(tmp_path, f"{s.name}: {shown}\n"))) == v
     assert get(parse(), read_file(write(tmp_path, f"{s.key}: {shown}\n"))) == v
     if s.per_model:
@@ -96,9 +96,16 @@ def test_errors_name_the_line(tmp_path):
     assert "is a list" in error(tmp_path, "models: a\n")
     assert "not valid YAML" in error(tmp_path, "a: [1\nb: 2\n")
     assert "expected" in error(tmp_path, "- a\n")
-    assert "'models'" in error(tmp_path, "model: a\n")
+    assert "file has both" in error(tmp_path, "model: a\nmodels: [b]\n")
+    assert "`models:`" in error(tmp_path, "model: [a, b]\n")
     with pytest.raises(SettingsError, match="cannot read"):
         read_file(tmp_path / "none.yaml")
+
+
+def test_one_model_needs_no_list(tmp_path):
+    f = read_file(write(tmp_path, "model: org/a\nport: 9000\nmax-seq: 300\n"))
+    a = for_models(parse(), [], f)
+    assert f.top["port"] == 9000 and [(m.model, m.max_seq) for m in a] == [("org/a", 300)]
 
 
 def test_only_plain_values(tmp_path):
