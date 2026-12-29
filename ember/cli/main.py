@@ -355,8 +355,7 @@ def cmd_quantize(args):
     device = args.device if args.device != "auto" else "cpu" if isinstance(gpu, str) else "cuda"
     by_layer = args.by_layer
     if by_layer is None:                    # float32 activations need the model twice as large as bf16
-        by_layer = isinstance(gpu, choose.Gpu) and device == "cuda" and \
-            choose.sizes(path)[0] * (2 if args.dtype == "float32" else 1) + 2 * choose.OVERHEAD > gpu.free
+        by_layer = isinstance(gpu, choose.Gpu) and device == "cuda" and choose.too_large_to_pack(choose.sizes(path)[0], gpu.free, args.dtype)
     if by_layer and (args.method != "search_w" or not args.lm_head):
         raise ModelError("--by-layer knows only --method search_w with --lm-head")
     make_q4(path, device, args.dtype, method=args.method, group=args.group, lm_head=args.lm_head, calib_tokens=args.calib_tokens,

@@ -11,6 +11,7 @@ Run:  python tests/loading/test_gguf_model.py
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -20,6 +21,7 @@ from ember.model.config import ModelConfig  # noqa: E402
 from ember.loading.gguf import GGUFFile  # noqa: E402
 from ember.loading.gguf_model import config_from_gguf  # noqa: E402
 from ember.model.tokenizer import Tokenizer  # noqa: E402
+from ember.kernels import rust  # noqa: E402
 
 GGUF = ROOT / "models/gguf/qwen2.5-1.5b-instruct-q4_k_m.gguf"
 HF = ROOT / "models/Qwen2.5-1.5B-Instruct"
@@ -28,6 +30,10 @@ TEXT = next(p for p in (ROOT / "data/eval.txt", ROOT / "docs/concepts.md") if p.
 
 def available():
     return GGUF.exists() and HF.exists()
+
+
+pytestmark = pytest.mark.skipif(not available(), reason=f"needs models/gguf/{GGUF.name} and models/{HF.name}")
+needs_rust = pytest.mark.skipif(rust() is None, reason="needs the Rust kernels (pip install ./rust)")
 
 
 def test_tokenizer_identical():
@@ -67,6 +73,7 @@ def test_packed_model_predicts_like_original():
     assert kl < 0.3 and agree > 0.75, (kl, agree)    # a wrong bit anywhere gives KL >> 1
 
 
+@needs_rust
 def test_rust_layers_match_pytorch():
     """Packed weights in whole Rust layers vs the PyTorch path with the same kernels. Inputs
     are rounded to int8 (W4A8), a discontinuous step (BUILD_LOG Step 35), so tiny float
@@ -94,6 +101,7 @@ def test_rust_layers_match_pytorch():
 
 
 
+@needs_rust
 def test_rust_batch_matches_alone():
     """Step 51: several users in one forward_batch == each of them alone.
     - Decode rows only: the same kernels run either way, and each row's input is rounded to int8

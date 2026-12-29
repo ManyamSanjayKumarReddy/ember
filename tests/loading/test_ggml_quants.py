@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ember.loading.ggml_quants import dequantize  # noqa: E402
@@ -18,6 +19,7 @@ try:
     import gguf as ref
 except ImportError:
     ref = None
+needs_ref = pytest.mark.skipif(ref is None, reason="needs llama.cpp's `gguf` package (pip install gguf)")
 
 # Byte ranges of each format's float16 fields (per block).
 F16_FIELDS = {"Q8_0": [(0, 2)], "Q4_0": [(0, 2)], "Q4_1": [(0, 2), (2, 4)], "Q5_0": [(0, 2)],
@@ -33,6 +35,7 @@ def random_tensor(name: str, rows: int, blocks_per_row: int, rng) -> tuple[np.nd
     return raw.reshape(rows, -1), tid
 
 
+@needs_ref
 def test_formats_bit_exact():
     rng = np.random.default_rng(0)
     for name in F16_FIELDS:

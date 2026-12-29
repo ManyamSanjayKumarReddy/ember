@@ -45,6 +45,10 @@ def test_choices(model, monkeypatch, tmp_path):
     assert pick(gpu(3.5)) == ("cuda", "bfloat16", "q4")                     # 2.0 + 1.0 + 1.1 do not fit
     c = choose(model, gpu=gpu(3.5), kv_cache_mb=1000)
     assert c.by_layer and c.make_q4 and "do not fit" in c.why
+    # Step 126: asked for by name, the 16-bit model fits, but not in float32 as the weights are made (4.0 + 2.1)
+    c = choose(model, gpu=gpu(5.5), kv_cache_mb=1000, quant="q4")
+    assert c.by_layer and c.make_q4 and "as asked" in c.why
+    assert not choose(model, gpu=gpu(6.5), kv_cache_mb=1000, quant="q4").by_layer
     q4file.default_path(model).parent.mkdir()
     q4file.default_path(model).write_bytes(b"")
     assert not choose(model, gpu=gpu(3.5), kv_cache_mb=1000).make_q4

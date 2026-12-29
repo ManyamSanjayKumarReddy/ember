@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -17,8 +18,10 @@ try:
     import gguf as ref
 except ImportError:
     ref = None
+needs_ref = pytest.mark.skipif(ref is None, reason="needs llama.cpp's `gguf` package (pip install gguf)")
 
 
+@needs_ref
 def test_type_sizes_match_llama_cpp():
     for tid, t in GGML_TYPES.items():
         block, nbytes = ref.GGML_QUANT_SIZES[ref.GGMLQuantizationType(tid)]
@@ -73,6 +76,7 @@ def _write(path: Path, tensors: dict, **split):
     w.close()
 
 
+@needs_ref
 def test_split_model_reads_like_one_file():
     """llama.cpp's own writer splits a tiny model into 3 parts: it must read back exactly like the unsplit file."""
     rng = np.random.default_rng(0)

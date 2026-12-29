@@ -34,7 +34,15 @@ Qwen3.5, 3.6 and 3.8 share one design.
 - **Not the mixture-of-experts versions,** for example Qwen3.5-35B-A3B.
 - **No speculative decoding** with them, neither with `--draft` nor with the head inside the model: a wrong guess cannot be taken back from their running state.
 - **The 27B on a 24 GB card:** Ember makes 4-bit weights by itself. The first start downloads about 56 GB, makes the weights (9 minutes on an NVIDIA L4) and keeps another 16 GB on disk. Later starts took under 2 minutes.
-- **What 4 bits cost in quality** we have measured only for the 0.8B, where it is a lot for a small model: perplexity 19.7 instead of 18.3. Not yet for the 9B and the 27B.
+- **What 4 bits cost in quality** we measured on text the models had not seen (our notes and our code; higher perplexity is worse):
+
+  | | perplexity goes up by | same likeliest next token |
+  |---|---|---|
+  | Qwen3.5-0.8B | 4 to 6% | 85 to 88% |
+  | Qwen3.5-9B | about 1% | 90 to 94% |
+  | Qwen3.6-27B | 0.6% | 92 to 95% |
+
+  On a famous novel, which these models know partly by heart, the loss is larger: 8%, 16% and 3%.
 
 How they use memory: [saved states](memory.md#saved-states).
 

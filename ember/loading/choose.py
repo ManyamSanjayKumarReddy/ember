@@ -22,7 +22,7 @@ class Choice:
     quant: str
     why: str                    # the line for the user
     make_q4: bool = False       # the 4-bit file is not there yet
-    by_layer: bool = False      # and the 16-bit model does not fit, so it is made layer by layer
+    by_layer: bool = False      # and the whole model does not fit while it is made, so that goes layer by layer
 
 
 @dataclass
@@ -99,6 +99,11 @@ def choose(model: str | Path, device: str = "auto", dtype: str = "auto", quant: 
     return c
 
 
+def too_large_to_pack(full: int, free: int, dtype: str = "float32") -> bool:
+    """Making 4-bit weights with the whole model on the GPU: `full` bytes in 16 bits, twice that in float32."""
+    return full * (2 if dtype == "float32" else 1) + 2 * OVERHEAD > free
+
+
 def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve) -> Choice:
     from ..quant import q4file
     model = Path(model)
@@ -153,7 +158,8 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve) -> Choice:
     if quant == "q4" or (quant == "auto" and dtype == "auto" and not fits and can_4bit):
         made = q4file.default_path(model, reading=True).exists()
         how = "as asked" if quant == "q4" else f"16 bits ({gb(full)} and {kv_cache_mb} MB of KV cache) do not fit in the {gb(gpu.free)} free there"
-        return Choice(device, dtype16, "q4", f"on the {name}, 4-bit weights ({gb(small)}): {how}", make_q4=not made, by_layer=not fits)
+        return Choice(device, dtype16, "q4", f"on the {name}, 4-bit weights ({gb(small)}): {how}", make_q4=not made,
+                      by_layer=not fits or (isinstance(gpu, Gpu) and too_large_to_pack(full, gpu.free)))
     if quant == "auto":
         quant = "none"
     tail = "" if not can_4bit or quant != "none" else " (--quant q4: 4 bits, less memory and faster, a little less exact)"
