@@ -98,6 +98,26 @@ def test_same_text_after_waking():
         assert torch.equal(e.model.sleeper.base.bytes[:e.model.sleeper.base.used].cpu(), before)
 
 
+def test_leftovers_go_back_first():
+    """Step 129: loading leaves freed memory with PyTorch (a 7B in 16 bits: 7 GB). It must be the GPU's again before an arena asks for its own."""
+    if DEV != "cuda":
+        return
+    from ember.hosting import sleep
+    kept, real = [], sleep.Arena
+
+    def arena(*args):
+        before = torch.cuda.memory_reserved()
+        torch.cuda.empty_cache()
+        kept.append(before - torch.cuda.memory_reserved())
+        return real(*args)
+    sleep.Arena = arena
+    try:
+        _engine()
+    finally:
+        sleep.Arena = real
+    assert kept[0] == 0, f"{kept[0] / 2**20:.0f} MB were still with PyTorch"
+
+
 def test_refuses_while_running():
     if not PATH.exists():
         return

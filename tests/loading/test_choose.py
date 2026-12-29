@@ -107,6 +107,17 @@ def test_room_for_agents(model):
     assert said(24)[0] == 8192
 
 
+def test_memory_for_work():
+    """Step 129: Qwen3-8B with --quant none ran out of memory in its warm-up, since every model got 1.1 GB. MB as measured on an L4."""
+    from types import SimpleNamespace as Cfg
+
+    from ember.loading.choose import work
+    for d, wide, hybrid, experts, measured in [(4096, 12288, False, 0, 1846), (3584, 18944, False, 0, 1557), (4096, 12288, True, 0, 1188), (2880, 2880, False, 32, 1295)]:
+        mb = work(Cfg(hidden_size=d, intermediate_size=wide, hybrid=hybrid, n_experts=experts)) / 2**20
+        assert measured < mb <= 2048
+    assert work(Cfg(hidden_size=576, intermediate_size=1536, hybrid=False, n_experts=0)) == 2**30       # a small one: as before
+
+
 def test_4_bits_where_16_leave_little_room(model):
     """Step 128: 2 GB in 16 bits; two conversations of 65,536 tokens take 5.4 GB."""
     cfg = json.loads((model / "config.json").read_text())

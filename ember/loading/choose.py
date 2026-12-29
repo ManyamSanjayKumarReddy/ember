@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BYTES_4BIT = 0.5 + 4 / 32       # per weight: 4 bits, and an fp16 scale and minimum for every 32
-OVERHEAD = 2**30                # on the GPU besides weights and KV cache: a step's working memory, CUDA graphs
+OVERHEAD = 2**30                # on the GPU besides weights and KV cache, at least: a step's working memory, CUDA graphs (see `work`)
 BIG_TABLE = 2**30               # numbers in an embedding table from which a 4-bit model keeps it in 8 bits: only a step's rows are read
 
 
@@ -100,6 +100,15 @@ def choose(model: str | Path, device: str = "auto", dtype: str = "auto", quant: 
     return c
 
 
+def work(cfg) -> int:
+    """Bytes on the GPU besides weights and conversations: a full prompt chunk's numbers in the widest layer, CUDA graphs, and memory that
+    is mapped in pieces of 256 MB. Measured on an L4 (Step 129): 0.8 GB for a 27B with short chunks, 1.2 for a 9B, 1.6 for a 7B, 1.8 for
+    an 8B in 4 bits."""
+    rows = 8192 if not cfg.hybrid else 1024 if cfg.hidden_size > 4096 else 2048      # as Engine.prefill_chunk
+    need = 832 * 2**20 + rows * 16 * cfg.intermediate_size
+    return min(2 * OVERHEAD, max(need, 3 * OVERHEAD // 2 if cfg.n_experts else OVERHEAD))
+
+
 def too_large_to_pack(full: int, free: int, dtype: str = "float32") -> bool:
     """Making 4-bit weights with the whole model on the GPU: `full` bytes in 16 bits, twice that in float32."""
     return full * (2 if dtype == "float32" else 1) + 2 * OVERHEAD > free
@@ -121,9 +130,9 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve, agents=False
     asked = device
     if gpu is None and device != "cpu":
         gpu = find_gpu()
-    needs = lambda n: n + kv_cache_mb * 2**20 + OVERHEAD + reserve  # noqa: E731
     from ..model.config import ModelConfig
     cfg = ModelConfig.from_dir(model)
+    needs = lambda n: n + kv_cache_mb * 2**20 + work(cfg) + reserve  # noqa: E731
     can_4bit = cfg.n_experts == 0
     why_cpu = ""
     if device == "auto":
@@ -158,7 +167,7 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve, agents=False
     if packed and quant == "auto":
         return Choice(device, dtype16, "none", f"on the {name}, in the model's own 4-bit format ({gb(full)})")
     # Step 128: 16 bits that only just fit are slow and leave an agent little room; 4 bits cost a 9B 1% (Step 126)
-    tight = agents and fits and isinstance(gpu, Gpu) and memory_left(full, gpu, reserve) < 2 * conversation_mb(cfg, dtype16, min(LONG, cfg.max_position_embeddings))
+    tight = agents and fits and isinstance(gpu, Gpu) and memory_left(cfg, full, gpu, reserve) < 2 * conversation_mb(cfg, dtype16, min(LONG, cfg.max_position_embeddings))
     if quant == "q4" or (quant == "auto" and dtype == "auto" and (tight or not fits) and can_4bit):
         made = q4file.default_path(model, reading=True).exists()
         how = "as asked" if quant == "q4" else f"16 bits ({gb(full)}) leave too little room for long conversations; --quant none: exact, but slower" if tight else f"16 bits ({gb(full)} and {kv_cache_mb} MB of KV cache) do not fit in the {gb(gpu.free)} free there"
@@ -190,13 +199,13 @@ def room(model: str | Path, c: Choice, max_seq: int | None, kv_cache_mb: int | N
          gpu: Gpu | str | None = None, alone: bool = True) -> tuple[int, int, int]:
     """max-seq, kv-cache-mb and prefix-cache-mb, those that the user left open filled in (Step 127). One model on a GPU gets room for agents:
     their first message alone has 6,000 tokens. 65,536 tokens if two such conversations fit, else less, and up to three of them."""
+    from ..model.config import ModelConfig
     left = 0
     if c.device == "cuda" and alone and Path(model).suffix != ".gguf" and not isinstance(gpu := gpu or find_gpu(), str):
         full, small, _ = sizes(model)
-        left = memory_left(small if c.quant == "q4" else 2 * full if c.dtype == "float32" else full, gpu, reserve)
-    if left > 0:
-        from ..model.config import ModelConfig
         cfg = ModelConfig.from_dir(model)
+        left = memory_left(cfg, small if c.quant == "q4" else 2 * full if c.dtype == "float32" else full, gpu, reserve)
+    if left > 0:
         need = lambda tokens: conversation_mb(cfg, c.dtype, tokens)  # noqa: E731
         for tokens, at_least in [(max_seq, 1)] if max_seq else [(LONG, 2), (AGENT, 1), (16384, 1), (8192, 1)]:
             tokens = min(tokens, cfg.max_position_embeddings)
@@ -207,9 +216,9 @@ def room(model: str | Path, c: Choice, max_seq: int | None, kv_cache_mb: int | N
     return max_seq or MAX_SEQ, kv_cache_mb or KV_MB, PREFIX_MB if prefix_cache_mb is None else prefix_cache_mb
 
 
-def memory_left(weights: int, gpu: Gpu, reserve: int = 0) -> float:
+def memory_left(cfg, weights: int, gpu: Gpu, reserve: int = 0) -> float:
     """MB for conversations beside the weights, with a tenth kept free."""
-    return 0.9 * (gpu.free - weights - reserve - OVERHEAD) / 2**20
+    return 0.9 * (gpu.free - weights - reserve - work(cfg)) / 2**20
 
 
 def conversation_mb(cfg, dtype: str, tokens: int) -> int:
@@ -235,14 +244,14 @@ def memory_plan(model: str | Path, c: Choice, max_seq: int, kv_cache_mb: int, re
     max_seq = min(max_seq, cfg.max_position_embeddings)
     pool = kv_cache_mb * 2**20
     gb = lambda n: f"{n / 1e9:.1f} GB"  # noqa: E731
-    total = weights + reserve + pool + OVERHEAD
+    total = weights + reserve + pool + work(cfg)
     # a model with running states: they take their part of the pool, a quarter at most (Step 124)
     running = lambda room: 0 if not cfg.hybrid else state_slots(cfg, room / 2**20, max_batch)[1] * 2**20  # noqa: E731
     n = int(pool - running(pool)) // (per_token * max_seq)
-    lines = [f"Memory: {gb(weights)} weights{f' + {gb(reserve)} draft model' if reserve else ''} + {gb(pool)} conversations + {gb(OVERHEAD)} for work = "
+    lines = [f"Memory: {gb(weights)} weights{f' + {gb(reserve)} draft model' if reserve else ''} + {gb(pool)} conversations + {gb(work(cfg))} for work = "
              f"{gb(total)} of {gb(gpu.free)} free. " + (f"{gb(running(pool))} of the conversations' part is for running states. " if running(pool) else "") + (f"Room for {n} full conversation{'s' * (n != 1)} of {max_seq:,} tokens, or more short ones" if n else
                                                        f"One conversation of {max_seq:,} tokens does not fit into it")]
-    left = gpu.free - weights - reserve - OVERHEAD                  # what conversations could have at most
+    left = gpu.free - weights - reserve - work(cfg)                  # what conversations could have at most
     kv_share = 3 / 4 if cfg.hybrid else 1
     mb = lambda tokens: conversation_mb(cfg, c.dtype, tokens)  # noqa: E731
     if total > gpu.free:

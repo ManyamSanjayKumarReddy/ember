@@ -111,6 +111,8 @@ class Sleeper:
         del weights
         for m in models:
             m._rust_args = m._rust_layers_obj = None            # hold addresses too
+        if self.cuda:                                   # Step 129: what loading freed (a 7B's separate q, k, v, gate, up: 7 GB) is still
+            torch.cuda.empty_cache()                    # PyTorch's, and the arena takes its memory from the GPU itself
         self.base = Arena(size, self.device)
         self._placed: dict = {}
         self.derived: Arena | None = None

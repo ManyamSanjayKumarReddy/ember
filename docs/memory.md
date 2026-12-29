@@ -3,7 +3,7 @@
 What fits on your GPU, and how Ember uses it. When Ember starts, it does this sum for you:
 
 ```
-Memory: 17.3 GB weights + 3.1 GB conversations + 1.1 GB for work = 21.5 GB of 23.5 GB free. ...
+Memory: 17.3 GB weights + 3.1 GB conversations + 1.2 GB for work = 21.6 GB of 23.5 GB free. ...
 ```
 
 If something does not fit, the next line says which setting to change.
@@ -14,7 +14,7 @@ If something does not fit, the next line says which setting to change.
 |---|---|---|
 | **Weights** | the model itself | `--quant q4` makes them 4 bits |
 | **Conversations** (the KV cache) | what the model remembers of every text it is working on | `--kv-cache-mb` |
-| **Work** | about 1 GB | none |
+| **Work** | 1 to 2 GB, depending on the model | none |
 
 `--max-seq` is the longest conversation, `--kv-cache-mb` the room for all of them together. An agent needs both to be large.
 
