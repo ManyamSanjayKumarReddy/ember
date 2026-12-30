@@ -1,4 +1,4 @@
-"""The servers of this machine's user (BUILD_LOG Step 131): `ember serve -d`, `ember ps`, `ember logs`, `ember stop`.
+"""The servers of this machine's user (BUILD_LOG Step 131): `ember serve -d`, `ember ps`, `ember logs`, `ember restart`, `ember stop`.
 
 Every `ember serve` leaves a small file while it runs, ~/.local/state/ember/run/PORT.json; there is no service in between. One in the
 background writes into ~/.local/state/ember/logs/PORT.log.
@@ -8,6 +8,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -32,6 +33,11 @@ def key_path(port: int) -> Path:
     return state_dir() / "keys" / f"{port}.key"
 
 
+def key_path_of(url: str) -> Path:
+    """The key of a server elsewhere, typed in once for `ember connect`. By the whole address: it is never sent to another one."""
+    return state_dir() / "keys" / (re.sub(r"[^A-Za-z0-9.-]+", "_", url) + ".key")
+
+
 def write_private(path: Path, text: str) -> None:
     """Whole or not at all, and only for this user."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -50,15 +56,22 @@ def born(pid: int) -> str | None:
     return None if fields[0] in ("Z", "X") else fields[19]
 
 
+def same_name(model: str) -> str:
+    """One name for one model: a folder or a file by its whole path, a name from the Hub as it is."""
+    path = Path(model).expanduser()
+    return str(path.resolve()) if path.exists() else model
+
+
 # ------------------------------------------------------------------------------------------------ the server's side
 class Note:
     """This process's file. If it cannot be written, the server runs all the same."""
 
-    def __init__(self, host: str, port: int, models: list[str]):
+    def __init__(self, host: str, port: int, models: list[str], specs: list[str] = [], key: bool = False):
         here = "localhost" if host in ("0.0.0.0", "127.0.0.1", "::", "::1", "") else f"[{host}]" if ":" in host else host
         self.path = state_dir() / "run" / f"{port}.json"
         self.what = {"pid": os.getpid(), "born": born(os.getpid()), "port": port, "url": f"http://{here}:{port}", "models": models,
-                     "since": time.time(), "ready": False, "background": BACKGROUND in os.environ}
+                     "since": time.time(), "ready": False, "background": BACKGROUND in os.environ,
+                     "specs": [same_name(s) for s in specs], "key": key}
 
     def write(self, **more) -> None:
         self.what.update(more)
@@ -98,7 +111,8 @@ def check_port(host: str, port: int) -> None:
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             r = next((r for r in running() if r["port"] == port), None)
-            raise ModelError(f"port {port} is taken" + (f": Ember already serves {', '.join(r['models'])} there. Stop it with `ember stop {port}`, or" if r else
+            raise ModelError(f"port {port} is taken" + (f": Ember already serves {', '.join(r['models'])} there. To put this in its place, first `ember stop {port}` "
+                                                        f"(with a settings file in one step: `ember restart {port} --config FILE`). Or" if r else
                                                         " by another program;") + f" take another one: --port {port + 1}") from None
         raise ModelError(f"cannot listen on {host}, port {port}: {e.strerror}" + ("; ports below 1024 need root" if e.errno == errno.EACCES else "")) from None
 
@@ -134,6 +148,36 @@ def pick(port: int | None, what: str) -> dict:
     return all_[0]
 
 
+def not_twice(specs: list[str], config: str | None) -> None:
+    """Step 133: a second copy of a model that runs already takes the memory again, or lands on the slow CPU. Nobody means that."""
+    for r in running():
+        for spec in specs:
+            if same_name(spec) in r.get("specs", r["models"]):
+                port = r["port"]
+                raise ModelError(f"{spec} {'runs already' if r['ready'] else 'is starting already'}, at {r['url']}. It was not loaded again.\n"
+                                 "  Use it:          ember chat, or for an agent: ember connect\n"
+                                 + (f"  New settings:    ember restart {port} --config {config}\n" if config else
+                                    f"  New settings:    ember stop {port}, then this command again\n") +
+                                 "  A second copy:   this command with --device cuda (or cpu) and another --port")
+
+
+def how(r: dict) -> tuple[list[str], str, dict[str, str]]:
+    """(arguments, folder, environment) a server was started with. From the kernel: then it needs no copy, which would hold the key."""
+    proc = Path(f"/proc/{r['pid']}")
+    try:
+        argv = [os.fsdecode(a) for a in (proc / "cmdline").read_bytes().split(b"\0")[:-1]]
+        env = dict(os.fsdecode(e).partition("=")[::2] for e in (proc / "environ").read_bytes().split(b"\0") if b"=" in e)
+        folder = os.readlink(proc / "cwd")
+        argv = argv[argv.index("serve"):]
+    except (OSError, ValueError):
+        raise ModelError(f"cannot see how the server on port {r['port']} was started. Stop it with `ember stop {r['port']}` and start it by hand") from None
+    if not os.path.isdir(folder):
+        raise ModelError(f"the folder that the server on port {r['port']} was started in is gone: {folder.removesuffix(' (deleted)')}. "
+                         f"Stop it with `ember stop {r['port']}` and start it by hand")
+    env.pop(BACKGROUND, None)
+    return argv, folder, env
+
+
 def ago(seconds: float) -> str:
     s = int(seconds)
     return f"{s} s" if s < 90 else f"{s // 60} min" if s < 5400 else f"{s / 3600:.0f} h" if s < 172800 else f"{s // 86400} days"
@@ -164,7 +208,7 @@ def stop(port: int | None = None, every: bool = False, patience: float = 20.0) -
             _signal(r, signal.SIGKILL)
             time.sleep(0.5)
         (state_dir() / "run" / f"{r['port']}.json").unlink(missing_ok=True)
-        print(f"Stopped {', '.join(r['models'])} (port {r['port']})")
+        print(f"Stopped {', '.join(r['models'])} (port {r['port']})", flush=True)
 
 
 def _signal(r: dict, what: int) -> None:
@@ -277,7 +321,7 @@ def find_url(url: str | None) -> str:
 
 
 def keys_for(url: str) -> list[tuple[str, str]]:
-    """(the key, how OpenCode's settings name it) that may open this server: the user's own first, then what the server left."""
+    """(the key, how OpenCode's settings name it) that may open this server: the user's own first, then what the server left, then what was typed in."""
     out = []
     own = os.environ.get("EMBER_API_KEY", "").split(",")[0].strip()
     if own:
@@ -288,4 +332,8 @@ def keys_for(url: str) -> list[tuple[str, str]]:
             out.append((key_path(port).read_text().strip(), "{file:%s}" % key_path(port)))
         except OSError:
             pass
+    try:
+        out.append((key_path_of(url).read_text().strip(), "{file:%s}" % key_path_of(url)))
+    except OSError:
+        pass
     return out

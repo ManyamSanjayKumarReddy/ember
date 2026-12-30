@@ -52,8 +52,10 @@ The first start downloads the model (14, 3 and 1 GB) and takes some minutes. The
   API        http://localhost:8000/v1
   Chat here  ember chat
   OpenCode   ember connect opencode   in your project's folder; then: opencode
+  Any agent  ember connect   address, model and text to copy
   Servers    ember ps
   Log        ember logs -f
+  Restart    ember restart   after a change in the settings file
   Stop       ember stop
 ```
 
@@ -64,6 +66,7 @@ The first start downloads the model (14, 3 and 1 GB) and takes some minutes. The
 | `ember ps` | which servers are running |
 | `ember logs -f` | what the server is doing now; Ctrl+C ends the view, not the server |
 | `ember stop` | stops it |
+| `ember restart` | stops it and starts it again; `--config ember.yaml` gives it the settings of that file |
 
 ## 3. Say hello
 
@@ -95,7 +98,7 @@ ember connect opencode
 opencode
 ```
 
-The first line writes OpenCode's settings, the second starts OpenCode with your own model. For Aider, Cline, Continue and others: [Coding agents](agents.md). For real work take a GPU with 24 GB: an agent needs a model that can use tools, and room for long conversations.
+The first line writes OpenCode's settings, the second starts OpenCode with your own model. For any other agent, `ember connect` shows the address, the model and text to copy: [Coding agents](agents.md). For real work take a GPU with 24 GB: an agent needs a model that can use tools, and room for long conversations.
 
 ## 5. Keep your settings in a file
 
@@ -117,7 +120,7 @@ Then start it. In a folder with an `ember.yaml`, that is all you type:
 ember serve -d
 ```
 
-[Every line explained, and ready-made files](config-file.md).
+Is Ember running already? Then `ember restart --config ember.yaml` gives it the new settings. [Every line explained, and ready-made files](config-file.md).
 
 ## 6. Let other machines in
 

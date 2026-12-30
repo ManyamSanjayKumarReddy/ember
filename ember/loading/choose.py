@@ -127,6 +127,8 @@ def _choose(model, device, dtype, quant, kv_cache_mb, gpu, reserve, agents=False
         return Choice(device, "bfloat16" if dtype == "auto" else dtype, "none" if quant == "auto" else quant,
                       f"on {device}, unpacked to 16 bits")
     full, small, packed = sizes(model)
+    if packed and quant == "q4":
+        quant = "auto"                  # it is in 4 bits already (Step 133)
     asked = device
     if gpu is None and device != "cpu":
         gpu = find_gpu()

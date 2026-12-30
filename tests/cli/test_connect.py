@@ -94,3 +94,109 @@ def test_no_server(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ModelError, match="ember serve"):
         connect.opencode("http://127.0.0.1:9")
+
+
+# ------------------------------------------------------------------------------------------------ Step 133: text to copy
+@pytest.fixture(autouse=True)
+def state(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
+def test_a_model_that_is_gone_or_was_asked_for(url, tmp_path):
+    f = tmp_path / "opencode.json"
+    f.write_text(json.dumps({"model": "ember/old", "small_model": "ember/small"}))
+    c, _ = run(url)
+    assert (c["model"], c["small_model"]) == ("ember/openai/gpt-oss-20b", "ember/small")
+    assert run(url, model="small")[0]["model"] == "ember/small"
+    assert run(url)[0]["model"] == "ember/small"            # nothing asked for: the user's choice stays
+
+
+def in_a_terminal(command, typed: str, env) -> str:
+    """Runs it with a terminal of its own and types when it asks."""
+    import os
+    import pty
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(command[0], command, env)
+    out = b""
+    try:
+        while piece := os.read(fd, 4096):
+            out += piece
+            if typed and (b"invisible" in out) and out.rstrip().endswith(b":"):
+                os.write(fd, typed.encode() + b"\n")
+                typed = ""
+    except OSError:                                         # it has ended
+        pass
+    os.waitpid(pid, 0)
+    return out.decode()
+
+
+@pytest.mark.parametrize("key", [None, "sk-0123456789abcdef"])
+def test_text_for_another_machine(url, monkeypatch, tmp_path, capsys, key):
+    import os
+    url.key = key
+    if key:
+        monkeypatch.setenv("EMBER_API_KEY", key)
+    connect.run("opencode", url.url, text=True, address=url.url + "/v1/")
+    text = capsys.readouterr().out
+    assert "sk-0123" not in text and not (tmp_path / "opencode.json").exists()
+    home = tmp_path / "home"
+    f = home / ".config/opencode/opencode.json"
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    said = in_a_terminal(["bash", "-c", text], key or "", env)
+    c = json.loads(f.read_text())
+    assert "Ember answers" in said and "sk-0123" not in said
+    assert c["enabled_providers"] == ["ember"] and c["model"] == c["small_model"] == "ember/openai/gpt-oss-20b"
+    assert c["provider"]["ember"]["options"]["baseURL"] == url.url + "/v1" and set(c["provider"]["ember"]["models"]) == {"openai/gpt-oss-20b", "small"}
+    secret = f.with_name("ember.key")
+    if key:
+        assert c["provider"]["ember"]["options"]["apiKey"] == "{file:%s}" % secret
+        assert secret.read_text() == key and secret.stat().st_mode & 0o777 == 0o600
+    else:
+        assert c["provider"]["ember"]["options"]["apiKey"] == "none" and not secret.exists()
+    f.write_text(json.dumps({"model": "other/x", "enabled_providers": ["other"], "provider": {"other": {}}}))
+    in_a_terminal(["bash", "-c", text], key or "", env)
+    c = json.loads(f.read_text())
+    assert c["model"] == "other/x" and c["enabled_providers"] == ["other", "ember"] and set(c["provider"]) == {"other", "ember"}
+    f.write_text("{ // mine\n}")
+    assert "nothing was changed" in in_a_terminal(["bash", "-c", text], key or "", env) and f.read_text() == "{ // mine\n}"
+
+
+@pytest.mark.parametrize("agent", [None, "aider", "cline", "continue", "prompt"])
+def test_text_for_others(url, monkeypatch, capsys, agent):
+    url.key = "sk-0123456789abcdef"
+    monkeypatch.setenv("EMBER_API_KEY", url.key)
+    connect.run(agent, url.url, address="https://box.example.com")
+    out = capsys.readouterr()
+    assert "https://box.example.com/v1" in out.out and "gpt-oss-20b" in out.out and url.key not in out.out + out.err
+    assert url.url not in out.out                           # another machine cannot use this one's address
+    if agent != "prompt":
+        connect.run(agent, url.url, show_key=True)
+        assert url.key in capsys.readouterr().out
+    with pytest.raises(ModelError, match="whole address"):
+        connect.run(agent, url.url, address="box:8000")
+    with pytest.raises(ModelError, match="it has:"):
+        connect.run(agent, url.url, model="big")
+
+
+def test_continue_is_yaml(url, capsys):
+    import yaml
+    connect.run("continue", url.url)
+    m = yaml.safe_load(capsys.readouterr().out)["models"][0]
+    assert m["model"] == "openai/gpt-oss-20b" and m["apiKey"] == "none" and m["defaultCompletionOptions"]["contextLength"] == 65536
+
+
+def test_asks_for_the_key_once(url, tmp_path):
+    import os
+    url.key = "sk-0123456789abcdef"
+    root = str(Path(__file__).resolve().parents[2])
+    code = f"import sys; sys.path.insert(0, {root!r}); from ember.cli.main import main; main(['connect', 'opencode', '--url', {url.url!r}])"
+    env = {k: v for k, v in os.environ.items() if k != "EMBER_API_KEY"}
+    said = in_a_terminal([sys.executable, "-c", code], url.key, env)
+    assert "wants its key" in said and url.key not in said
+    c = json.loads((tmp_path / "opencode.json").read_text())
+    kept = Path(c["provider"]["ember"]["options"]["apiKey"].removeprefix("{file:").removesuffix("}"))
+    assert kept.read_text() == url.key and kept.stat().st_mode & 0o777 == 0o600
+    assert "nothing to change" in in_a_terminal([sys.executable, "-c", code], "", env)
+    url.key = "sk-another-key-0123"
+    assert "does not know this key" in in_a_terminal([sys.executable, "-c", code], "wrong", env) and kept.read_text() == "sk-0123456789abcdef"

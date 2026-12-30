@@ -3,8 +3,9 @@
     ember serve MODEL                    a server: OpenAI-compatible API and a chat page
     ember serve MODEL -d                 the same in the background
     ember ps, ember logs, ember stop     what is running, what it says, and its end
+    ember restart --config ember.yaml    the running server with new settings
     ember chat                           chat here with the server that is running (ember chat MODEL: without a server)
-    ember connect opencode               let the coding agent OpenCode use the server's models
+    ember connect                        address, model and key of the server, and text to copy for OpenCode and other agents
     ember config > ember.yaml            a short settings file, for `ember serve --config ember.yaml`
     ember run   "prompt" --model MODEL   one reply, without a server
     ember bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -300,29 +302,38 @@ def cmd_serve(args):
         path = "ember.yaml"
         if not background:
             screen.step("Settings", "ember.yaml of this folder")
+    old = getattr(args, "replace", None)         # `ember restart`: this one ends when everything about the new one is known to be right
     file = settings.read_file(path) if path else None
     models = settings.for_models(args, [*args.models, *(args.model or [])], file)
     if not models:
         models = settings.for_models(args, [DEFAULT_MODEL or no_model("serve")], file)
     args = settings.layers(args, file)
     places.use(args.models_dir)
-    if args.api_key and path and access.others_can_read(path):
+    if args.api_key and path and not background and access.others_can_read(path):
         print(f"warning: other users of this machine can read the key in {path}: chmod 600 {path}", file=sys.stderr)
     env = dict(os.environ)                       # load_keys takes the key out
-    keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once, args.api_key)
+    keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once, args.api_key, quiet=background)
     if not background:
         access.warn_if_open(args.host, keys)
-    servers.check_port(args.host, args.port)
+        if old is None:
+            servers.not_twice([a.model for a in models if a.device == "auto"], path)
+        elif old.get("key") and not keys:
+            print("warning: the old server wanted a key, the new one lets everybody in who can reach it", file=sys.stderr)
+    if old is None or old["port"] != args.port:
+        servers.check_port(args.host, args.port)
     if detach and not background:
         for a in models:                         # downloads here, where the bar can be seen
             for m in (a.model, a.draft):
                 if m not in (None, "none", "ngram"):
                     resolve(m)
+        if old is not None:
+            servers.stop(old["port"])
+            servers.check_port(args.host, args.port)
         r = servers.start(given.argv, args.port, env)
         if r is not None:
             screen.ready(r["models"], r["url"], r.get("note", ""), port=args.port, background=True, key=bool(keys), agent=r.get("agent", True))
         return
-    note = servers.Note(args.host, args.port, [a.name or a.model for a in models])
+    note = servers.Note(args.host, args.port, [a.name or a.model for a in models], [a.model for a in models], bool(keys))
     note.write()
     servers.keep_key(args.port, args.api_key)
     try:
@@ -474,9 +485,34 @@ def cmd_quantize(args):
             window=args.window, out=args.out, by_layer=by_layer)
 
 
+def cmd_restart(args):
+    """Step 133. Without a file: the same command once more, which reads its settings file again."""
+    from . import servers
+    if args.config:
+        config = Path(args.config).expanduser().absolute()
+        port = args.port
+        if port is None and len(all_ := servers.running()) > 1:         # the file says which one is meant
+            new = settings.read_file(config).top.get("port", settings.BY_NAME["port"].default)
+            port = new if new in [r["port"] for r in all_] else None
+        argv, old = ["serve", "--config", str(config), "-d"], servers.pick(port, "restart") if servers.running() else None
+    else:
+        old = servers.pick(args.port, "restart")
+        argv, folder, env = servers.how(old)
+        os.environ.clear()
+        os.environ.update(env)
+        global DEFAULT_MODEL
+        DEFAULT_MODEL = env.get("EMBER_MODEL") or DEFAULT_MODEL
+        os.chdir(folder)
+        if not {"-d", "--detach"} & set(argv):
+            argv = [*argv, "-d"]
+    new = parser().parse_args(argv)
+    new.argv, new.replace = argv, old
+    cmd_serve(new)
+
+
 def cmd_connect(args):
     from . import connect
-    connect.opencode(args.url, args.model, args.everywhere)
+    connect.run(args.agent, args.url, args.model, everywhere=args.everywhere, address=args.address, text=args.text, show_key=args.show_key)
 
 
 def cmd_ps(args):
@@ -497,12 +533,26 @@ def cmd_logs(args):
 def cmd_config(args):
     if args.file is None:
         from ..server.access import new_key
+        if _only_for_us(sys.stdout):
+            print("Only you can read this file, because it has a key in it.", file=sys.stderr)
         print(settings.default_file(args.all, new_key()), end="")
     else:
         print(settings.describe(settings.read_file(args.file)))
 
 
-def main(argv=None):
+def _only_for_us(out) -> bool:
+    """`ember config > ember.yaml`: the shell made that file, readable for everybody on most systems."""
+    try:
+        s = os.fstat(out.fileno())
+        if not stat.S_ISREG(s.st_mode) or s.st_size or not s.st_mode & 0o077:
+            return False
+        os.fchmod(out.fileno(), 0o600)
+        return True
+    except (OSError, ValueError):                # not ours, or no real file
+        return False
+
+
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="ember", description=__doc__.split(". ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=version())
@@ -532,7 +582,12 @@ def main(argv=None):
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("connect", help="let a coding agent use the models that `ember serve` has")
-    p.add_argument("agent", choices=["opencode"], help="writes opencode.json in this folder")
+    p.add_argument("agent", nargs="?", choices=["opencode", "aider", "cline", "continue", "prompt"],
+                   help="opencode: writes opencode.json in this folder; aider, cline, continue: prints what to put where; prompt: a message for any agent, "
+                        "which then sets itself up; nothing: the address, the model and the key")
+    p.add_argument("--print", dest="text", action="store_true", help="opencode: do not write; print text to paste into a terminal of another machine")
+    p.add_argument("--address", default=None, metavar="URL", help="the address that other machines use for this server, to be written into the text")
+    p.add_argument("--show-key", action="store_true", help="show the key itself")
     p.add_argument("--global", dest="everywhere", action="store_true", help="for all projects: ~/.config/opencode/opencode.json")
     p.add_argument("--url", default=None, help="where Ember listens (default: the server that runs here, or http://localhost:8000)")
     p.add_argument("--model", default=None, help="which model to start with, when Ember serves several (default: the first)")
@@ -552,8 +607,13 @@ def main(argv=None):
     p.add_argument("--all", action="store_true", help="all of them")
     p.set_defaults(func=cmd_stop)
 
+    p = sub.add_parser("restart", help="stop a server and start it again in the background, with the same command or with a settings file")
+    p.add_argument("port", nargs="?", type=int, help="which one, when several are running")
+    p.add_argument("--config", metavar="FILE", help="start it with this settings file instead (it is checked before the old one stops)")
+    p.set_defaults(func=cmd_restart)
+
     p = sub.add_parser("config", help="print a short settings file, or check one")
-    p.add_argument("--all", action="store_true", help="print every setting, explained")
+    p.add_argument("--all", "-all", action="store_true", help="print every setting, explained")
     p.add_argument("file", nargs="?", metavar="FILE", help="check this file and show what it changes")
     p.set_defaults(func=cmd_config)
 
@@ -599,7 +659,11 @@ def main(argv=None):
     p.add_argument("--max-tokens", type=int, default=8192)
     p.add_argument("--device", default="cpu")
     p.set_defaults(func=cmd_ppl)
+    return ap
 
+
+def main(argv=None):
+    ap = parser()
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         screen.banner(version())

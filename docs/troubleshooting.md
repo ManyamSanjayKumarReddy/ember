@@ -14,6 +14,7 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 | **No space left on device**, while installing | PyTorch and NVIDIA's libraries take about 6 GB. Make the environment on a larger disk, `python3 -m venv /data/env`, and use `pip install --no-cache-dir ember-llm` |
 | **ember: command not found** | The Python environment is not active in this terminal: `source env/bin/activate` (or `source .venv/bin/activate`), in the folder where you made it |
 | **port … is taken** | `ember ps` shows whether it is Ember, `ember stop` stops it; or `--port 8001` |
+| **… runs already** | The model is loaded, so Ember did not load it again. `ember chat` uses it; `ember restart --config ember.yaml` gives it new settings |
 | **it did not start** (`ember serve -d`) | The reason is above that line, and in `ember logs` |
 | **the terminal prints `35;64;38M…`** after OpenCode | OpenCode left the mouse reports on when it ended. Type `reset` and Enter |
 | **it does not fit on the GPU** | A smaller `--kv-cache-mb` (default 2048), `--quant q4`, or a smaller model ([Memory](memory.md)) |
@@ -22,10 +23,11 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 | **The prompt has … tokens, but a conversation can have …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too. With one model on a GPU, Ember chooses both by itself when you leave them out. Agents often send 20,000 tokens or more |
 | **Ember does not support this yet** | The request asked for structured output, tools with a model whose calls Ember cannot read, pictures, `n` above 1 or `logprobs`. Until those exist, turn them off in the client |
 | **The reply stops in the middle** | Over the API the limit is 512 tokens unless the request has `max_tokens` (-1: until the model ends) or the server `--max-tokens`. The chat page has no limit but the conversation's |
-| **401**, or **No API key, or a wrong one** | The server was started with a key, and the request had none. With curl: `-H "Authorization: Bearer YOUR_KEY"`. In the chat page: its settings. The key is `api-key` in your settings file, or what `EMBER_API_KEY` was when Ember started |
+| **401**, or **No API key, or a wrong one** | The server was started with a key, and the request had none. With curl: `-H "Authorization: Bearer YOUR_KEY"`. In the chat page: its settings. The key is `api-key` in your settings file, or what `EMBER_API_KEY` was when Ember started. `ember logs` says for each refused request whether it had no key, an empty one or a wrong one |
 | **a key needs at least 16 characters** | A short key can be guessed. The message has a good one in it; `ember config` also makes one |
 | **no Ember found at http://localhost:8000** | Ember is not running, or it has another port: `ember connect opencode --url http://localhost:9000` |
-| **OpenCode does not list Ember** | Run `ember connect opencode` in the folder where you start OpenCode, then look under `/models`. It is not in OpenCode's `/connect` list ([why](agents.md#where-ember-is-in-opencodes-menus)) |
+| **OpenCode does not list Ember** | Run `ember connect opencode` in the folder where you start OpenCode, then look under `/models`. It is not in OpenCode's `/connect` list ([why](agents.md#ember-in-the-menus-of-opencode)) |
+| **Custom providers are unavailable on this server** | A fault in the app of OpenCode 2, not in Ember. Close the form and use the settings file: `ember connect opencode --global`, or [the text for another machine](agents.md#opencode-on-another-machine) |
 | **429** | The key is over its limit; `Retry-After` says for how many seconds |
 | **address already in use** | Another program has the port, maybe an Ember that still runs. Take another one: `--port 9000` |
 

@@ -36,6 +36,7 @@ def ember(text: str, out=None) -> str:
 
 
 def say(text: str = "") -> None:
+    sys.stdout.flush()                          # what was printed before stands before it
     print(text, file=sys.stderr, flush=True)
 
 
@@ -65,7 +66,8 @@ def ready(models: list[str], url: str, note: str = "", *, port: int = 8000, back
             ("Chat here", "ember chat", "")]
     if agent:
         rows.append(("OpenCode", "ember connect opencode", "in your project's folder; then: opencode"))
-    rows += [("Servers", "ember ps", "")] + ([("Log", f"ember logs{which} -f", "")] if background else [])
+        rows.append(("Any agent", "ember connect", "address, model and text to copy"))
+    rows += [("Servers", "ember ps", "")] + ([("Log", f"ember logs{which} -f", ""), ("Restart", f"ember restart{which}", "after a change in the settings file")] if background else [])
     rows.append(("Stop", f"ember stop{which}", "" if background else "or Ctrl+C here"))
     say()
     say("  " + paint(f"{'Ready':<{WIDE}}", "1;32") + f"{bold(', '.join(models))}{f'  {dim(note)}' if note else ''}")

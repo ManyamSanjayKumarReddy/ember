@@ -37,16 +37,27 @@ Ember's model is chosen already. Write a small task, and watch Ember work in ano
 | Your Ember | What you run |
 |---|---|
 | on this machine, any port, with `api-key` in its file or without a key | `ember connect opencode`: it finds both |
-| on another machine | `export EMBER_API_KEY=THE_KEY`, then `ember connect opencode --url http://HOST:8000`, then `opencode`, all in the same terminal. There, Ember must run with `host: 0.0.0.0` |
-| on this machine, but its key is in `EMBER_API_KEY` or a file with several keys | the same, without `--url` |
-| only reachable by SSH | `ssh -N -L 8000:localhost:8000 USER@HOST` in one terminal; then `ember connect opencode`, with `EMBER_API_KEY` set if it has a key |
+| on another machine | `ember connect opencode --url http://HOST:8000`. It asks for the key once. On HOST, Ember must run with `host: 0.0.0.0` |
+| on another machine, and `ember` is not installed here | [the text for another machine](#opencode-on-another-machine) |
+| only reachable by SSH | `ssh -N -L 8000:localhost:8000 USER@HOST` in one terminal; then `ember connect opencode` |
 
-The key itself is never written into `opencode.json`. OpenCode reads it each time it starts, from `EMBER_API_KEY` or from a file only you can read (`~/.local/state/ember/keys`).
+The key itself is never written into `opencode.json`. OpenCode reads it each time it starts, from a file only you can read (`~/.local/state/ember/keys`), or from `EMBER_API_KEY` if you have set that.
 
-### Where Ember is in OpenCode's menus
+### OpenCode on another machine
+
+Ember runs on a server, OpenCode on your laptop. On the server, with the address your laptop uses for it:
+
+```bash
+ember connect opencode --print --address http://HOST:8000
+```
+
+This prints a block of text. Copy all of it into a terminal on your laptop (Linux or macOS, with Python 3). It asks for the key, adds Ember to OpenCode's settings for all folders, keeps a copy of the old file, and checks that Ember answers. The key is not in the text.
+
+### Ember in the menus of OpenCode
 
 - **`/models`** lists Ember's models, after `ember connect opencode`. Change the model there.
-- **`/connect`** does not list Ember. That list is made by OpenCode, for services it knows. OpenCode 2 has no entry there for a server of your own; the one in OpenCode 1 ("Other") only stores a key, and you still need the settings file. `ember connect` writes that file for you.
+- **`/connect`** does not list Ember. That list is made by OpenCode, for services it knows. In OpenCode 1 its entry "Other" only stores a key, and you still need the settings file. `ember connect` writes that file for you.
+- **"Custom provider"** in the app of OpenCode 2 has fields for an address and a model, but saving may fail with "Custom providers are unavailable on this server" ([a known fault](https://github.com/anomalyco/opencode/issues/50650)). Use `ember connect opencode --global`, then start the app again.
 - **In every folder:** `ember connect opencode --global` writes `~/.config/opencode/opencode.json` instead.
 
 **Good to know**
@@ -92,6 +103,18 @@ This is the file that the command writes. You can also write it yourself:
 
 ## 3. Or connect another agent
 
+Ember has the text ready, with your server's address, model and lengths in it:
+
+| You type | You get |
+|---|---|
+| `ember connect` | the address, the model, and whether a key is needed (`--show-key` shows it) |
+| `ember connect prompt` | a message to copy into any agent: it then sets itself up |
+| `ember connect aider`, `cline` or `continue` | the settings for that agent |
+
+For an agent on another machine, add `--address http://HOST:8000`, the address that machine uses. The key is never in the text unless you ask with `--show-key`.
+
+### By hand
+
 Every agent that can use an "OpenAI-compatible" server works the same way. It needs three values:
 
 | Setting | Value |
@@ -122,6 +145,8 @@ models:
     capabilities: [tool_use]
     roles: [chat, edit, apply]
 ```
+
+**T3 Code** is an app that runs other agents, OpenCode among them. Run `ember connect opencode --global`, switch OpenCode on in T3 Code's settings for providers, and choose Ember's model there. We have not run this yet.
 
 **Your own agent:** [call Ember from Python](apps.md#call-it-from-python), with [tools](api.md#tool-calling).
 

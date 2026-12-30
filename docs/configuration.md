@@ -1,6 +1,6 @@
 # All settings
 
-For most servers [the config file](config-file.md) with its eight lines is enough. This page lists everything else.
+For most servers [the config file](config-file.md) is enough. This page lists everything else.
 
 Every setting works in three ways, with the same name:
 
@@ -12,7 +12,7 @@ Every setting works in three ways, with the same name:
 
 `ember config --all` prints them all as a file, with their defaults.
 
-**These are explained on [the config file](config-file.md#each-line-explained):** `model`, `host`, `port`, `api-key`, `models-dir`, `max-seq`, `max-tokens`, `sleep-after`.
+**These are explained on [the config file](config-file.md#each-line-explained):** `model`, `host`, `port`, `api-key`, `api-keys-file`, `models-dir`, `quant`, `max-seq`, `kv-cache-mb`, `sleep-after`, `max-tokens`, `temperature`, `log-requests`.
 
 ## Server
 

@@ -135,7 +135,7 @@ def test_short_file(tmp_path):
     from ember.server.access import new_key
     key = new_key()
     text = default_file(key=key)
-    assert len(text.splitlines()) < 16 and len(key) == 48
+    assert len(text.splitlines()) < 22 and len(key) == 48
     f = read_file(write(tmp_path, text))
     assert f.models == [{"model": "openai/gpt-oss-20b"}] and "api-key" not in f.top
     every = read_file(write(tmp_path, re.sub(r"^#([a-z][a-z-]*:)", r"\1", text, flags=re.M)))

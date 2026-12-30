@@ -143,3 +143,106 @@ def test_find_url(server):
     server(9002)
     with pytest.raises(ModelError, match="--url http://localhost:9001"):
         servers.find_url(None)
+
+
+# ------------------------------------------------------------------------------------------------ Step 133
+def test_the_same_model_is_not_loaded_twice(server, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "model").mkdir()
+    server(9001, specs=[str(tmp_path / "model"), "org/a"])
+    with pytest.raises(ModelError, match="(?s)runs already, at http://localhost:9001.*ember restart 9001 --config my.yaml"):
+        servers.not_twice(["model"], "my.yaml")             # the same folder, written in another way
+    with pytest.raises(ModelError, match="ember stop 9001, then"):
+        servers.not_twice(["org/b", "org/a"], None)
+    servers.not_twice(["org/b"], None)
+
+
+def test_how_a_server_was_started(server, tmp_path):
+    import json
+    folder = tmp_path / "project"
+    folder.mkdir()
+    code = "import time; print(1, flush=True); time.sleep(60)"
+    c = subprocess.Popen([sys.executable, "-c", code, "serve", "m", "--port", "9001"], cwd=folder, stdout=subprocess.PIPE,
+                         env={"EMBER_API_KEY": "a=b", servers.BACKGROUND: "1"})
+    try:
+        c.stdout.readline()
+        argv, where, env = servers.how({"pid": c.pid, "port": 9001})
+        assert (argv, where, env["EMBER_API_KEY"]) == (["serve", "m", "--port", "9001"], str(folder), "a=b") and servers.BACKGROUND not in env
+        folder.rmdir()
+        with pytest.raises(ModelError, match="is gone"):
+            servers.how({"pid": c.pid, "port": 9001})
+    finally:
+        c.kill()
+        c.wait()
+    server(9002)
+    with pytest.raises(ModelError, match="by hand"):        # not an `ember serve`
+        servers.how(servers.pick(9002, "restart"))
+    assert "a=b" not in json.dumps(servers.running())
+
+
+@pytest.fixture
+def cli(monkeypatch, tmp_path):
+    """`ember ...` where nothing is loaded: what `serve -d` would have started."""
+    from ember.cli import main
+    monkeypatch.chdir(tmp_path)
+    started = []
+    monkeypatch.setattr(main, "resolve", lambda m: (m, None))
+    monkeypatch.setattr(servers, "start", lambda argv, port, env: started.append((argv, port, dict(env))))
+    monkeypatch.setattr(main, "DEFAULT_MODEL", None)
+    return main.main, started
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_restart_with_a_file(cli, server, tmp_path, capsys):
+    ember, started = cli
+    port = free_port()
+    old = server(port, specs=["org/a"], key=True)
+    f = tmp_path / "ember.yaml"
+    f.write_text(f"model: org/a\nprot: {port}\n")
+    with pytest.raises(SystemExit, match="did you mean 'port'"):
+        ember(["restart", "--config", "ember.yaml"])
+    assert old.poll() is None and not started               # a mistake in the file ends nothing
+    f.write_text(f"model: org/a\nport: {port}\n")
+    with pytest.raises(SystemExit, match="runs already"):
+        ember(["serve", "-d"])
+    assert old.poll() is None and not started
+    ember(["serve", "-d", "--device", "cpu", "--port", str(free_port())])       # asked for by name: a second copy
+    assert old.poll() is None and len(started) == 1
+    ember(["restart", "--config", "ember.yaml"])
+    assert old.wait(5) == -15 and started[1][:2] == (["serve", "--config", str(f), "-d"], port)
+    assert "wanted a key" in capsys.readouterr().err
+    ember(["restart", "--config", "ember.yaml"])            # nothing runs: it starts
+    assert len(started) == 3
+    with pytest.raises(SystemExit, match="No Ember|no Ember"):
+        ember(["restart"])
+
+
+def test_restart_the_same_again(cli, server, monkeypatch, tmp_path):
+    ember, started = cli
+    port, folder = free_port(), tmp_path / "there"
+    folder.mkdir()
+    old = server(port, specs=["org/a"])
+    env = {"PATH": os.environ["PATH"], "XDG_STATE_HOME": os.environ["XDG_STATE_HOME"], "EMBER_API_KEY": "k" * 20}
+    monkeypatch.setattr(servers, "how", lambda r: (["serve", "org/a", "--port", str(port)], str(folder), dict(env)))
+    with monkeypatch.context() as m:
+        m.setattr(os, "environ", os.environ.copy())         # the command takes the old server's environment
+        ember(["restart"])
+    argv, p, got = started[0]
+    assert old.wait(5) == -15 and argv == ["serve", "org/a", "--port", str(port), "-d"] and p == port
+    assert got["EMBER_API_KEY"] == "k" * 20 and os.getcwd() == str(folder)
+
+
+def test_config_file_with_a_key_is_private(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    f = tmp_path / "ember.yaml"
+    f.touch(0o644)
+    f.chmod(0o644)
+    for flag in ([], ["-all"]):
+        with open(f, "w") as out:
+            subprocess.run([sys.executable, "-m", "ember.cli.main", "config", *flag], cwd=root, stdout=out, check=True)
+        assert f.stat().st_mode & 0o777 == 0o600 and "api-key:" in f.read_text()

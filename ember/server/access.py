@@ -71,13 +71,14 @@ def _digest(secret: str) -> bytes:
     return hashlib.sha256(secret.encode()).digest()
 
 
-def _read_file(path: Path, per_minute: int | None, at_once: int | None) -> list[Key]:
+def _read_file(path: Path, per_minute: int | None, at_once: int | None, quiet: bool = False) -> list[Key]:
     try:
         lines = path.read_text().splitlines()
         mode = path.stat().st_mode
     except (OSError, UnicodeDecodeError) as e:
-        raise SettingsError(f"cannot read the keys in {path}: {getattr(e, 'strerror', None) or 'not a text file'}") from None
-    if mode & (stat.S_IRGRP | stat.S_IROTH):
+        raise SettingsError(f"cannot read the keys in {path}: {getattr(e, 'strerror', None) or 'not a text file'}. api-keys-file names a file with a line "
+                            "for each person: name key. For one key, take that setting out and use api-key") from None
+    if mode & (stat.S_IRGRP | stat.S_IROTH) and not quiet:
         print(f"warning: other users of this machine can read {path}; chmod 600 it", file=sys.stderr)
     keys = []
     for i, line in enumerate(lines, 1):
@@ -112,10 +113,11 @@ def others_can_read(path: str | Path) -> bool:
     return bool(Path(path).expanduser().stat().st_mode & (stat.S_IRGRP | stat.S_IROTH))
 
 
-def load_keys(file: str | None, per_minute: int | None = None, at_once: int | None = None, one: str | None = None) -> list[Key]:
+def load_keys(file: str | None, per_minute: int | None = None, at_once: int | None = None, one: str | None = None,
+              quiet: bool = False) -> list[Key]:
     """All keys; [] when access is open. one: the settings file's `api-key`. Takes EMBER_API_KEY out of the environment, so that no
-    child process gets it."""
-    keys = _read_file(Path(file).expanduser(), per_minute, at_once) if file else []
+    child process gets it. quiet: the command that started this one has warned already."""
+    keys = _read_file(Path(file).expanduser(), per_minute, at_once, quiet) if file else []
     given = [("settings", one, "api-key")] if one else []
     given += [(f"environment-{i}", secret, "EMBER_API_KEY")
               for i, secret in enumerate(filter(None, (s.strip() for s in os.environ.pop("EMBER_API_KEY", "").split(","))), 1)]
@@ -154,9 +156,9 @@ class Gate:
                 found = k
         return found if scheme.lower() == b"bearer" else None
 
-    async def refuse(self, scope, send, status: int, message: str, code: str, headers: list = []):
+    async def refuse(self, scope, send, status: int, message: str, code: str, headers: list = [], why: str | None = None):
         if self.log is not None:
-            self.log.refused(scope["method"], scope["path"], status, message.split(". ")[0])
+            self.log.refused(scope["method"], scope["path"], status, why or message.split(". ")[0])
         body = json.dumps(error_body(status, message, code)).encode()
         await send({"type": "http.response.start", "status": status,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), *headers]})
@@ -178,7 +180,7 @@ class Gate:
             if method in ("GET", "HEAD") and path in OPEN:
                 return await self.app(scope, receive, send)
             return await self.refuse(scope, send, 401, NO_KEY, "invalid_api_key",
-                                     [(b"www-authenticate", b"Bearer")])
+                                     [(b"www-authenticate", b"Bearer")], why=what_came(scope["headers"]))
         scope["ember_key"] = key.name
         if is_admin_path(path) and method not in ("GET", "HEAD") and not key.admin:
             return await self.refuse(scope, send, 403, "This key may not change the state of models.", "admin_only")
@@ -195,6 +197,22 @@ class Gate:
             await self.app(scope, receive, send)        # returns after a stream's last byte, or when the client has gone
         finally:
             key.running -= 1
+
+
+def what_came(headers: list[tuple[bytes, bytes]]) -> str:
+    """For the log (Step 133): why a request was refused, without anything of the key that came."""
+    given = next((v for k, v in headers if k == b"authorization"), None)
+    if given is None:
+        return "no key came with it"
+    scheme, _, secret = given.partition(b" ")
+    secret = secret.strip()
+    if scheme.lower() != b"bearer":
+        return "the key must come as `Authorization: Bearer KEY`"
+    if secret.lower() in (b"", b"none", b"undefined", b"null"):
+        return "an empty key came with it; is EMBER_API_KEY set where the client runs?"
+    if secret.startswith((b"{env:", b"{file:", b"$")):
+        return "the name of a variable or a file came with it, instead of the key"
+    return "a wrong key came with it"
 
 
 OPEN = ("/",)                   # the chat page (Step 117)

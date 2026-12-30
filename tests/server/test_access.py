@@ -177,3 +177,13 @@ def test_another_sites_page():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_the_log_says_what_was_wrong_with_the_key():
+    """Step 133: a line of the log is enough to see why a client gets 401; nothing of the key is in it."""
+    from ember.server.access import what_came
+    says = lambda *v: what_came([(b"host", b"x"), *((b"authorization", a) for a in v)])  # noqa: E731
+    assert says() == "no key came with it"
+    assert "empty" in says(b"Bearer ") and "empty" in says(b"Bearer") and "empty" in says(b"Bearer none")
+    assert "name of a variable" in says(b"Bearer {env:EMBER_API_KEY}") and "Bearer KEY" in says(b"Basic abc")
+    assert says(b"Bearer sk-secret-secret") == "a wrong key came with it"

@@ -390,13 +390,19 @@ model: openai/gpt-oss-20b      # a name from huggingface.co, a folder or a .gguf
 host: 127.0.0.1                # 0.0.0.0 lets other machines in; then set a key
 port: 8000
 #api-key: {key or "a-key-with-16-or-more-characters"}
+#api-keys-file: keys.txt       # a key for each person, in a file of its own
 
 #models-dir: /data/models      # keep downloaded models on another disk
+#quant: q4                     # weights in 4 bits; without this line Ember does it when 16 bits do not fit
 #max-seq: 65536                # longest conversation, in tokens; without this line, as much as fits
-max-tokens: 8192               # longest reply, if a request does not say
+#kv-cache-mb: 6300             # GPU memory for conversations; without this line, room for up to 3 of the longest
 sleep-after: 300               # seconds without requests until the model leaves the GPU; off = never
 
-# A # in front switches a line off. All other settings: ember config --all
+max-tokens: 8192               # longest reply, if a request does not say
+#temperature: 0.7              # how much chance is in the replies, 0 = none; without this line, as the model's makers say
+#log-requests: false           # no line in the log for each request
+
+# A # in front switches a line off. After a change: ember restart --config ember.yaml. All other settings: ember config --all
 """
     out = ["# All of Ember's settings, with their defaults. Take away the # in front of one to change it; an empty value: Ember decides.",
            "# Settings marked [per model] can also stand in a model's entry under `models:`.", "",
