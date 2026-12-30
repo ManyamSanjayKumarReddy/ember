@@ -71,7 +71,7 @@ python -m pytest tests/cli/test_settings.py    # one file at a time; many need m
 | `rust/` | the CPU's kernels |
 | `tests/` | the same folders as `ember/` |
 | `docs/`, `examples/`, `benchmarks/` | guides, small programs, measurements |
-| `docker/`, `scripts/` | the images, and `build_wheel.sh`, which makes the wheel |
+| `docker/`, `scripts/` | the images, the installer, and `build_wheel.sh`, which makes the wheel |
 
 ## License
 
