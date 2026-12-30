@@ -1,6 +1,6 @@
 # Examples
 
-Start a server first: `ember serve Qwen/Qwen2.5-0.5B-Instruct`
+Start a server first: `ember serve Qwen/Qwen2.5-0.5B-Instruct -d`
 
 | | |
 |---|---|

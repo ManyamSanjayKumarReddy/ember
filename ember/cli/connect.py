@@ -6,14 +6,30 @@ already stays; a file that is not plain JSON is not touched.
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from ..loading.hub import ModelError
+from . import servers
 
 EVERYWHERE = Path("~/.config/opencode")
+
+
+class WrongKey(ModelError):
+    pass
+
+
+def open_door(url: str) -> tuple[list[dict], str | None, str | None]:
+    """(the models, the key that opened, how OpenCode's settings name that key). Tries the user's own key, then the one the server left
+    for this user, then none."""
+    wrong = None
+    for key, name in [*servers.keys_for(url), (None, None)]:
+        try:
+            return served(url, key), key, name
+        except WrongKey as e:
+            wrong = e
+    raise wrong
 
 
 def served(url: str, key: str | None) -> list[dict]:
@@ -24,18 +40,18 @@ def served(url: str, key: str | None) -> list[dict]:
             models = json.load(r)["data"]
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise ModelError(f"the server at {url} wants a key, the one it was started with. Set it here, for this command and for OpenCode: "
-                             "export EMBER_API_KEY=THE_KEY") from None
+            raise WrongKey(f"the server at {url} wants a key, the one it was started with. Set it here, for this command and for OpenCode: "
+                           "export EMBER_API_KEY=THE_KEY") from None
         raise ModelError(f"the server at {url} answered with an error ({e.code}); is it Ember?") from None
     except (OSError, ValueError, KeyError, TypeError):
-        raise ModelError(f"no Ember found at {url}. Start it first, in another terminal: ember serve openai/gpt-oss-20b "
+        raise ModelError(f"no Ember found at {url}. Start it first: ember serve openai/gpt-oss-20b -d "
                          "(another address: --url http://HOST:PORT)") from None
     if not models:
         raise ModelError(f"the server at {url} has no models")
     return models
 
 
-def settings_for(models: list[dict], first: str, url: str, key: bool, old: dict) -> dict:
+def settings_for(models: list[dict], first: str, url: str, key: str | None, old: dict) -> dict:
     """OpenCode's settings with Ember in them. A new file uses Ember alone, so that nothing is sent to a cloud model by
     accident; in a file that exists, the user's own choices win."""
     new = dict(old)
@@ -49,16 +65,15 @@ def settings_for(models: list[dict], first: str, url: str, key: bool, old: dict)
     new["provider"] = {**(old.get("provider") or {}), "ember": {
         "npm": "@ai-sdk/openai-compatible",
         "name": "Ember",
-        "options": {"baseURL": f"{url}/v1", "apiKey": "{env:EMBER_API_KEY}" if key else "none"},
+        "options": {"baseURL": f"{url}/v1", "apiKey": key or "none"},
         "models": {m["id"]: {"name": m["id"].rsplit("/", 1)[-1],
                              "limit": {"context": m["context_length"], "output": min(8192, m["context_length"] // 4)}} for m in models}}}
     return new
 
 
-def opencode(url: str, model: str | None = None, everywhere: bool = False, say=print) -> Path:
-    url = url.rstrip("/").removesuffix("/v1")
-    key = os.environ.get("EMBER_API_KEY", "").split(",")[0].strip() or None
-    models = served(url, key)
+def opencode(url: str | None = None, model: str | None = None, everywhere: bool = False, say=print) -> Path:
+    url = servers.find_url(url)
+    models, _, key = open_door(url)
     names = [m["id"] for m in models]
     if model and model not in names:
         raise ModelError(f"the server has no model {model!r}; it has: {', '.join(names)}")
@@ -76,9 +91,9 @@ def opencode(url: str, model: str | None = None, everywhere: bool = False, say=p
         except ValueError:
             old = None
         if not isinstance(old, dict) or not isinstance(old.get("provider") or {}, dict) or not isinstance(old.get("model", ""), str):
-            block = json.dumps({"provider": settings_for(models, first, url, bool(key), {})["provider"]}, indent=2)
+            block = json.dumps({"provider": settings_for(models, first, url, key, {})["provider"]}, indent=2)
             raise ModelError(f"{path} is not plain JSON (it may have comments), so it was left as it is. Add this to it:\n{block}")
-    new = settings_for(models, first, url, bool(key), old)
+    new = settings_for(models, first, url, key, old)
     folder.mkdir(parents=True, exist_ok=True)
     if text is not None and new != old:
         path.with_name(path.name + ".bak").write_text(text)
@@ -94,7 +109,7 @@ def opencode(url: str, model: str | None = None, everywhere: bool = False, say=p
     if small < 32768:
         say(f"  {first} takes conversations of {small:,} tokens: short for an agent. Start Ember with a larger --max-seq, "
             "then run this again")
-    if key:
+    if key and "env:" in key:
         say("  OpenCode reads the key from EMBER_API_KEY: set it there too")
     say("Now start OpenCode" + (": opencode" if everywhere else " in this folder: opencode"))
     return path

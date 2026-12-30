@@ -5,7 +5,7 @@ Let a coding agent work with a model on your own GPU. You start Ember, tell the 
 ## 1. Start Ember
 
 ```bash
-ember serve openai/gpt-oss-20b
+ember serve openai/gpt-oss-20b -d
 ```
 
 On a card with 24 GB, Ember makes room for conversations of 65,536 tokens by itself. An agent needs that: its first message alone was about 6,200 tokens. At the start it prints how many such conversations fit ([memory](memory.md)). For another model, see [which model](#which-model).
@@ -13,12 +13,12 @@ On a card with 24 GB, Ember makes room for conversations of 65,536 tokens by its
 Two settings are useful for agents. `--max-tokens 8192` allows long replies when the agent names no limit, and `--sleep-after off` keeps the model on the GPU while you think:
 
 ```bash
-ember serve openai/gpt-oss-20b --max-tokens 8192 --sleep-after off
+ember serve openai/gpt-oss-20b -d --max-tokens 8192 --sleep-after off
 ```
 
 ## 2. Connect OpenCode
 
-Open a second terminal, go to your project's folder, and run:
+Go to your project's folder and run:
 
 ```bash
 ember connect opencode
@@ -30,18 +30,18 @@ It asks Ember which models it has and writes them into OpenCode's settings, `ope
 opencode
 ```
 
-Ember's model is chosen already. Write a small task, and watch the first terminal: Ember prints a line when a request comes, while it works, and when it is done.
+Ember's model is chosen already. Write a small task, and watch Ember work in another terminal with `ember logs -f`: a line when a request comes, while it runs, and when it is done.
 
 ### Another port, a key, another machine
 
 | Your Ember | What you run |
 |---|---|
-| on port 9000 | `ember connect opencode --url http://localhost:9000` |
-| has a key | first `export EMBER_API_KEY=THE_KEY`, then `ember connect opencode`, then `opencode`, all in the same terminal |
-| on another machine | `ember connect opencode --url http://HOST:8000`, with the key as above. There, Ember must run with `--host 0.0.0.0` |
-| only reachable by SSH | `ssh -N -L 8000:localhost:8000 USER@HOST` in one terminal; then everything works as if Ember were here |
+| on this machine, any port, with `api-key` in its file or without a key | `ember connect opencode`: it finds both |
+| on another machine | `export EMBER_API_KEY=THE_KEY`, then `ember connect opencode --url http://HOST:8000`, then `opencode`, all in the same terminal. There, Ember must run with `host: 0.0.0.0` |
+| on this machine, but its key is in `EMBER_API_KEY` or a file with several keys | the same, without `--url` |
+| only reachable by SSH | `ssh -N -L 8000:localhost:8000 USER@HOST` in one terminal; then `ember connect opencode`, with `EMBER_API_KEY` set if it has a key |
 
-The key itself is not written into `opencode.json`: OpenCode reads it from `EMBER_API_KEY` each time it starts.
+The key itself is never written into `opencode.json`. OpenCode reads it each time it starts, from `EMBER_API_KEY` or from a file only you can read (`~/.local/state/ember/keys`).
 
 ### Where Ember is in OpenCode's menus
 

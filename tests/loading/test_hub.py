@@ -24,14 +24,14 @@ def fake_hub(monkeypatch, tmp_path, files: dict[str, int], config: dict = LLAMA,
             raise error
         return SimpleNamespace(sha="c0ffee", siblings=[SimpleNamespace(rfilename=f, size=n) for f, n in files.items()])
 
-    def snapshot(repo, revision=None, allow_patterns=None, local_files_only=False):
+    def snapshot(repo, revision=None, allow_patterns=None, local_files_only=False, cache_dir=None):
         if local_files_only:
             raise FileNotFoundError
         asked.update(repo=repo, revision=revision, files=allow_patterns)
         return str(tmp_path)
     monkeypatch.setattr(h.HfApi, "model_info", info)
     monkeypatch.setattr(h, "snapshot_download", snapshot)
-    monkeypatch.setattr(h, "hf_hub_download", lambda repo, f, revision=None: str(tmp_path / f))
+    monkeypatch.setattr(h, "hf_hub_download", lambda repo, f, revision=None, cache_dir=None: str(tmp_path / f))
     return asked
 
 
@@ -70,7 +70,7 @@ def test_refused_before_the_download(monkeypatch, tmp_path):
     assert "tokenizer.json" in refused("a/b")
     monkeypatch.setattr(shutil, "disk_usage", lambda p: namedtuple("U", "free")(10**9))
     fake_hub(monkeypatch, tmp_path, dict.fromkeys(FILES, 10) | {"model.safetensors": 3 * 10**9})
-    assert "3.0 GB more on disk" in refused("a/b")
+    assert "3.0 GB on disk" in refused("a/b")
     assert not asked
 
 

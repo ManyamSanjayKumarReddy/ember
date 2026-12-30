@@ -8,7 +8,7 @@ from ember import settings
 from ember.settings import BY_NAME, PER_MODEL, TABLE, SettingsError, default_file, for_models, read_file
 
 # for every setting a value that is not its default, as text and as Ember reads it
-OTHER = {"host": "0.0.0.0", "port": 9000, "api-keys-file": "/keys", "requests-per-minute": 5, "requests-at-once": 6, "log-requests": False, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
+OTHER = {"host": "0.0.0.0", "port": 9000, "api-key": "0123456789012345", "models-dir": "/m", "api-keys-file": "/keys", "requests-per-minute": 5, "requests-at-once": 6, "log-requests": False, "device": "cpu", "dtype": "float16", "quant": "int8", "max-seq": 100, "max-batch": 3, "threads": 2,
          "prefill": "w8a16", "prefill-chunk": 64, "warmup": True, "kv-cache-mb": 100, "prefix-cache-mb": 7, "kv-ram-mb": 9, "sleep-after": 12.5,
          "gpu-mb": 1000, "ram-reserve-mb": 5, "turn": 0.5, "draft": "none", "spec-k": 3, "fixed-k": True, "temperature": 0.25, "top-k": 11,
          "top-p": 0.5, "min-p": 0.125, "repetition-penalty": 1.5, "max-tokens": 77, "seed": 42}
@@ -47,6 +47,11 @@ def test_every_setting_in_every_way(s, tmp_path, monkeypatch):
     def get(args, file=None, spec="m"):
         return getattr(for_models(args, [spec], file)[0], s.key)
     assert get(parse()) == s.default
+    if s.secret:                                                            # never a flag; its variable: server/access.py
+        with pytest.raises(SystemExit):
+            parse("--" + s.name, shown)
+        assert get(parse(), read_file(write(tmp_path, f"{s.name}: {shown}\n"))) == v
+        return
     assert get(parse(*(["--" + s.name] if v is True else ["--no-" + s.name] if v is False else ["--" + s.name, shown]))) == v
     assert get(parse(), read_file(write(tmp_path, f"{s.name}: {shown}\n"))) == v
     assert get(parse(), read_file(write(tmp_path, f"{s.key}: {shown}\n"))) == v
@@ -59,7 +64,7 @@ def test_every_setting_in_every_way(s, tmp_path, monkeypatch):
 
 def test_default_file_is_the_table(tmp_path):
     """Every setting stands in it once, with its default; with all the # taken away it changes nothing."""
-    text = default_file()
+    text = default_file(every=True)
     lines = re.findall(r"^#([a-z][a-z-]*):(.*)$", text, re.M)
     assert [k for k, _ in lines] == [s.name for s in TABLE]
     file = read_file(write(tmp_path, text))
@@ -125,7 +130,27 @@ def test_command_line_model(tmp_path):
     assert "port" not in PER_MODEL and BY_NAME["port"].env == "EMBER_PORT"
 
 
+def test_short_file(tmp_path):
+    """`ember config`: few lines, valid, also with every # taken away, and with a key made for the user."""
+    from ember.server.access import new_key
+    key = new_key()
+    text = default_file(key=key)
+    assert len(text.splitlines()) < 16 and len(key) == 48
+    f = read_file(write(tmp_path, text))
+    assert f.models == [{"model": "openai/gpt-oss-20b"}] and "api-key" not in f.top
+    every = read_file(write(tmp_path, re.sub(r"^#([a-z][a-z-]*:)", r"\1", text, flags=re.M)))
+    assert every.top["api-key"] == key and every.top["max-seq"] == 65536
+    assert key not in settings.describe(every) and "api-key: (set" in settings.describe(every)
+
+
+def test_a_key_is_never_shown(tmp_path):
+    assert read_file(write(tmp_path, "api-key: 0012345678901234567\n")).top["api-key"] == "0012345678901234567"      # not a number
+    assert "s3cr3t" not in error(tmp_path, "api-key: [s3cr3t]\n")
+    assert "s3cr3t" not in error(tmp_path, "api-key: s3cr3t-s3cr3t-s3cr3t\nport: x\n")
+
+
 def test_docs_show_the_default_file():
     from pathlib import Path
     page = (Path(__file__).resolve().parents[2] / "docs/configuration.md").read_text()
     assert default_file().strip() in page, "docs/configuration.md is old: put in what `ember config` prints"
+    assert [s.name for s in TABLE if f"`{s.name}`" not in page] == []

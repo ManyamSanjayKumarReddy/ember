@@ -1,4 +1,4 @@
-# ember serve --config examples/ember.yaml       (every setting there is: `ember config`)
+# ember serve --config examples/ember.yaml       (a file of your own: `ember config > ember.yaml`)
 model: Qwen/Qwen2.5-0.5B-Instruct
 port: 8000
 max-tokens: 2048              # longest reply, if a request does not say

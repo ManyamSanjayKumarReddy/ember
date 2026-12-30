@@ -28,6 +28,7 @@ from typing import Iterator
 
 import torch
 
+from .. import screen
 from ..hosting.host_memory import free_ram_mb
 from ..kv.blocks import BLOCK_SIZE
 from ..kv.prefix_cache import PrefixCache
@@ -503,7 +504,6 @@ class Engine:
         if self.drafter is not None:
             self.drafter.warmup()
         autotune_cache.save()
-        import sys
         if self.model.device.type == "cuda" and not isinstance(self.model.layers[0].w_down, (torch.Tensor, type(None))):
             from ..gpu import q4_marlin           # Step 85: a 4-bit model says which kernel serves it, never silently
             if q4_marlin.available.cache_info().currsize == 0:
@@ -512,7 +512,7 @@ class Engine:
                 state = f"ours, {q4_marlin.source()}"
             else:
                 state = f"unavailable: {q4_marlin.available()}"
-            print(f"[ember q4 kernel] {state}", file=sys.stderr, flush=True)
+            screen.step("", f"4-bit kernel: {state}")
         if STEP_LOG_MS and self.model.device.type == "cuda":     # Step 80c: what the timed 4-bit choices found
             import sys
             from ..gpu import q4 as gpu_q4

@@ -4,21 +4,26 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 
 | Message or problem | What to do |
 |---|---|
-| **no usable NVIDIA GPU**, but there is one | The driver is older than PyTorch's CUDA. Compare the "CUDA Version" that `nvidia-smi` shows with `python -c "import torch; print(torch.version.cuda)"`. Update the driver, or take a PyTorch for your CUDA: `pip install torch --index-url https://download.pytorch.org/whl/cu126` |
+| **no usable NVIDIA GPU**, but there is one | The driver is older than PyTorch's CUDA. Compare the "CUDA Version" that `nvidia-smi` shows with `python -c "import torch; print(torch.version.cuda)"`. The [installer](quickstart.md#1-install) picks a PyTorch that fits. With `pip`: update the driver, or `pip install torch --index-url https://download.pytorch.org/whl/cu126` |
 | **PyTorch was installed without CUDA** | `pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu126` |
 | **Ember's GPU kernels need a C compiler** | `pip install ziglang`, or `apt install gcc` |
 | **Python.h is missing** | `apt install python3-dev` (for your Python's version), or use a Python from uv, conda or python.org |
 | **this CPU has no AVX2 …** | The CPU is older than 2013, or a virtual machine hides what it can. For QEMU and Proxmox choose the CPU type `host` |
 | **needs access: gated model** | Accept the licence on the model's page, then `huggingface-cli login` or set `HF_TOKEN` |
-| **needs … GB more on disk** | `HF_HOME=/other/disk ember serve ...` moves the cache |
+| **needs … GB on disk** | Ember names a disk with room, if there is one, and the command that uses it. In the settings file: `models-dir: /other/disk/models` |
+| **No space left on device**, while installing | PyTorch and NVIDIA's libraries are large. The [installer](quickstart.md#1-install) takes another disk by itself; for `pip` see [other ways to install](quickstart.md#other-ways-to-install) |
+| **ember: command not found** | With `pip`, the environment is not active in this terminal: [other ways to install](quickstart.md#other-ways-to-install). With the installer: open a new terminal |
+| **port … is taken** | `ember ps` shows whether it is Ember, `ember stop` stops it; or `--port 8001` |
+| **it did not start** (`ember serve -d`) | The reason is above that line, and in `ember logs` |
+| **the terminal prints `35;64;38M…`** after OpenCode | OpenCode left the mouse reports on when it ended. Type `reset` and Enter |
 | **it does not fit on the GPU** | A smaller `--kv-cache-mb` (default 2048), `--quant q4`, or a smaller model ([Memory](memory.md)) |
 | **Ember cannot run this architecture** | See the list in the [quickstart](quickstart.md#choose-a-model) |
 | **AWQ or GPTQ weights** | Take the original model and `--quant q4` |
 | **The prompt has … tokens, but a conversation can have …** | `--max-seq 16384`; long conversations need a larger `--kv-cache-mb` too. With one model on a GPU, Ember chooses both by itself when you leave them out. Agents often send 20,000 tokens or more |
 | **Ember does not support this yet** | The request asked for structured output, tools with a model whose calls Ember cannot read, pictures, `n` above 1 or `logprobs`. Until those exist, turn them off in the client |
 | **The reply stops in the middle** | Over the API the limit is 512 tokens unless the request has `max_tokens` (-1: until the model ends) or the server `--max-tokens`. The chat page has no limit but the conversation's |
-| **401**, or **No API key, or a wrong one** | The server was started with a key, and the request had none. With curl: `-H "Authorization: Bearer $EMBER_API_KEY"`. In the chat page: its settings. In a new terminal `EMBER_API_KEY` is empty until you set it there again |
-| **a key needs at least 16 characters** | A short key can be guessed. `export EMBER_API_KEY=$(openssl rand -hex 24)` makes a good one |
+| **401**, or **No API key, or a wrong one** | The server was started with a key, and the request had none. With curl: `-H "Authorization: Bearer YOUR_KEY"`. In the chat page: its settings. The key is `api-key` in your settings file, or what `EMBER_API_KEY` was when Ember started |
+| **a key needs at least 16 characters** | A short key can be guessed. The message has a good one in it; `ember config` also makes one |
 | **no Ember found at http://localhost:8000** | Ember is not running, or it has another port: `ember connect opencode --url http://localhost:9000` |
 | **OpenCode does not list Ember** | Run `ember connect opencode` in the folder where you start OpenCode, then look under `/models`. It is not in OpenCode's `/connect` list ([why](agents.md#where-ember-is-in-opencodes-menus)) |
 | **429** | The key is over its limit; `Retry-After` says for how many seconds |

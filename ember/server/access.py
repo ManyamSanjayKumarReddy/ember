@@ -1,12 +1,12 @@
 """API keys and limits per key (BUILD_LOG Step 115). An ASGI layer in front of the server; without keys it is not there.
 
-Keys come from the environment (EMBER_API_KEY: one, or several with commas) or from a file with a line per key:
+Keys come from the settings file (`api-key`: one), the environment (EMBER_API_KEY: one, or several with commas) or a file with a line per key:
 
     # name   key                    limits (optional)                             may sleep, wake and unload models
     alice    sk-3f0c...             requests-per-minute=60 requests-at-once=4
     boss     sk-91ab...             admin
 
-They are never flags (`ps` shows those), never logged, and only their hashes are kept.
+They are never flags (`ps` shows those), never logged, and only their hashes are kept in memory.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import hmac
 import json
 import math
 import os
+import secrets
 import stat
 import sys
 import time
@@ -26,7 +27,22 @@ from ..settings import SettingsError, integer
 
 LIMITS = ("requests-per-minute", "requests-at-once")
 SHORTEST = 16                   # characters; a shorter key can be guessed
-NO_KEY = "No API key, or a wrong one. Send it as `Authorization: Bearer KEY`; with curl: -H \"Authorization: Bearer $EMBER_API_KEY\""
+
+
+def new_key() -> str:
+    return secrets.token_hex(24)
+
+
+def check_length(secret: str, where: str) -> str:
+    if len(secret) < SHORTEST:
+        raise SettingsError(f"{where}: a key needs at least {SHORTEST} characters, so that nobody can guess it; this one has {len(secret)}. "
+                            f"Here is a good one, made just now: {new_key()}")
+    if not secret.isascii() or any(c.isspace() or c == "," for c in secret):
+        raise SettingsError(f"{where}: a key may have only letters, digits and signs without spaces or commas")
+    return secret
+
+
+NO_KEY = "No API key, or a wrong one. Send it as `Authorization: Bearer KEY`; with curl: -H \"Authorization: Bearer KEY\""
 COUNTED = ("/v1/chat/completions", "/v1/completions")
 
 
@@ -92,17 +108,23 @@ def _read_file(path: Path, per_minute: int | None, at_once: int | None) -> list[
     return keys
 
 
-def load_keys(file: str | None, per_minute: int | None = None, at_once: int | None = None) -> list[Key]:
-    """All keys; [] when access is open. Takes EMBER_API_KEY out of the environment, so that no child process gets it."""
+def others_can_read(path: str | Path) -> bool:
+    return bool(Path(path).expanduser().stat().st_mode & (stat.S_IRGRP | stat.S_IROTH))
+
+
+def load_keys(file: str | None, per_minute: int | None = None, at_once: int | None = None, one: str | None = None) -> list[Key]:
+    """All keys; [] when access is open. one: the settings file's `api-key`. Takes EMBER_API_KEY out of the environment, so that no
+    child process gets it."""
     keys = _read_file(Path(file).expanduser(), per_minute, at_once) if file else []
-    for i, secret in enumerate(filter(None, (s.strip() for s in os.environ.pop("EMBER_API_KEY", "").split(","))), 1):
-        if len(secret) < SHORTEST:
-            raise SettingsError(f"EMBER_API_KEY: a key needs at least {SHORTEST} characters, so that nobody can guess it; this one has {len(secret)}. "
-                                "To make a good one: export EMBER_API_KEY=$(openssl rand -hex 24)")
-        keys.append(Key(f"environment-{i}", _digest(secret), per_minute, at_once, admin=True))
+    given = [("settings", one, "api-key")] if one else []
+    given += [(f"environment-{i}", secret, "EMBER_API_KEY")
+              for i, secret in enumerate(filter(None, (s.strip() for s in os.environ.pop("EMBER_API_KEY", "").split(","))), 1)]
+    for name, secret, where in given:
+        digest = _digest(check_length(secret, where))
+        if not any(k.digest == digest for k in keys):
+            keys.append(Key(name, digest, per_minute, at_once, admin=True))
     if not keys and (per_minute or at_once):
-        raise SettingsError("requests-per-minute and requests-at-once count per key, but there are no keys: "
-                            "set EMBER_API_KEY or api-keys-file")
+        raise SettingsError("requests-per-minute and requests-at-once count per key, but there are no keys: set api-key or api-keys-file")
     return keys
 
 
@@ -197,4 +219,4 @@ def is_this_machine(host: str) -> bool:
 def warn_if_open(host: str, keys: list[Key]) -> None:
     if not keys and not is_this_machine(host):
         print(f"warning: listening on {host} without an API key: everybody who can reach this machine can use the models, and put them to sleep. "
-              "Set EMBER_API_KEY (or api-keys-file), or listen on 127.0.0.1", file=sys.stderr)
+              "Set `api-key` in the settings file (`ember config` writes one), or listen on 127.0.0.1", file=sys.stderr)

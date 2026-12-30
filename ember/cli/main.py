@@ -1,10 +1,12 @@
 """Command-line interface. MODEL: a name from huggingface.co (Qwen/Qwen2.5-1.5B-Instruct), a folder or a .gguf file.
 
-    ember chat  MODEL                    interactive chat
-    ember run   "prompt" --model MODEL   one-shot generation
-    ember serve MODEL [--port 8000]      OpenAI-compatible API server
-    ember connect opencode               let the coding agent OpenCode use the models that `ember serve` has
-    ember config                         a file with every setting, for `ember serve --config FILE`
+    ember serve MODEL                    a server: OpenAI-compatible API and a chat page
+    ember serve MODEL -d                 the same in the background
+    ember ps, ember logs, ember stop     what is running, what it says, and its end
+    ember chat                           chat here with the server that is running (ember chat MODEL: without a server)
+    ember connect opencode               let the coding agent OpenCode use the server's models
+    ember config > ember.yaml            a short settings file, for `ember serve --config ember.yaml`
+    ember run   "prompt" --model MODEL   one reply, without a server
     ember bench [--dtype float32,bfloat16] [--threads 4,8] [--quant none,int8] [--prefill w8a16,w8a8]
     ember bench --device cuda --dtype bfloat16 --quant none,q4 [--batch 1,4,16,64]   on a GPU
     ember ppl   [--quant int8 --prefill w8a16,w8a8]  accuracy check (perplexity)
@@ -19,7 +21,8 @@ import os
 import sys
 from pathlib import Path
 
-from .. import settings
+from .. import places, screen, settings
+from ..loading.hub import ModelError, resolve
 
 ROOT = Path(__file__).resolve().parents[2]
 _IN_REPO = ROOT / "models/Qwen2.5-0.5B-Instruct"         # when working in Ember's own repo
@@ -35,7 +38,6 @@ def version() -> str:
 
 
 def no_model(cmd: str):
-    from ..loading.hub import ModelError
     raise ModelError(f"which model? For example: ember {cmd} Qwen/Qwen2.5-1.5B-Instruct")
 
 
@@ -77,7 +79,7 @@ def make_q4(model_dir: str, device: str, dtype: str, *, method: str = "search_w"
     from ..model.tokenizer import Tokenizer
     t0 = time.time()
     ids = calibration_ids(Tokenizer(model_dir), calib_tokens) if method != "rtn" else None
-    print(f"Making 4-bit weights on {device}{', layer by layer' if by_layer else ''} (once; {len(ids or [])} calibration tokens) ...", file=sys.stderr)
+    screen.step("Packing", f"making 4-bit weights on {device}{', layer by layer' if by_layer else ''}, once: 1 to 4 minutes on a GPU")
     if by_layer:
         path = q4file.write(quantize_by_layer(model_dir, device, DTYPES[dtype], ids, group, window), model_dir, out, len(ids))
     else:
@@ -85,7 +87,7 @@ def make_q4(model_dir: str, device: str, dtype: str, *, method: str = "search_w"
         model.to_4bit(group, lm_head=lm_head, method=method, calib_ids=ids)
         path = q4file.save(model, model_dir, out, calib_tokens=len(ids or []))
         del model
-    print(f"Wrote {path} ({path.stat().st_size / 1e6:.0f} MB) in {time.time() - t0:.0f} s", file=sys.stderr)
+    screen.step("", f"done in {time.time() - t0:.0f} s: {path}, {screen.size(path.stat().st_size)}")
     if device == "cuda":
         import gc
         gc.collect()
@@ -98,7 +100,7 @@ def prepare(args, alone: bool = True) -> None:
     from ..loading import choose
     from ..speculative import eagle
     from ..quant import q4file
-    from ..loading.hub import resolve
+    places.use(args.models_dir)
     args.model, name = resolve(args.model)
     if name and not getattr(args, "name", None):
         args.name = name
@@ -111,11 +113,11 @@ def prepare(args, alone: bool = True) -> None:
     c = choose.choose(args.model, args.device, args.dtype, args.quant, args.kv_cache_mb or choose.KV_MB, reserve=reserve,
                       agents=alone and args.max_seq is None and args.kv_cache_mb is None)
     args.device, args.dtype, args.quant = c.device, c.dtype, c.quant
-    print(f"{getattr(args, 'name', None) or Path(args.model).name}: {c.why}", file=sys.stderr)
+    screen.step("Model", f"{getattr(args, 'name', None) or Path(args.model).name}, {c.why}")
     open_ = args.max_seq is None
     args.max_seq, args.kv_cache_mb, args.prefix_cache_mb = choose.room(args.model, c, args.max_seq, args.kv_cache_mb, args.prefix_cache_mb, reserve, alone=alone)
     for line in choose.memory_plan(args.model, c, args.max_seq, args.kv_cache_mb, reserve, advise=alone and open_):
-        print(line, file=sys.stderr)
+        screen.step("Memory" if line.startswith("Memory: ") else "", line.removeprefix("Memory: ").strip())
     if c.quant == "q4":
         # float32 activations, as every 4-bit file so far (Step 66); bf16 where memory is short
         if c.make_q4:
@@ -126,7 +128,7 @@ def prepare(args, alone: bool = True) -> None:
 
 def build(args, sleepable: bool = False):
     from ..engine.engine import Engine
-    print(f"Loading {getattr(args, 'name', None) or args.model} ...", file=sys.stderr)
+    screen.step("Loading", f"{getattr(args, 'name', None) or args.model} ...")
     eng = Engine(args.model, dtype=args.dtype, max_seq=args.max_seq, threads=args.threads,
                  quant=args.quant, prefix_cache_mb=args.prefix_cache_mb,
                  max_batch=args.max_batch or (128 if args.device == "cuda" else 8), draft=args.draft,
@@ -140,14 +142,73 @@ def build(args, sleepable: bool = False):
         if val is not None:
             setattr(p, key, val)
     p.max_tokens = args.max_tokens
-    print(f"Loaded {eng.name}: {eng.model.weight_bytes() / 1e9:.2f} GB of weights, "
-          f"{eng.cfg.n_layers} layers, context {eng.max_seq} tokens"
-          + (f" of the model's {eng.cfg.max_position_embeddings} (more: --max-seq)" if eng.max_seq < eng.cfg.max_position_embeddings else "")
-          + (f"; drafter {Path(args.draft).name}, {eng.drafter.model.weight_bytes() / 1e9:.2f} GB" if eng.copier else ""), file=sys.stderr)
+    screen.step("Loaded", f"{eng.model.weight_bytes() / 1e9:.2f} GB of weights, {eng.cfg.n_layers} layers, conversations up to {eng.max_seq:,} tokens"
+                + (f" of the model's {eng.cfg.max_position_embeddings:,} (more: --max-seq)" if eng.max_seq < eng.cfg.max_position_embeddings else "")
+                + (f"; drafter {Path(args.draft).name}, {eng.drafter.model.weight_bytes() / 1e9:.2f} GB" if eng.copier else ""))
     return eng, p
 
 
+def chat_with(url: str, args) -> bool:
+    """Step 131: with the server that runs there; False if it does not have the model that was asked for."""
+    from .connect import open_door
+    from .talk import reply
+    models, key, _ = open_door(url)
+    names = [m["id"] for m in models]
+    want = args.model_name or args.model
+    if want and want not in names:
+        return False
+    body = {"model": want or names[0]}
+    for name in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed", "max_tokens"):
+        if getattr(args, name) is not None:
+            body[name] = getattr(args, name)
+    body.setdefault("max_tokens", 8192)
+    start = [{"role": "system", "content": args.system}] if args.system else []
+    messages = list(start)
+    print(f"{screen.bold(body['model'])}, from the server at {url}. Commands: /reset (new conversation), /quit\n", file=sys.stderr)
+    while True:
+        try:
+            user = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return True
+        if user in ("/quit", "/exit"):
+            return True
+        if user == "/reset":
+            messages = list(start)
+            print("(conversation cleared)")
+        if not user or user == "/reset":
+            continue
+        messages.append({"role": "user", "content": user})
+        said, last = [], None
+        print("bot> ", end="", flush=True)
+        pieces = reply(url, key, body | {"messages": messages})
+        try:
+            for what, piece in pieces:
+                if what == "text" and last == "thinking":
+                    print("\n     ", end="")
+                last = what
+                print(screen.dim(piece, sys.stdout) if what == "thinking" else piece, end="", flush=True)
+                if what == "text":
+                    said.append(piece)
+        except KeyboardInterrupt:
+            print(" [interrupted]", end="")
+        except ModelError as e:
+            print(f"\n[error: {e}]  Use /reset to start over.")
+            messages.pop()
+            continue
+        finally:
+            pieces.close()                                  # the server stops writing too
+        print()
+        messages.append({"role": "assistant", "content": "".join(said)})
+
+
 def cmd_chat(args):
+    from . import servers
+    if args.url or (any(r["ready"] for r in servers.running())):
+        if chat_with(servers.find_url(args.url), args):
+            return
+        if args.url:
+            raise ModelError(f"the server at {args.url} does not have {args.model_name or args.model}")
     args = settings.layers(args)
     args.model = args.model_name or args.model or DEFAULT_MODEL or no_model("chat")
     prepare(args)
@@ -229,20 +290,54 @@ def _sync_debug() -> None:
 
 
 def cmd_serve(args):
-    import uvicorn
+    from . import servers
     from ..server import access
-    from ..loading.hub import ModelError
-    from ..hosting.lifecycle import ModelHost
-    from ..server.app import create_app
-    from ..server.log import RequestLog
+    given, detach, background = args, args.detach, servers.BACKGROUND in os.environ
+    if not background:
+        screen.banner(version())
     path = args.config or os.environ.get("EMBER_CONFIG")
+    if path is None and not args.models and not args.model and not os.environ.get("EMBER_MODEL") and Path("ember.yaml").is_file():
+        path = "ember.yaml"
+        if not background:
+            screen.step("Settings", "ember.yaml of this folder")
     file = settings.read_file(path) if path else None
-    models, hosts = settings.for_models(args, [*args.models, *(args.model or [])], file), []
+    models = settings.for_models(args, [*args.models, *(args.model or [])], file)
     if not models:
         models = settings.for_models(args, [DEFAULT_MODEL or no_model("serve")], file)
     args = settings.layers(args, file)
-    keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once)
-    access.warn_if_open(args.host, keys)
+    places.use(args.models_dir)
+    if args.api_key and path and access.others_can_read(path):
+        print(f"warning: other users of this machine can read the key in {path}: chmod 600 {path}", file=sys.stderr)
+    env = dict(os.environ)                       # load_keys takes the key out
+    keys = access.load_keys(args.api_keys_file, args.requests_per_minute, args.requests_at_once, args.api_key)
+    if not background:
+        access.warn_if_open(args.host, keys)
+    servers.check_port(args.host, args.port)
+    if detach and not background:
+        for a in models:                         # downloads here, where the bar can be seen
+            for m in (a.model, a.draft):
+                if m not in (None, "none", "ngram"):
+                    resolve(m)
+        r = servers.start(given.argv, args.port, env)
+        if r is not None:
+            screen.ready(r["models"], r["url"], r.get("note", ""), port=args.port, background=True, key=bool(keys), agent=r.get("agent", True))
+        return
+    note = servers.Note(args.host, args.port, [a.name or a.model for a in models])
+    note.write()
+    servers.keep_key(args.port, args.api_key)
+    try:
+        _serve(args, models, keys, note, background)
+    finally:
+        note.remove()
+
+
+def _serve(args, models, keys, note, background):
+    import uvicorn
+    from ..hosting.lifecycle import ModelHost
+    from ..loading.choose import AGENT
+    from ..server.app import create_app
+    from ..server.log import RequestLog
+    hosts = []
     for a in models:
         prepare(a, alone=len(models) == 1)
         # Step 93, on a CPU since Step 95, with its drafter since Step 110: a model sleeps when idle, unless sleep-after is off.
@@ -268,8 +363,8 @@ def cmd_serve(args):
         def load(a=a, after=after):
             eng, params = build(a, sleepable=after is not None)
             if a.warmup if a.warmup is not None else a.device == "cuda":
-                print("Warming up (compiling GPU kernels, recording CUDA graphs) ...", file=sys.stderr)
-                print(f"Warm-up done in {eng.warmup():.1f} s", file=sys.stderr)
+                screen.step("Warm-up", "compiling GPU kernels, recording CUDA graphs ...")
+                screen.step("", f"done in {eng.warmup():.1f} s")
             return eng, params
         eng, params = load()
         host = ModelHost(eng, after, lambda load=load: load()[0], params)
@@ -277,22 +372,33 @@ def cmd_serve(args):
         if i + 1 < len(models) and host.can_sleep and host.cuda:
             host.sleep()                         # room for loading the next one
         hosts.append(host)
-        print(f"{host.name}: " + (f"sleeps after {after:g} s without requests (--sleep-after off: never)"
-                                  if after is not None else "stays awake"), file=sys.stderr)
-    here = f"http://{'localhost' if args.host in ('0.0.0.0', '127.0.0.1', '::') else args.host}:{args.port}"
-    print(f"Chat page: {here}   OpenAI-compatible API: {here}/v1   (models: {', '.join(h.name for h in hosts)})"
-          + (f", {len(keys)} API key{'s' * (len(keys) > 1)}" if keys else ""), file=sys.stderr)
-    from ..loading.choose import AGENT
-    if any(h.max_seq >= AGENT for h in hosts):
-        print(f"Coding agent: in your project's folder, run: ember connect opencode{'' if args.port == 8000 else f' --url {here}'}"
-              + ("   (with EMBER_API_KEY set there too)" if keys else ""), file=sys.stderr)
-    if keys:
-        print(f'With a key: curl -H "Authorization: Bearer $EMBER_API_KEY" {here}/v1/models', file=sys.stderr)
+        screen.step("Sleep", (f"{host.name}: " if len(models) > 1 else "") + (f"after {after:g} s without requests; the next one wakes it (never: --sleep-after off)"
+                                                                             if after is not None else "never"))
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()
     app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
                      ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys, log=RequestLog(args.log_requests))
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    names, agent = [h.name for h in hosts], any(h.max_seq >= AGENT for h in hosts)
+    where = f"conversations up to {hosts[0].max_seq:,} tokens" if len(hosts) == 1 else ""
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:                     # it listens
+                if background:                   # the terminal it was started from shows the rest
+                    screen.say(f"Ready: {', '.join(names)} at {note.what['url']}")
+                else:
+                    screen.ready(names, note.what["url"], where, port=args.port, key=bool(keys), agent=agent)
+                note.write(ready=True, models=names, note=where, agent=agent)
+
+        async def shutdown(self, sockets=None):
+            note.remove()
+            await super().shutdown(sockets=sockets)
+    # Ctrl+C or `ember stop`: replies that are being written get 5 seconds
+    server = Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", timeout_graceful_shutdown=5))
+    server.run()
+    if not server.started:
+        sys.exit(3)
 
 
 def cmd_bench(args):
@@ -300,7 +406,6 @@ def cmd_bench(args):
     from . import bench
     from ..engine.engine import DTYPES
     from ..model.transformer import Transformer
-    from ..loading.hub import resolve
     from .sysinfo import print_benchmark_warnings
     print_benchmark_warnings()
     args.model, name = resolve(args.model or no_model("bench --model"))
@@ -333,7 +438,6 @@ def cmd_ppl(args):
     from ..engine.engine import DTYPES
     from .evaluate import perplexity
     from ..model.transformer import Transformer
-    from ..loading.hub import ModelError, resolve
     from ..model.tokenizer import Tokenizer
     args.model, name = resolve(args.model or no_model("ppl --model"))
     if args.text is None:
@@ -356,7 +460,6 @@ def cmd_ppl(args):
 def cmd_quantize(args):
     """Step 66: 4-bit weights saved next to the model, or in ~/.cache/ember/q4 for one from the Hub's cache."""
     from ..loading import choose
-    from ..loading.hub import ModelError, resolve
     path, _ = resolve(args.model or args.model_flag or DEFAULT_MODEL or no_model("quantize"))
     if path.endswith(".gguf"):
         raise ModelError("a .gguf file is packed already; quantize needs the original model")
@@ -376,9 +479,25 @@ def cmd_connect(args):
     connect.opencode(args.url, args.model, args.everywhere)
 
 
+def cmd_ps(args):
+    from . import servers
+    servers.ps()
+
+
+def cmd_stop(args):
+    from . import servers
+    servers.stop(args.port, args.all)
+
+
+def cmd_logs(args):
+    from . import servers
+    servers.logs(args.port, args.follow, args.lines)
+
+
 def cmd_config(args):
     if args.file is None:
-        print(settings.default_file(), end="")
+        from ..server.access import new_key
+        print(settings.default_file(args.all, new_key()), end="")
     else:
         print(settings.describe(settings.read_file(args.file)))
 
@@ -393,6 +512,7 @@ def main(argv=None):
     p.add_argument("model_name", nargs="?", metavar="MODEL", help="a name from huggingface.co (ORG/NAME), a folder or a .gguf file")
     add_model_flag(p)
     settings.add_flags(p, serve=False)
+    p.add_argument("--url", default=None, help="chat with the server at this address (default: one that runs here, if it has the model)")
     p.add_argument("--stats", action="store_true", help="print speed after each reply")
     p.add_argument("--system", help="system prompt")
     p.set_defaults(func=cmd_chat)
@@ -407,17 +527,33 @@ def main(argv=None):
     p = sub.add_parser("serve", help="OpenAI-compatible HTTP server")
     add_model_flag(p, several=True)
     p.add_argument("--config", metavar="FILE", help="a YAML file with settings and models (`ember config` prints one); flags win over it")
+    p.add_argument("-d", "--detach", action="store_true", help="in the background; then: ember ps, ember logs, ember stop")
     settings.add_flags(p, serve=True)
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("connect", help="let a coding agent use the models that `ember serve` has")
     p.add_argument("agent", choices=["opencode"], help="writes opencode.json in this folder")
     p.add_argument("--global", dest="everywhere", action="store_true", help="for all projects: ~/.config/opencode/opencode.json")
-    p.add_argument("--url", default="http://localhost:8000", help="where Ember listens (default: %(default)s)")
+    p.add_argument("--url", default=None, help="where Ember listens (default: the server that runs here, or http://localhost:8000)")
     p.add_argument("--model", default=None, help="which model to start with, when Ember serves several (default: the first)")
     p.set_defaults(func=cmd_connect)
 
-    p = sub.add_parser("config", help="print a settings file with every setting and its default, or check one")
+    p = sub.add_parser("ps", help="which servers are running")
+    p.set_defaults(func=cmd_ps)
+
+    p = sub.add_parser("logs", help="what a server in the background says")
+    p.add_argument("port", nargs="?", type=int, help="which one, when several are running")
+    p.add_argument("-f", "--follow", action="store_true", help="go on showing new lines (Ctrl+C ends that, not the server)")
+    p.add_argument("-n", "--lines", type=int, default=50, help="how many of the last lines (default: %(default)s)")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("stop", help="stop a server")
+    p.add_argument("port", nargs="?", type=int, help="which one, when several are running")
+    p.add_argument("--all", action="store_true", help="all of them")
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("config", help="print a short settings file, or check one")
+    p.add_argument("--all", action="store_true", help="print every setting, explained")
     p.add_argument("file", nargs="?", metavar="FILE", help="check this file and show what it changes")
     p.set_defaults(func=cmd_config)
 
@@ -464,10 +600,17 @@ def main(argv=None):
     p.add_argument("--device", default="cpu")
     p.set_defaults(func=cmd_ppl)
 
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        screen.banner(version())
+        return ap.print_help()
     args = ap.parse_args(argv)
-    from ..loading.hub import ModelError
+    args.argv = argv
     try:
+        places.use(getattr(args, "models_dir", None))
         args.func(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (ModelError, settings.SettingsError) as e:
         sys.exit(f"ember: {e}")
 

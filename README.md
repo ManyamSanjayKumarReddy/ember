@@ -3,11 +3,11 @@
 **Run coding agents on your own GPU. Know why when something goes wrong.** Ember runs open models on your NVIDIA GPU, for agents, your own apps, or a chat. It reads only what is new in a long conversation, and tells you why when something is slow.
 
 ```bash
-pip install "ember-llm[gpu]"
-ember serve openai/gpt-oss-20b
+curl -fsSL https://ember.theskilledguru.com/install.sh | sh
+ember serve openai/gpt-oss-20b -d
 ```
 
-Open <http://localhost:8000> to chat, or use `http://localhost:8000/v1` like OpenAI's API. This model needs a card with 24 GB, where [Qwen3.6-27B](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md#which-model) runs too, more slowly; [smaller ones, and machines without a GPU](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) work too.
+`ember chat` talks to it in the terminal. Or open <http://localhost:8000>, or use `http://localhost:8000/v1` like OpenAI's API. This model needs a card with 24 GB, where [Qwen3.6-27B](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md#which-model) runs too, more slowly; [smaller ones, and machines without a GPU](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) work too. The installer needs no Python environment; [`pip install ember-llm`](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md#other-ways-to-install) works as well.
 
 ## Connect a coding agent
 

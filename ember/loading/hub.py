@@ -13,7 +13,11 @@ import json
 import re
 import shutil
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
+
+from .. import places, screen
 
 NAME = re.compile(r"[\w.-]+/[\w.-]+(@[\w./-]+)?(:[\w.-]+)?")
 SMALL = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
@@ -55,7 +59,7 @@ def _missing(e: Exception, name: str) -> ModelError:
         return ModelError(f"there is no folder {name!r} here and no model of that name on huggingface.co (or it is private: `hf auth login`)")
     if isinstance(e, OSError) and e.errno == errno.ENOSPC:
         return ModelError(f"the disk is full while downloading {name}. What has arrived is kept; free some space and start again "
-                          "(HF_HOME=/other/disk moves the cache)")
+                          "(--models-dir /other/disk/models: another disk)")
     return ModelError(f"could not download {name}: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}")
 
 
@@ -108,11 +112,38 @@ def _complete(folder: Path) -> bool:
     return all((folder / f).exists() for f in need)
 
 
+@contextmanager
+def _bar(folder: Path, total: int):
+    """One line for all files of a model, from what is on the disk: the Hub's own bars, one per file, write over each other."""
+    def there(only_parts: bool = False) -> int:
+        n = 0
+        for p in (folder / "blobs").glob("*.incomplete" if only_parts else "*"):
+            try:
+                n += p.stat().st_blocks * 512
+            except OSError:                                 # just renamed
+                pass
+        return n
+    before = there() - there(only_parts=True)
+    bar, over = screen.Bar(total), threading.Event()
+
+    def run():
+        while not over.wait(0.5):
+            bar.update(max(0, there() - before))
+    t = threading.Thread(target=run, daemon=True, name="download-bar")
+    t.start()
+    try:
+        yield
+    finally:
+        over.set()
+        t.join()
+        bar.end()
+
+
 def _from_cache(repo: str, revision: str | None, pick: str) -> Path | None:
     """What an earlier download left, for a start without network."""
     from huggingface_hub import snapshot_download
     try:
-        folder = Path(snapshot_download(repo, revision=revision, local_files_only=True))
+        folder = Path(snapshot_download(repo, revision=revision, local_files_only=True, cache_dir=places.hub_cache()))
     except (OSError, ValueError):
         return None
     try:
@@ -128,7 +159,11 @@ def _from_cache(repo: str, revision: str | None, pick: str) -> Path | None:
 
 def fetch(name: str) -> Path:
     """The model's folder (or .gguf file) in the Hub's cache, downloaded as far as needed."""
-    from huggingface_hub import HfApi, constants, hf_hub_download, snapshot_download
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+    from huggingface_hub.utils import disable_progress_bars, logging
+    disable_progress_bars()
+    logging.set_verbosity_error()                           # its advice to sign in, at every start
+    cache = places.hub_cache()
     rest, _, pick = name.partition(":")
     repo, _, revision = rest.partition("@")
     revision = revision or None
@@ -139,33 +174,33 @@ def fetch(name: str) -> Path:
             raise _missing(e, name) from e
         folder = _from_cache(repo, revision, pick)
         if folder is None:
-            raise ModelError(f"no connection to huggingface.co, and there is no complete copy of {name} in {constants.HF_HUB_CACHE}") from e
+            raise ModelError(f"no connection to huggingface.co, and there is no complete copy of {name} in {cache}") from e
         print(f"{name}: no connection to huggingface.co, using the copy in the cache", file=sys.stderr)
         return folder
     files = {s.rfilename: s.size or 0 for s in info.siblings}
     branch = revision or "main"        # not the commit: the cache then knows what "main" is, for a start without network
     try:
         if "config.json" in files and not pick:
-            check_config(Path(hf_hub_download(repo, "config.json", revision=branch)), name)
+            check_config(Path(hf_hub_download(repo, "config.json", revision=branch, cache_dir=cache)), name)
         want = _wanted(files, name, pick)
         if not want[0].endswith(".gguf") and "tokenizer.json" not in want and "config.json" in files:
-            raw = json.loads(Path(hf_hub_download(repo, "config.json", revision=branch)).read_text())
+            raw = json.loads(Path(hf_hub_download(repo, "config.json", revision=branch, cache_dir=cache)).read_text())
             if not raw.keys() & {"speculators_model_type", "ptd_token_id"}:
                 raise ModelError(f"{name} has no tokenizer.json (perhaps an older format): Ember needs that file")
-        cache = Path(constants.HF_HUB_CACHE)
-        have = cache / f"models--{repo.replace('/', '--')}" / "snapshots" / info.sha
+        place = cache / f"models--{repo.replace('/', '--')}"
+        have = place / "snapshots" / info.sha
         todo = sum(files[f] for f in want if not (have / f).exists())
+        patterns = [re.sub(r"([\[*?])", r"[\1]", f) for f in want]
         if todo:
             disk = next(p for p in (cache, *cache.parents) if p.exists())
-            free = shutil.disk_usage(disk).free
-            if todo + 2**29 > free:
-                raise ModelError(f"{name} needs {todo / 1e9:.1f} GB more on disk, {disk} has {free / 1e9:.1f} GB free. "
-                                 "HF_HOME=/other/disk moves the cache")
-            print(f"Downloading {name}: {todo / 1e9:.2f} GB to {cache}", file=sys.stderr)
+            parts = sum(p.stat().st_blocks * 512 for p in (place / "blobs").glob("*.incomplete"))       # of a download that broke off
+            if todo - min(parts, todo) + 2**29 > shutil.disk_usage(disk).free:
+                raise ModelError(places.no_room(name, todo, disk))
+            screen.step("Download", f"{name}, {screen.size(todo)}, into {cache}")
+            with _bar(place, todo):
+                folder = Path(snapshot_download(repo, revision=branch, allow_patterns=patterns, cache_dir=cache))
         else:
-            from huggingface_hub.utils import disable_progress_bars
-            disable_progress_bars()                         # nothing to wait for
-        folder = Path(snapshot_download(repo, revision=branch, allow_patterns=[re.sub(r"([\[*?])", r"[\1]", f) for f in want]))
+            folder = Path(snapshot_download(repo, revision=branch, allow_patterns=patterns, cache_dir=cache))
     except ModelError:
         raise
     except Exception as e:

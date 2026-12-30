@@ -23,6 +23,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from .. import places
+
 # A subfolder (Step 71's fixes): model loaders such as vLLM read every *.safetensors at the top of a model folder, and
 # refused to start on our names when the file sat there as ember-q4.safetensors (Step 70). That name still loads.
 FILE_NAME = "ember/q4.safetensors"
@@ -41,11 +43,11 @@ def cache_path(model_dir: str | Path) -> Path:
         name = f"{d.parent.parent.name.removeprefix('models--')}--{d.name[:12]}"
     else:
         name = f"{d.name}--{hashlib.sha256(str(d.resolve()).encode()).hexdigest()[:12]}"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ember" / "q4" / f"{name}.safetensors"
+    return places.packed_dir() / f"{name}.safetensors"
 
 
 def default_path(model_dir: str | Path, reading: bool = False) -> Path:
-    """Where quantize writes: next to the model, or in Ember's cache if that is the Hub's cache or read-only (Step 113).
+    """Where quantize writes: next to the model, or in Ember's cache (or models-dir) if that is the Hub's cache or read-only (Step 113).
     When reading, a file under the old name is found too (with a note)."""
     new, old = Path(model_dir) / FILE_NAME, Path(model_dir) / OLD_FILE_NAME
     cached = cache_path(model_dir)

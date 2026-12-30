@@ -104,6 +104,12 @@ def test_key_sources(tmp_path, monkeypatch, capsys):
     f = tmp_path / "keys"
     f.write_text(f"# people\nalice {A} requests-per-minute=60 requests-at-once=4\n\nboss {B} admin # me\n")
     f.chmod(0o600)
+    k = access.load_keys(None, one="sk-file-0123456789ab")
+    assert len(k) == 1 and k[0].admin and k[0].digest == access._digest("sk-file-0123456789ab")
+    for bad in ("short", "has a space in it 123", "one,two,three,four,five"):
+        with pytest.raises(SettingsError) as e:
+            access.load_keys(None, one=bad)
+        assert "api-key" in str(e.value) and bad not in str(e.value)
     monkeypatch.setenv("EMBER_API_KEY", "sk-env-0123456789ab")
     a, b, e = load_keys(str(f), per_minute=9)
     assert (a.name, a.per_minute, a.at_once, a.admin) == ("alice", 60, 4, False)

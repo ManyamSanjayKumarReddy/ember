@@ -5,7 +5,7 @@ You do not need an agent to use Ember. Chat in the browser or the terminal, or c
 ## Start a model
 
 ```bash
-ember serve Qwen/Qwen2.5-1.5B-Instruct
+ember serve Qwen/Qwen2.5-1.5B-Instruct -d
 ```
 
 Any [model that runs](models.md) will do. On a small CPU machine take `Qwen/Qwen2.5-0.5B-Instruct`.
@@ -16,13 +16,15 @@ Open <http://localhost:8000>. The chat page is part of Ember; there is nothing e
 
 ## Chat in the terminal
 
-This loads the model by itself, so it needs no running server:
+With the server that is running:
 
 ```bash
-ember chat Qwen/Qwen2.5-1.5B-Instruct
+ember chat
 ```
 
-For one question:
+Without a server, name a model, and Ember loads it for this chat only: `ember chat Qwen/Qwen2.5-1.5B-Instruct`
+
+For one question, also without a server:
 
 ```bash
 ember run "Why is the sky blue?" --model Qwen/Qwen2.5-1.5B-Instruct

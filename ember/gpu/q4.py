@@ -31,6 +31,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .. import screen
 from . import autotune as autotune_cache
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
@@ -817,11 +818,11 @@ def _tell(every: float = 20.0) -> None:
     now = time.perf_counter()
     if not _told[0]:
         _told[1:] = now, now
-        print("Measuring which 4-bit kernels are fastest for this model on this GPU. This takes a few minutes, only the first time: "
-              "the results are kept in " + str(autotune_cache.path()), file=sys.stderr, flush=True)
+        screen.step("", "measuring which 4-bit kernels are fastest for this model on this GPU: some minutes, only the first time "
+                    f"(kept in {autotune_cache.path()})")
     elif now - _told[2] > every:
         _told[2] = now
-        print(f"  still measuring: {_told[0]} done, {now - _told[1]:.0f} s", file=sys.stderr, flush=True)
+        screen.step("", f"still measuring: {_told[0]} done, {now - _told[1]:.0f} s")
         autotune_cache.save()
     _told[0] += 1
 

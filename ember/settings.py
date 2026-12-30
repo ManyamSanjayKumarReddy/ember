@@ -91,7 +91,8 @@ class Setting:
     help: str
     per_model: bool = False         # may differ between the models of one server
     serve_only: bool = False
-    group: str = ""                 # the heading in the file `ember config` prints, for the first of a group
+    group: str = ""                 # the heading in the file `ember config --all` prints, for the first of a group
+    secret: bool = False            # never a flag (`ps` shows those), never printed; its variable is read by server/access.py
 
     @property
     def key(self) -> str:
@@ -111,13 +112,18 @@ S = Setting
 TABLE = [
     S("host", "127.0.0.1", text, "address to listen on; 0.0.0.0 lets other machines in", serve_only=True, group="Server"),
     S("port", 8000, integer(1), "port to listen on", serve_only=True),
-    S("api-keys-file", None, text, "file with the API keys that are let in, a line for each: name key [requests-per-minute=60] [requests-at-once=4] [admin]. "
-      "One key alone can also stand in the environment, as EMBER_API_KEY (default: no keys, everybody is let in)", serve_only=True),
+    S("api-key", None, text, "the key every request must send, at least 16 characters; needed when other machines may connect "
+      "(default: none, everybody is let in)", serve_only=True, secret=True),
+    S("api-keys-file", None, text, "several keys: a file with a line for each: name key [requests-per-minute=60] [requests-at-once=4] [admin]",
+      serve_only=True),
     S("requests-per-minute", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
     S("requests-at-once", None, integer(1), "limit for each key without its own (default: none)", serve_only=True),
 
     S("log-requests", True, flag, "a line in the server's output when a request comes, every 10 seconds while it runs, and when it is done; never any of its text",
       serve_only=True),
+
+    S("models-dir", None, text, "folder for downloaded models and the 4-bit weights Ember makes (default: ~/.cache/huggingface and ~/.cache/ember)",
+      group="Files"),
 
     S("device", "auto", text, "cpu or cuda; auto = cuda if there is a GPU and the model fits", group="How models run"),
     S("dtype", "auto", one_of("auto", "float32", "bfloat16", "float16"),
@@ -171,6 +177,9 @@ def add_flags(ap: argparse.ArgumentParser, serve: bool) -> None:
     for s in TABLE:
         if s.serve_only and not serve:
             continue
+        if s.secret:
+            ap.add_argument("--" + s.name, action=_NoFlag, help=argparse.SUPPRESS)
+            continue
         kw: dict = {"default": None, "help": (s.help + ("" if s.default in (None, "auto") else f" (default: {_show(s.default)})")).replace("%", "%%")}
         if s.parse is flag:
             kw["action"] = argparse.BooleanOptionalAction
@@ -179,6 +188,14 @@ def add_flags(ap: argparse.ArgumentParser, serve: bool) -> None:
             if hasattr(s.parse, "choices"):
                 kw["metavar"] = "{" + ",".join(s.parse.choices) + "}"
         ap.add_argument("--" + s.name, **kw)
+
+
+class _NoFlag(argparse.Action):
+    """Else argparse would take --api-key for a short form of --api-keys-file."""
+
+    def __call__(self, ap, args, value, option=None):
+        ap.error(f"{option} is no flag, because every user of this machine can see the flags of a command. Write `{option[2:]}: ...` in the "
+                 "settings file (`ember config` prints one with a new key), or set EMBER_API_KEY")
 
 
 def _for_argparse(s: Setting) -> Callable:
@@ -248,6 +265,10 @@ def read_file(path: str | Path) -> File:
             yield key, k, v
 
     def setting(key: str, k, v):
+        if BY_NAME[key].secret:                             # as it is written: a key of digits alone is no number; and no message shows it
+            if not isinstance(v, yaml.ScalarNode):
+                fail(k, f"{key} must be text")
+            return None if value(v) is None else v.value
         raw = value(v)
         try:
             return BY_NAME[key].check(raw)
@@ -294,7 +315,7 @@ def read_file(path: str | Path) -> File:
 def from_env() -> dict[str, Any]:
     out = {}
     for s in TABLE:
-        raw = os.environ.get(s.env)
+        raw = None if s.secret else os.environ.get(s.env)
         if raw is not None and raw != "":
             try:
                 out[s.name] = s.parse(raw)
@@ -359,15 +380,27 @@ def _show(v) -> str:
     return f"{v:g}" if isinstance(v, float) else str(v)
 
 
-def default_file() -> str:
-    out = ["# Ember's settings. Start with: ember serve --config ember.yaml",
-           "# Every setting is here with its default; take away the # in front of one to change it. An empty value: Ember decides.",
-           "# A flag (--port 9000) wins over this file, this file over an environment variable (EMBER_PORT).", "",
-           "# The model to serve. For one model this line is enough; `model: NAME` does the same.",
-           "# Names come from huggingface.co; a folder or a .gguf file works too. With several models, settings marked [per model] can",
-           "# also stand in a model's entry, and count for that model alone.",
-           "models:", "  - Qwen/Qwen2.5-1.5B-Instruct",
-           "  # - model: Qwen/Qwen2.5-0.5B-Instruct", "  #   name: small             # what requests call it", "  #   sleep-after: 60"]
+def default_file(every: bool = False, key: str | None = None) -> str:
+    """What `ember config` prints: the settings people change, a line each; with every (`--all`), all of them, explained."""
+    if not every:
+        return f"""\
+# Ember's settings. Start with: ember serve --config ember.yaml
+model: openai/gpt-oss-20b      # a name from huggingface.co, a folder or a .gguf file; this one needs a GPU with 24 GB
+
+host: 127.0.0.1                # 0.0.0.0 lets other machines in; then set a key
+port: 8000
+#api-key: {key or "a-key-with-16-or-more-characters"}
+
+#models-dir: /data/models      # keep downloaded models on another disk
+#max-seq: 65536                # longest conversation, in tokens; without this line, as much as fits
+max-tokens: 8192               # longest reply, if a request does not say
+sleep-after: 300               # seconds without requests until the model leaves the GPU; off = never
+
+# A # in front switches a line off. All other settings: ember config --all
+"""
+    out = ["# All of Ember's settings, with their defaults. Take away the # in front of one to change it; an empty value: Ember decides.",
+           "# Settings marked [per model] can also stand in a model's entry under `models:`.", "",
+           "model: Qwen/Qwen2.5-1.5B-Instruct"]
     for s in TABLE:
         if s.group:
             out += ["", f"# ---- {s.group}"]
@@ -378,8 +411,7 @@ def default_file() -> str:
 
 def describe(file: File) -> str:
     """What a file changes, for `ember config FILE`."""
-    lines = [f"{k}: {_show(v)}" for k, v in file.top.items()]
-    for m in file.models:
-        own = ", ".join(f"{k}: {_show(v)}" for k, v in m.items() if k != "model")
-        lines.append(f"model {m['model']}" + (f"  ({own})" if own else ""))
+    lines = [f"model {m['model']}" + (f"  ({own})" if (own := ", ".join(f"{k}: {_show(v)}" for k, v in m.items() if k != "model")) else "")
+             for m in file.models]
+    lines += [f"{k}: {'(set, not shown)' if BY_NAME[k].secret and v else _show(v)}" for k, v in file.top.items()]
     return "\n".join(lines) or "nothing: all defaults"

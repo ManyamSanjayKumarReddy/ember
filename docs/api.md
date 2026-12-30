@@ -19,7 +19,7 @@
 curl http://localhost:8000/v1/requests -H "Authorization: Bearer $EMBER_API_KEY"
 ```
 
-`$EMBER_API_KEY` must be set in the terminal where you type this. In Python, give it to the client: `api_key="YOUR_KEY"`. How to make one: [keys](#keys).
+Put your key in place of `$EMBER_API_KEY`, or set it in the terminal where you type this. In Python, give it to the client: `api_key="YOUR_KEY"`. How to make one: [keys](#keys).
 
 ## Send a message
 
@@ -109,18 +109,22 @@ A line when a request comes, one every 10 seconds while it runs, and one when it
 
 Without keys everybody who reaches the port is let in. By default that is only your own machine. Before you use `--host 0.0.0.0`, set keys:
 
-```bash
-export EMBER_API_KEY=$(openssl rand -hex 24)
-ember serve Qwen/Qwen2.5-1.5B-Instruct --host 0.0.0.0
+```yaml
+# ember.yaml
+host: 0.0.0.0
+api-key: 5f0c...               # `ember config` writes a file with a new key; at least 16 characters
 ```
 
-The key must have at least 16 characters. Try it in a second terminal, where you set `EMBER_API_KEY` to the same value:
+Not in a file? `export EMBER_API_KEY=$(openssl rand -hex 24)` before `ember serve` does the same. There is no flag for it, because every user of a machine can see the flags of a command.
+
+The one who asks sends the key:
 
 | | |
 |---|---|
-| curl | `curl http://localhost:8000/v1/models -H "Authorization: Bearer $EMBER_API_KEY"` |
+| curl | `curl http://localhost:8000/v1/models -H "Authorization: Bearer YOUR_KEY"` |
 | Python | `OpenAI(base_url="http://localhost:8000/v1", api_key="YOUR_KEY")` |
-| OpenCode | `ember connect opencode`, then `opencode`, both with `EMBER_API_KEY` set |
+| OpenCode | on the same machine `ember connect opencode` finds it; from elsewhere [with `EMBER_API_KEY`](agents.md#another-port-a-key-another-machine) |
+| `ember chat` | the same |
 | the chat page | its settings have a field for the key |
 
 For several people, a file with one line per key, `ember serve ... --api-keys-file keys.txt`:
@@ -133,7 +137,7 @@ ops      sk-ops-0123456789    admin
 
 - The client sends `Authorization: Bearer KEY`, as all OpenAI clients do.
 - A wrong key gets 401, a key over its limit 429 with `Retry-After`. Errors look like OpenAI's: `{"error": {"message": ..., "type": ..., "code": ...}}`.
-- Sleep, wake and unload need a key marked `admin`. Keys from `EMBER_API_KEY` are admin keys. `/metrics` needs a key; `/health` and the chat page do not.
+- Sleep, wake and unload need a key marked `admin`. `api-key` and keys from `EMBER_API_KEY` are admin keys. `/metrics` needs a key; `/health` and the chat page do not.
 - Ember speaks HTTP. On the open internet, put a proxy with HTTPS in front of it.
 
 ## Sleep and wake
