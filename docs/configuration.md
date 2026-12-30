@@ -1,85 +1,20 @@
-# Configuration
+# All settings
 
-One file holds your settings. Make it, change it, start Ember with it:
+For most servers [the config file](config-file.md) with its eight lines is enough. This page lists everything else.
 
-```bash
-ember config > ember.yaml          # writes the file
-ember config ember.yaml            # checks it, after you changed it
-ember serve -d                     # in this folder; from elsewhere: ember serve -d --config path/to/ember.yaml
-```
+Every setting works in three ways, with the same name:
 
-## The file
-
-```yaml
-# Ember's settings. Start with: ember serve --config ember.yaml
-model: openai/gpt-oss-20b      # a name from huggingface.co, a folder or a .gguf file; this one needs a GPU with 24 GB
-
-host: 127.0.0.1                # 0.0.0.0 lets other machines in; then set a key
-port: 8000
-#api-key: a-key-with-16-or-more-characters
-
-#models-dir: /data/models      # keep downloaded models on another disk
-#max-seq: 65536                # longest conversation, in tokens; without this line, as much as fits
-max-tokens: 8192               # longest reply, if a request does not say
-sleep-after: 300               # seconds without requests until the model leaves the GPU; off = never
-
-# A # in front switches a line off. All other settings: ember config --all
-```
-
-Only `model` is needed. These are the lines people change:
-
-| Line | When you change it |
+| Where | Example |
 |---|---|
-| `model` | another model: [which ones run](models.md), [what fits on your GPU](memory.md) |
-| `host` | `0.0.0.0` when other machines should reach Ember. Set a key then |
-| `port` | 8000 is taken, or you want a second server |
-| `api-key` | with `host: 0.0.0.0`. `ember config` puts a new random key there each time; take away the `#` |
-| `models-dir` | the home disk is small: models go to this folder instead |
-| `max-seq` | to have the same length on every machine; without it Ember takes what fits, up to 65,536 on a GPU |
-| `max-tokens` | long replies get cut, or you want short ones |
-| `sleep-after` | `off`: always on the GPU, the first reply after a break is quicker. A number: the GPU is free for others after so many seconds |
+| in the config file | `turn: 5` |
+| as a flag | `ember serve --turn 5` |
+| in the environment | `EMBER_TURN=5` |
 
-- **A key in the file** can be read by whoever can read the file: `chmod 600 ember.yaml`, and do not commit it. Ember warns you if others can read it. To keep it out of the file, set `EMBER_API_KEY` instead.
-- **A mistake** is found before anything is loaded: `ember.yaml, line 3: there is no setting 'prot' at the top; did you mean 'port'?`
-- **For once something else:** a flag has the same name and wins over the file: `ember serve -d --port 9000`
+`ember config --all` prints them all as a file, with their defaults.
 
-## More memory for conversations
+**These are explained on [the config file](config-file.md#each-line-explained):** `model`, `host`, `port`, `api-key`, `models-dir`, `max-seq`, `max-tokens`, `sleep-after`.
 
-Ember chooses this by itself. To fix it, for example for a coding agent with gpt-oss-20b on 24 GB:
-
-```yaml
-model: openai/gpt-oss-20b
-max-seq: 65536                 # longest conversation
-kv-cache-mb: 6300              # room for all conversations: about 2 of 65,536 tokens with this model
-prefix-cache-mb: 6300          # how much of it finished ones may keep for their next turn
-```
-
-Every model needs a different amount: take these lines out when you change the model. More: [Memory](memory.md).
-
-## Several models
-
-With more than one, `models:` is a list, and each can have settings of its own:
-
-```yaml
-models:
-  - model: Qwen/Qwen2.5-7B-Instruct
-    name: big                 # what requests call it
-    quant: q4
-  - model: Qwen/Qwen2.5-0.5B-Instruct
-    name: small
-    sleep-after: 60
-kv-cache-mb: 1024             # for each of them
-```
-
-The same without a file: `ember serve "Qwen/Qwen2.5-7B-Instruct,name=big,quant=q4" "Qwen/Qwen2.5-0.5B-Instruct,name=small,sleep-after=60" --kv-cache-mb 1024`
-
-A request names the model it wants. If they do not all fit on the GPU, the one unused for longest makes room; if two are busy at once, they take turns of `turn` seconds.
-
-## Every other setting
-
-You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`) and in the environment (`EMBER_TURN=5`). `ember config --all` prints them as a file.
-
-**Server**
+## Server
 
 | Setting | What it does |
 |---|---|
@@ -88,7 +23,7 @@ You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`)
 | `requests-at-once` | Limit for each key without its own (default: none) |
 | `log-requests` | A line in the server's output when a request comes, every 10 seconds while it runs, and when it is done; never any of its text. Default: `true`. |
 
-**How models run**
+## How models run
 
 | Setting | What it does |
 |---|---|
@@ -101,7 +36,7 @@ You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`)
 | `prefill-chunk` | Prompt tokens read per step (default: 8192 on cuda, 256 on cpu) |
 | `warmup` | Run every step shape once before serving (default: true on cuda) |
 
-**Memory**
+## Memory
 
 | Setting | What it does |
 |---|---|
@@ -112,7 +47,7 @@ You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`)
 | `ram-reserve-mb` | With less RAM than this available, sleeping models move to files on disk, the longest unused first (default: a tenth of the RAM; 0 = never) |
 | `turn` | Several busy models that do not fit together: seconds each holds the GPU while another waits. Default: `2`. |
 
-**Speculative decoding**
+## Speculative decoding
 
 | Setting | What it does |
 |---|---|
@@ -120,7 +55,7 @@ You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`)
 | `spec-k` | Most tokens guessed per round (default: ngram 15 on cuda, 8 on cpu; a draft model 7, 4) |
 | `fixed-k` | Always guess spec-k tokens, instead of as many as pay. Default: `false`. |
 
-**Replies, where a request does not say it itself**
+## Replies, where a request does not say it itself
 
 | Setting | What it does |
 |---|---|
@@ -131,7 +66,9 @@ You rarely need these. They work in the file (`turn: 5`), as a flag (`--turn 5`)
 | `repetition-penalty` | Above 1: tokens that were there already get less likely (default: the model's own) |
 | `seed` | The same number gives the same random choices. |
 
-**Which one counts,** the strongest first: a model's own entry on the command line (`"Qwen/Qwen2.5-1.5B-Instruct,quant=q4"`), a flag, the file, the environment, Ember's default. In the file, a model's own entry wins over the top.
+## Which one counts
+
+The strongest first: a model's own entry on the command line (`"Qwen/Qwen2.5-1.5B-Instruct,quant=q4"`), a flag, the file, the environment, Ember's default. In the file, a model's own entry wins over the top.
 
 ## Environment variables without a setting
 

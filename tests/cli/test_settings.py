@@ -149,8 +149,13 @@ def test_a_key_is_never_shown(tmp_path):
     assert "s3cr3t" not in error(tmp_path, "api-key: s3cr3t-s3cr3t-s3cr3t\nport: x\n")
 
 
-def test_docs_show_the_default_file():
+def test_docs_show_the_default_file(tmp_path):
     from pathlib import Path
-    page = (Path(__file__).resolve().parents[2] / "docs/configuration.md").read_text()
-    assert default_file().strip() in page, "docs/configuration.md is old: put in what `ember config` prints"
-    assert [s.name for s in TABLE if f"`{s.name}`" not in page] == []
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    page = (docs / "config-file.md").read_text()
+    assert default_file().strip() in page, "docs/config-file.md is old: put in what `ember config` prints"
+    assert [s.name for s in TABLE if f"`{s.name}`" not in (docs / "configuration.md").read_text()] == []
+    files = re.findall(r"^```yaml\n(.*?)^```", page, re.M | re.S)
+    assert len(files) > 12
+    for text in files:                                      # every example is a file Ember takes
+        read_file(write(tmp_path, text))

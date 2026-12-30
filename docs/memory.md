@@ -85,4 +85,4 @@ Try these in this order:
 2. **A smaller `--max-seq`** with a smaller `--kv-cache-mb`.
 3. **A smaller model.** Ember without memory for conversations is slow for agents.
 
-Several models at once: [several models](configuration.md#several-models). They take turns, and the idle ones sleep in RAM.
+Several models at once: [several models](config-file.md#several-models). They take turns, and the idle ones sleep in RAM.

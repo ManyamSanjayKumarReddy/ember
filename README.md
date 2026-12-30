@@ -3,11 +3,11 @@
 **Run coding agents on your own GPU. Know why when something goes wrong.** Ember runs open models on your NVIDIA GPU, for agents, your own apps, or a chat. It reads only what is new in a long conversation, and tells you why when something is slow.
 
 ```bash
-curl -fsSL https://ember.theskilledguru.com/install.sh | sh
+pip install ember-llm
 ember serve openai/gpt-oss-20b -d
 ```
 
-`ember chat` talks to it in the terminal. Or open <http://localhost:8000>, or use `http://localhost:8000/v1` like OpenAI's API. This model needs a card with 24 GB, where [Qwen3.6-27B](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md#which-model) runs too, more slowly; [smaller ones, and machines without a GPU](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) work too. The installer needs no Python environment; [`pip install ember-llm`](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md#other-ways-to-install) works as well.
+`ember chat` talks to it in the terminal. Or open <http://localhost:8000>, or use `http://localhost:8000/v1` like OpenAI's API. This model needs a card with 24 GB, where [Qwen3.6-27B](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md#which-model) runs too, more slowly; [smaller ones, and machines without a GPU](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) work too. Install it into a [Python environment](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md#1-install).
 
 ## Connect a coding agent
 
@@ -49,7 +49,7 @@ For a large service on many GPUs, use vLLM. [All results, where Ember loses, and
 
 | Start | Use | Look up |
 |---|---|---|
-| [Quickstart](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) | [Coding agents](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md) | [Configuration](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/configuration.md) |
+| [Quickstart](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/quickstart.md) | [Coding agents](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/agents.md) | [The config file](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/config-file.md), [all settings](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/configuration.md) |
 | [Models](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/models.md) | [Chat and your own apps](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/apps.md) | [API](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/api.md) |
 | [Memory](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/memory.md) | [Docker](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/docker.md) | [Troubleshooting](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/docs/troubleshooting.md) |
 | | [Examples](https://github.com/ManyamSanjayKumarReddy/ember/blob/main/examples/README.md) | |
@@ -71,7 +71,7 @@ python -m pytest tests/cli/test_settings.py    # one file at a time; many need m
 | `rust/` | the CPU's kernels |
 | `tests/` | the same folders as `ember/` |
 | `docs/`, `examples/`, `benchmarks/` | guides, small programs, measurements |
-| `docker/`, `scripts/` | the images, the installer, and `build_wheel.sh`, which makes the wheel |
+| `docker/`, `scripts/` | the images, and `build_wheel.sh`, which makes the wheel |
 
 ## License
 

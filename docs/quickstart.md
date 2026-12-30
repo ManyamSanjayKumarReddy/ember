@@ -7,23 +7,33 @@ From nothing to a coding agent that uses your own model. Steps 1 to 3 are enough
 | Part | What it must be |
 |---|---|
 | **System** | Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8 and later) |
+| **Python** | 3.10 or newer |
 | **CPU** | x86-64, from 2013 or later (AVX2) |
 | **GPU** (optional) | NVIDIA, 2020 or later: RTX 30, A10, L4, A100, H100 and newer (compute capability 8.0+) |
-| **Disk** | @GPU@ with a GPU, @CPU@ without; and the model: 1 to 20 GB |
+| **Disk** | 6 GB with a GPU, about 2 GB for the CPU version; and the model: 1 to 20 GB |
 
 ## 1. Install
 
+Make a Python environment, then install Ember into it. With `pip`:
+
 ```bash
-curl -fsSL https://ember.theskilledguru.com/install.sh | sh
+python3 -m venv env            # Ubuntu and Debian may first need: sudo apt install python3-venv
+source env/bin/activate
+pip install ember-llm
 ```
 
-One command, for GPU and CPU. You need no Python environment: the installer makes one for Ember alone, and puts the command `ember` where every terminal finds it.
+Or with [uv](https://docs.astral.sh/uv/), which is faster and picks the PyTorch that fits your GPU's driver:
 
-- **It picks the right version** for your GPU and its driver, or the small CPU version.
-- **It looks at the disk first.** If your home has too little room, it takes another disk that has, such as `/data`, for Ember and for the models. `EMBER_DIR=/data/ember` before `sh` chooses the place yourself.
-- **Update:** run the same command again. **Remove:** `curl -fsSL https://ember.theskilledguru.com/install.sh | sh -s -- --remove`
+```bash
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+uv pip install ember-llm --torch-backend=auto
+```
 
-You want to read it first, or use `pip`? [Other ways to install](#other-ways-to-install).
+- **No GPU:** `pip install ember-llm --extra-index-url https://download.pytorch.org/whl/cpu` gets the small CPU version of PyTorch.
+- **A new terminal** does not know the environment yet: run the `source` line there again. That is so for everything installed with `pip`.
+- **"No space left on device":** make the environment on a larger disk, `python3 -m venv /data/env`, and install with `pip install --no-cache-dir ember-llm`: otherwise pip keeps a second copy of what it downloads.
+- **You prefer containers?** [Docker](docker.md).
 
 ## 2. Start a model
 
@@ -107,7 +117,7 @@ Then start it. In a folder with an `ember.yaml`, that is all you type:
 ember serve -d
 ```
 
-[The whole file, explained](configuration.md).
+[Every line explained, and ready-made files](config-file.md).
 
 ## 6. Let other machines in
 
@@ -138,20 +148,4 @@ does not know the architecture. Ready-made AWQ and GPTQ files are not read: Embe
 **4 bits:** `--quant q4` makes the weights a quarter as large and one user's reply about 2.5 times as fast on a GPU, for a small loss of quality (Qwen2.5-1.5B: perplexity 12.36 instead of 11.72). They are made at the first start
 (1 to 4 minutes) and kept in `~/.cache/ember`, or in your `models-dir`. When a model does not fit in 16 bits, or would leave little room for long conversations, Ember does this by itself; `--quant none` keeps 16 bits.
 
-## Other ways to install
-
-**With pip,** if you want Ember in an environment of your own, for example to [use it inside a program](apps.md):
-
-```bash
-python3 -m venv env && . env/bin/activate      # Ubuntu and Debian may first need: sudo apt install python3-venv
-pip install "ember-llm[gpu]"
-```
-
-- **No GPU:** `pip install ember-llm --extra-index-url https://download.pytorch.org/whl/cpu` gets the small CPU version of PyTorch.
-- **Every new terminal** must activate the environment again (`. env/bin/activate`), or you make one link: `sudo ln -s "$PWD/env/bin/ember" /usr/local/bin/ember`
-- **"No space left on device":** pip keeps a second copy of what it downloads. `pip install --no-cache-dir "ember-llm[gpu]"` does not, and an environment on another disk (`python3 -m venv /data/env`) takes the rest there.
-- `[gpu]` adds a small C compiler. Ember's GPU kernels need one the first time they run; with `gcc` on the machine, `ember-llm` is enough.
-
-**With Docker:** [the images](docker.md). **To read the installer first:** [`scripts/install.sh`](../scripts/install.sh).
-
-Next: [what fits on your GPU](memory.md) · [all settings](configuration.md) · [Docker](docker.md) · [several models on one GPU](configuration.md#several-models)
+Next: [what fits on your GPU](memory.md) · [the config file](config-file.md) · [Docker](docker.md) · [several models on one GPU](config-file.md#several-models)

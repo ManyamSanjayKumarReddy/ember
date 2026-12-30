@@ -10,7 +10,8 @@ FROM docker.io/library/python:3.12-slim-bookworm
 # PyTorch first: this layer is large and changes rarely. The CPU build is a tenth of the CUDA build.
 RUN pip install --no-cache-dir torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
 COPY dist/*.whl /tmp/
-RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl
+# (without the C compiler: it is for GPU kernels only)
+RUN pip install --no-cache-dir /tmp/*.whl && pip uninstall -y -q ziglang && rm /tmp/*.whl
 # The cache holds downloaded models: a volume there keeps them.
 RUN useradd --create-home ember && install -d -o ember -g ember /home/ember/.cache
 USER ember

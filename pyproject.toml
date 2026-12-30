@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ember-llm"          # `ember` is somebody else's on PyPI; the command and the package are called ember
-version = "0.1.0rc9"
+version = "0.1.0rc10"
 description = "A small, readable LLM inference engine for CPU and GPU, built from scratch"
 readme = "README.md"
 license = "Apache-2.0"
@@ -25,6 +25,7 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "huggingface_hub>=0.30",  # models by name (Step 113); `tokenizers` installs it anyway
+    "ziglang>=0.13",  # a C compiler for Triton's launchers, where there is no gcc (Step 116); for everybody since Step 132
     "pyyaml>=5.1",  # settings file (Step 114); `huggingface_hub` installs it anyway
 ]
 
@@ -38,7 +39,7 @@ Issues = "https://github.com/ManyamSanjayKumarReddy/ember/issues"
 ember = "ember.cli.main:main"
 
 [project.optional-dependencies]
-gpu = ["ziglang>=0.13"]  # a C compiler for Triton's launchers, where there is no gcc (Step 116)
+gpu = []  # until rc9 the C compiler; the name still works
 dev = ["transformers", "openai", "pytest", "httpx", "gguf"]
 
 # The Rust kernels become ember/ember_rs.abi3.so; the C++ and CUDA kernels are built before (scripts/build_wheel.sh) and only packed.

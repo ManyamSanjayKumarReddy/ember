@@ -4,15 +4,15 @@ Ember says at the start what it chose, why, and which setting changes it. Read t
 
 | Message or problem | What to do |
 |---|---|
-| **no usable NVIDIA GPU**, but there is one | The driver is older than PyTorch's CUDA. Compare the "CUDA Version" that `nvidia-smi` shows with `python -c "import torch; print(torch.version.cuda)"`. The [installer](quickstart.md#1-install) picks a PyTorch that fits. With `pip`: update the driver, or `pip install torch --index-url https://download.pytorch.org/whl/cu126` |
+| **no usable NVIDIA GPU**, but there is one | The driver is older than PyTorch's CUDA. Compare the "CUDA Version" that `nvidia-smi` shows with `python -c "import torch; print(torch.version.cuda)"`. Update the driver, or let uv pick a PyTorch that fits: `uv pip install ember-llm --torch-backend=auto`. With `pip`: `pip install torch --index-url https://download.pytorch.org/whl/cu126` |
 | **PyTorch was installed without CUDA** | `pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu126` |
 | **Ember's GPU kernels need a C compiler** | `pip install ziglang`, or `apt install gcc` |
 | **Python.h is missing** | `apt install python3-dev` (for your Python's version), or use a Python from uv, conda or python.org |
 | **this CPU has no AVX2 …** | The CPU is older than 2013, or a virtual machine hides what it can. For QEMU and Proxmox choose the CPU type `host` |
 | **needs access: gated model** | Accept the licence on the model's page, then `huggingface-cli login` or set `HF_TOKEN` |
 | **needs … GB on disk** | Ember names a disk with room, if there is one, and the command that uses it. In the settings file: `models-dir: /other/disk/models` |
-| **No space left on device**, while installing | PyTorch and NVIDIA's libraries are large. The [installer](quickstart.md#1-install) takes another disk by itself; for `pip` see [other ways to install](quickstart.md#other-ways-to-install) |
-| **ember: command not found** | With `pip`, the environment is not active in this terminal: [other ways to install](quickstart.md#other-ways-to-install). With the installer: open a new terminal |
+| **No space left on device**, while installing | PyTorch and NVIDIA's libraries take about 6 GB. Make the environment on a larger disk, `python3 -m venv /data/env`, and use `pip install --no-cache-dir ember-llm` |
+| **ember: command not found** | The Python environment is not active in this terminal: `source env/bin/activate` (or `source .venv/bin/activate`), in the folder where you made it |
 | **port … is taken** | `ember ps` shows whether it is Ember, `ember stop` stops it; or `--port 8001` |
 | **it did not start** (`ember serve -d`) | The reason is above that line, and in `ember logs` |
 | **the terminal prints `35;64;38M…`** after OpenCode | OpenCode left the mouse reports on when it ended. Type `reset` and Enter |

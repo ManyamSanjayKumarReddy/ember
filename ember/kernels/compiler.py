@@ -1,7 +1,7 @@
 """A C compiler for Triton (BUILD_LOG Step 116).
 
 For each GPU kernel Triton writes a small C launcher and compiles it on first use: with $CC, gcc or clang. A machine that only runs
-models may have none. The package `ziglang` (`pip install 'ember-llm[gpu]'`) is a whole C compiler in a wheel; Triton wants the path of one
+models may have none. The package `ziglang` (installed with Ember) is a whole C compiler in a wheel; Triton wants the path of one
 program, so it gets a two-line script that starts it.
 """
 from __future__ import annotations
