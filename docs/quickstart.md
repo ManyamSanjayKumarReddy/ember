@@ -65,6 +65,7 @@ The first start downloads the model (14, 3 and 1 GB) and takes some minutes. The
 |---|---|
 | `ember ps` | which servers are running |
 | `ember logs -f` | what the server is doing now; Ctrl+C ends the view, not the server |
+| `ember logs --totals` | all requests since the start in numbers, and the three that cost the most |
 | `ember stop` | stops it |
 | `ember restart` | stops it and starts it again; `--config ember.yaml` gives it the settings of that file |
 
@@ -85,7 +86,7 @@ curl http://localhost:8000/v1/chat/completions \
 `ember logs` shows every request, with numbers only, never your text:
 
 ```
-12:04:31 #1 openai/gpt-oss-20b: started, prompt of 74 tokens
+12:04:31 #1 openai/gpt-oss-20b: started, prompt of 74 tokens, room for 65,536
 12:04:35 #1 openai/gpt-oss-20b: done in 4.1 s, read 74 tokens in 0.1 s (0 from cache), wrote 252 tokens at 63 per second
 ```
 

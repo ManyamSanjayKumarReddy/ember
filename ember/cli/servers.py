@@ -263,6 +263,34 @@ def logs(port: int | None = None, follow: bool = False, lines: int = 50) -> None
         print()
 
 
+def totals(port: int | None = None) -> None:
+    """Step 134: what the requests cost since the server started, and the most expensive ones. With keys: those of the key found here."""
+    from .connect import ask, open_door
+    url = pick(port, "logs --totals")["url"]
+    print(tell(ask(url, "/v1/requests", open_door(url)[1])))
+
+
+def tell(d: dict) -> str:
+    """`GET /v1/requests` in words. The place of a change in the prompt has the user's text: left out, as in the log."""
+    t = d["totals"]
+    if not t["requests"]:
+        return "No request is done yet."
+    p, s = t["prompt"], t["seconds"]
+    out = [f"{t['requests']:,} request{'s' * (t['requests'] != 1)} since the start",
+           f"  prompts   {p['tokens']:,} tokens, {p['from_cache']:,} from cache ({p['from_cache'] / max(1, p['tokens']):.0%}), {p['read']:,} read in {s['read']:.1f} s",
+           f"  replies   {t['reply']['tokens']:,} tokens in {s['wrote']:.1f} s"]
+    if p["read_again"]:
+        out.append(f"  again     {p['read_again']:,} of the tokens that were read were known already ({p['read_again'] / max(1, p['read']):.0%})")
+    out.append("The most expensive:")
+    for r in d["most_expensive"]:
+        rs = r["seconds"]
+        out.append(f"  {time.strftime('%H:%M:%S', time.localtime(r['time']))}  {rs['read'] + rs['wrote']:.1f} s: read {r['prompt']['read']:,} of {r['prompt']['tokens']:,} "
+                   f"tokens in {rs['read']:.1f} s, wrote {r['reply']['tokens']:,} in {rs['wrote']:.1f} s")
+        if "read_again" in r:
+            out.append(f"            {r['read_again'].split(' The place, in this prompt')[0]}")
+    return "\n".join(out)
+
+
 def _more(path: Path, at: int, out, but: str | None = None) -> int:
     with open(path, "rb") as f:
         f.seek(at)

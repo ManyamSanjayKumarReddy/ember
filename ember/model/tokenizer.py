@@ -133,6 +133,12 @@ class Tokenizer:
         # must not add them a second time here.
         return self.encode(self.apply_chat_template(messages, tools=tools, **more), add_special_tokens=False)
 
+    def next_start(self, messages: list[dict], reply: dict, tools: list | None = None, **more) -> list[int] | None:
+        """How the next prompt begins if the user answers `reply`, up to where the new message goes (Step 137). None: the template does not show it."""
+        new = "[the user's next message 7f3a91]"
+        text = self.apply_chat_template([*messages, reply, {"role": "user", "content": new}], tools=tools, **more)
+        return self.encode(text[:text.index(new)], add_special_tokens=False) if new in text else None
+
 
 def _raise(message: str):
     raise ValueError(message)

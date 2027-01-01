@@ -91,6 +91,17 @@ PREFIX_WAIT_MIN = int(os.environ.get("EMBER_PREFIX_WAIT", "256"))   # Step 80e; 
 MIXED_CHUNK = int(os.environ.get("EMBER_MIXED_CHUNK", "2048") or 0)
 
 
+# Step 136: while several prompts are read, up to 1/this of a step's prompt rows go to the ones with the least left to read; the rest goes
+# to the oldest, as before, so a long prompt never stops. A 64-token request behind four prompts of 16,000 tokens waited for all four.
+# 0: only the oldest first.
+QUICK_SHARE = int(os.environ.get("EMBER_QUICK_SHARE", "4") or 0)
+
+
+# Step 137: what is read ahead while nobody waits is read in steps of at most this many tokens (and a quarter of the prefill chunk: 64
+# on a CPU), because a request that comes meanwhile has to wait until the running step ends.
+BACKGROUND_CHUNK = int(os.environ.get("EMBER_BACKGROUND_CHUNK", "1024"))
+
+
 SPEC_USERS = 64          # Step 107: with more users than this nobody's text is guessed (a step is then no longer mostly reading)
 PROBE_GAP = (16, 256)    # a drafter that costs time: plain steps before guessing is tried again, doubled up to the second
 PROBE = (3, 4)           # a trial: rounds, and the most users that take part (Step 110)
@@ -543,6 +554,12 @@ class Engine:
             m.forward_batch([(list(range(10, 10 + n)), m.new_cache(), 0) for _ in shape], on_device=True)
             rows *= 2
 
+    def clean_up(self) -> None:
+        """Let go of cancelled requests now, not at the next step."""
+        self._cleanup()
+        if not self.running:
+            self._chain = None                  # a last token that nobody wants
+
     def _cleanup(self) -> None:
         ended = [s for s in self.running if s.done or s.cancelled]
         for seq in ended:
@@ -566,7 +583,7 @@ class Engine:
         """One iteration: every running sequence advances by one forward pass.
 
         Decoding sequences contribute 1 token each; the rest of the token
-        budget goes to prompt chunks of prefilling sequences, oldest first.
+        budget goes to prompt chunks of prefilling sequences (`_share`).
         Returns False if there was nothing to do.
         """
         t0 = time.perf_counter()
@@ -598,18 +615,19 @@ class Engine:
                 budget -= 1
         if MIXED_CHUNK and batch:           # Step 88: others are decoding: a smaller prompt share
             budget = min(budget, MIXED_CHUNK)
+        if any(s.background for s in self.running):
+            budget = min(budget, BACKGROUND_CHUNK, self.prefill_chunk // 4)
         budget = max(budget, 16)   # always make some progress on waiting prompts
-        for seq in self.running:
-            if seq.prefilling and budget > 0:
-                tokens = seq.next_tokens(budget)
-                batch.append((seq, tokens))
-                budget -= len(tokens)
+        for seq, n in self._share(budget):
+            batch.append((seq, seq.next_tokens(n)))
 
         t1 = time.perf_counter()
         self._take_events()                 # Step 86c: drop a stale pair (an eager step records none)
         logits = self.model.forward_batch(
             [(tokens, seq.cache, seq.computed) for seq, tokens in batch], on_device=True,
             raw=self._raw_ok([seq for seq, _ in batch]))
+        if self.model.device.type == "cuda" and any(s.background for s in self.running):
+            torch.cuda.synchronize()        # a step in the middle of a prompt is only launched: without this many would be, and a request waits for all
         due = [i for i, (seq, tokens) in enumerate(batch) if seq.feed(len(tokens))]
         if due and len(due) == len(batch) and self._async_ok([seq for seq, _ in batch]):
             # Step 80b: every sequence got a token; keep them on the device and handle them in the next call, after
@@ -643,6 +661,25 @@ class Engine:
                   f"{sum(rows)} {sum(r for r in rows if r > 1)} {n_waiting} {len(self.waiting)} {len(pool.free)} "
                   f"{len(pool.idle)}", file=sys.stderr, flush=True)
         return True
+
+    def _share(self, budget: int) -> list[tuple[Sequence, int]]:
+        """Who reads how many prompt tokens in this step: first the prompts that end within the quick share (Step 136), then oldest first."""
+        filling = [s for s in self.running if s.prefilling]
+        part = {}
+        if QUICK_SHARE and len(filling) > 1:
+            quick = budget // QUICK_SHARE
+            for seq in sorted(filling, key=lambda s: s.fill - s.computed):
+                left = seq.fill - seq.computed
+                if left > quick:
+                    break
+                part[seq] = len(seq.next_tokens(left))          # (a hybrid model's piece ends where a state is saved)
+                quick -= part[seq]
+                budget -= part[seq]
+        for seq in filling:
+            if seq not in part and budget > 0:
+                part[seq] = len(seq.next_tokens(budget))
+                budget -= part[seq]
+        return [(seq, part[seq]) for seq in filling if seq in part]
 
     def _log_step(self, t0, t1, t2, batch, n_waiting) -> None:
         import sys

@@ -29,6 +29,7 @@ class Metrics:
         self.sleeps = {"idle": 0, "request": 0, "room": 0,     # room: another model needed its place
                        "ram": 0, "deep_ram": 0, "deep_request": 0}      # RAM was short; deep_...: went into deep sleep
         self.pauses = 0
+        self.ahead_tokens = 0                   # read while nobody waited (Step 137)
 
 
 def _num(x) -> str:

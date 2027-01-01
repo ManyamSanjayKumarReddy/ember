@@ -51,12 +51,16 @@ def open_door(url: str) -> tuple[list[dict], str | None, str | None]:
     return models, key, "{file:%s}" % path
 
 
+def ask(url: str, path: str, key: str | None) -> dict:
+    req = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {key}"} if key else {})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
 def served(url: str, key: str | None) -> list[dict]:
     """The models of the server at `url`."""
-    req = urllib.request.Request(f"{url}/v1/models", headers={"Authorization": f"Bearer {key}"} if key else {})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            models = json.load(r)["data"]
+        models = ask(url, "/v1/models", key)["data"]
     except urllib.error.HTTPError as e:
         if e.code == 401:
             raise WrongKey(f"the server at {url} wants a key, the one it was started with. Set it here, for this command and for OpenCode: "

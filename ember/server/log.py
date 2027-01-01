@@ -29,8 +29,9 @@ class RequestLog:
         if self.on:
             print(f"{time.strftime('%H:%M:%S')} {line}", file=sys.stderr, flush=True)
 
-    def start(self, model: str, prompt: int) -> "Line":
-        return Line(self, f"#{next(self.numbers)} {model}", prompt)
+    def start(self, model: str, prompt: int, room: int) -> "Line":
+        """room: what a conversation can have here, prompt and reply together."""
+        return Line(self, f"#{next(self.numbers)} {model}", prompt, room)
 
     def refused(self, method: str, path: str, status: int, why: str) -> None:
         self.say(f"refused, {status}: {method} {clean(path, 80)}: {clean(why)}")
@@ -39,10 +40,10 @@ class RequestLog:
 class Line:
     """One request's lines."""
 
-    def __init__(self, log: RequestLog, who: str, prompt: int):
+    def __init__(self, log: RequestLog, who: str, prompt: int, room: int):
         self.log, self.who, self.ended = log, who, False
         self.prompt, self.timer = prompt, None
-        log.say(f"{who}: started, prompt of {many(prompt, 'token')}")
+        log.say(f"{who}: started, prompt of {many(prompt, 'token')}, room for {room:,}")
 
     def watch(self, req) -> None:
         """Every ten seconds a line about `req` (scheduler.Request), also while nothing comes out of it: a tool call is sent when it is whole."""
@@ -55,6 +56,10 @@ class Line:
         written = len(req.seq.history) - self.prompt if req.seq is not None else 0
         self.log.say(f"{self.who}: " + (f"writing, {many(written, 'token')} so far" if written > 0 else "reading the prompt, or waiting for its turn"))
         self.watch(req)
+
+    def changed(self, known: int, at: int) -> None:
+        """Said before the prompt is read (report.Reports.changed)."""
+        self.log.say(f"{self.who}: the prompt changed at token {at:,}, so about {known:,} known tokens behind it are read again")
 
     def _end(self) -> None:
         self.ended = True
@@ -69,6 +74,10 @@ class Line:
         end = {"stop": "", "tool_calls": ", tool call", "length": ", cut: it reached max_tokens or the end of the conversation's room"}.get(finish, f", {finish}")
         self.log.say(f"{self.who}: done in {s['total']:.1f} s{before}, read {many(p['read'], 'token')} in {s['read']:.1f} s ({p['from_cache']:,} from cache), "
                      f"wrote {many(w['tokens'], 'token')}" + (f" at {w['per_second']:.0f} per second" if w["tokens"] > 1 else "") + end)
+
+    def ahead(self, read: int, seconds: float) -> None:
+        """Step 137."""
+        self.log.say(f"{self.who}: read {many(read, 'token')} ahead for the next message in {seconds:.1f} s")
 
     def left(self) -> None:
         """The client hung up, or the request failed."""

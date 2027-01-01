@@ -90,6 +90,7 @@ The `usage` of every reply has a part `ember`, and `GET /v1/requests` lists the 
 
 - `waited`: for other requests; `woke`: until the sleeping model was back; `read`: the prompt; `wrote`: the reply. `at_once`: most requests computed together with it.
 - `read_again` is there when text that was known had to be read once more. The causes: something changed near the start of the prompt (often a date or a time: move it to the end), there was no room to keep the conversation, no state was saved before the change ([Qwen3.5 to 3.8](memory.md#saved-states)), or the model had been unloaded.
+- `GET /v1/requests` also has `totals`, all your finished requests since the server started, and `most_expensive`, the three that took the most seconds to read and write. `totals.prompt.read_again` counts the known tokens that were read once more. In a terminal: `ember logs --totals`.
 - Only your own requests count: with API keys, nobody learns about another key's prompts. The server's own output has numbers only, never any text ([the log](#what-the-server-prints)).
 
 ## What the server prints
@@ -97,11 +98,21 @@ The `usage` of every reply has a part `ember`, and `GET /v1/requests` lists the 
 A line when a request comes, one every 10 seconds while it runs, and one when it is done or refused:
 
 ```
-12:04:31 #7 openai/gpt-oss-20b: started, prompt of 6,204 tokens
+12:04:31 #7 openai/gpt-oss-20b: started, prompt of 6,204 tokens, room for 65,536
 12:04:41 #7 openai/gpt-oss-20b: writing, 590 tokens so far
 12:04:44 #7 openai/gpt-oss-20b: done in 13.2 s, read 204 tokens in 0.2 s (6,000 from cache), wrote 815 tokens at 63 per second, tool call
 12:05:02 refused, 401: GET /v1/requests: No API key, or a wrong one
 ```
+
+`room` is the longest conversation this server takes, prompt and reply together (`--max-seq`).
+
+If a prompt is an earlier one with a change in it, a second line says so **before** the prompt is read, so that you can stop the agent:
+
+```
+12:06:10 #9 openai/gpt-oss-20b: the prompt changed at token 795, so about 8,912 known tokens behind it are read again
+```
+
+It comes from 1,024 such tokens on. `GET /v1/requests` shows the place, once the request is done.
 
 `--no-log-requests` turns it off (in the file: `log-requests: false`). To keep it: `ember serve ... 2>> ember.log`.
 

@@ -43,6 +43,7 @@ Every setting works in three ways, with the same name:
 | `kv-cache-mb` | Memory for running conversations and those kept for their next turn (default: one model on a GPU: room for up to 3 of the longest; else 2048) |
 | `prefix-cache-mb` | How much of it finished conversations may keep, so that their next turn is not read again; 0 = none (default: one model on a GPU: all of it; else 512) |
 | `kv-ram-mb` | RAM for conversations that leave the GPU (default: up to 4096 if the model can sleep, on a CPU up to prefix-cache-mb, else 0) |
+| `read-ahead` | Models that drop the thinking of earlier turns (gpt-oss, Qwen3): read the changed conversation while the user types, not after. Default: `true`. |
 | `gpu-mb` | Several models: what those awake at once may take (default: all that is free) |
 | `ram-reserve-mb` | With less RAM than this available, sleeping models move to files on disk, the longest unused first (default: a tenth of the RAM; 0 = never) |
 | `turn` | Several busy models that do not fit together: seconds each holds the GPU while another waits. Default: `2`. |

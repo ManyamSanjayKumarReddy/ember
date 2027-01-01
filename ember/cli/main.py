@@ -388,7 +388,7 @@ def _serve(args, models, keys, note, background):
     if os.environ.get("EMBER_SYNC_DEBUG") == "1" and any(a.device == "cuda" for a in models):
         _sync_debug()
     app = create_app(hosts, limit_bytes=args.gpu_mb * 2**20 if args.gpu_mb else None, turn=args.turn,
-                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys, log=RequestLog(args.log_requests))
+                     ram_reserve=args.ram_reserve_mb * 2**20 if args.ram_reserve_mb is not None else None, keys=keys, log=RequestLog(args.log_requests), read_ahead=args.read_ahead)
     names, agent = [h.name for h in hosts], any(h.max_seq >= AGENT for h in hosts)
     where = f"conversations up to {hosts[0].max_seq:,} tokens" if len(hosts) == 1 else ""
 
@@ -527,6 +527,8 @@ def cmd_stop(args):
 
 def cmd_logs(args):
     from . import servers
+    if args.totals:
+        return servers.totals(args.port)
     servers.logs(args.port, args.follow, args.lines)
 
 
@@ -600,6 +602,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("port", nargs="?", type=int, help="which one, when several are running")
     p.add_argument("-f", "--follow", action="store_true", help="go on showing new lines (Ctrl+C ends that, not the server)")
     p.add_argument("-n", "--lines", type=int, default=50, help="how many of the last lines (default: %(default)s)")
+    p.add_argument("--totals", action="store_true", help="instead: all requests since the start in numbers, and the three that cost the most")
     p.set_defaults(func=cmd_logs)
 
     p = sub.add_parser("stop", help="stop a server")

@@ -189,7 +189,7 @@ def test_admission_waits_for_shared_prefix():
         for s in seqs:
             eng.submit(s)
         eng.step()
-        admitted_together = [s.cache is not None for s in seqs]
+        admitted_together = [s.cache is not None or s.done for s in seqs]      # (since Step 136 c is read at once, and its reply is empty)
         while eng.has_work():
             eng.step()
         texts = ["".join(x.text for x in s.drain()) for s in seqs]

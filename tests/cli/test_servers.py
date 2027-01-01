@@ -246,3 +246,14 @@ def test_config_file_with_a_key_is_private(tmp_path):
         with open(f, "w") as out:
             subprocess.run([sys.executable, "-m", "ember.cli.main", "config", *flag], cwd=root, stdout=out, check=True)
         assert f.stat().st_mode & 0o777 == 0o600 and "api-key:" in f.read_text()
+
+
+def test_totals_in_words():
+    """Step 134. Numbers and the cause, never the text at the place of the change."""
+    none = {"requests": 0, "seconds": {}, "prompt": {}, "reply": {}}
+    assert servers.tell({"totals": none, "most_expensive": []}) == "No request is done yet."
+    r = {"time": 0, "seconds": {"read": 6.9, "wrote": 1.0}, "prompt": {"read": 25503, "tokens": 40000}, "reply": {"tokens": 60},
+         "read_again": 'about 9 tokens: the prompt changed at token 7. The place, in this prompt: "secret"'}
+    said = servers.tell({"totals": {"requests": 44, "seconds": {"waited": 0, "woke": 0, "read": 28.3, "wrote": 95.0},
+                                    "prompt": {"tokens": 1000, "from_cache": 920, "read": 80, "read_again": 40}, "reply": {"tokens": 5000}}, "most_expensive": [r]})
+    assert "44 requests" in said and "(92%)" in said and "(50%)" in said and "7.9 s: read 25,503 of 40,000" in said and "changed at token 7" in said and "secret" not in said

@@ -148,6 +148,8 @@ TABLE = [
       "else 0)", per_model=True, serve_only=True),
     S("sleep-after", 300.0, seconds_or_off, "seconds without requests before a model leaves the GPU for RAM (on a CPU: RAM for a file); the next request wakes it. "
       "off = never", per_model=True, serve_only=True),
+    S("read-ahead", True, flag, "models that drop the thinking of earlier turns (gpt-oss, Qwen3): read the changed conversation while the user types, not after",
+      serve_only=True),
     S("gpu-mb", None, integer(1), "several models: what those awake at once may take (default: all that is free)", serve_only=True),
     S("ram-reserve-mb", None, integer(0), "with less RAM than this available, sleeping models move to files on disk, the longest unused first "
       "(default: a tenth of the RAM; 0 = never)", serve_only=True),

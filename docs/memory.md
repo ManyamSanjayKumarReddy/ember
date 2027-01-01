@@ -59,6 +59,16 @@ An agent sends the whole conversation again at every step. Ember finds the part 
 
 Conversations are also kept while the model [sleeps](api.md#sleep-and-wake). A restart of Ember forgets them.
 
+## Reading ahead while you type
+
+gpt-oss and Qwen3 leave the thinking of earlier turns out of the next prompt. That changes the conversation in the middle, and everything after the change has to be read again when you send your next message.
+
+Ember does not wait for that message. When a reply ends and nothing else is to do, it reads the changed part while you type. Any request stops this at once, or after a small step, and it goes on later.
+
+- The log says so: `#5 openai/gpt-oss-20b: read 1,848 tokens ahead for the next message in 0.9 s`.
+- It is work for nothing if you never answer. `--no-read-ahead` turns it off.
+- Models that keep the thinking, or have none, do not need it, and nothing happens there.
+
 ## Saved states
 
 Most layers of Qwen3.5 to 3.8 do not remember every token. They keep one **running state** that each new token changes, so long conversations take little memory. But a state cannot be cut back to an earlier place. Ember therefore saves copies of it where an agent's next message will begin:

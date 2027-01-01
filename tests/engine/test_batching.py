@@ -61,6 +61,35 @@ def test_more_requests_than_slots():
     assert all(texts) and not eng.has_work()
 
 
+def test_short_prompt_among_long_ones(monkeypatch):
+    """Step 136: a short prompt that comes behind long ones is read at once, the long ones go on, and nobody's text changes."""
+    import ember.engine.engine as ee
+    eng = Engine(MODEL, prefix_cache_mb=0, prefill_chunk=128, max_batch=8)
+    words = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 90)
+    long, short = [words[i:i + 800] for i in (0, 3)], eng.tokenizer.encode("Write a haiku about rain.")
+    params = SamplingParams(temperature=0, max_tokens=6)
+    alone = [run_together(eng, [p], params)[0][0] for p in (*long, short)]
+    steps = {}
+    for share in (0, 4):
+        monkeypatch.setattr(ee, "QUICK_SHARE", share)
+        seqs = [eng.new_sequence(p, params) for p in (*long, short)]
+        for s in seqs[:2]:
+            eng.submit(s)
+        eng.step()
+        eng.submit(seqs[2])
+        n, at = 0, seqs[0].computed
+        while seqs[2].prefilling:
+            eng.step()
+            n += 1
+        assert seqs[0].computed >= min(800, at + 90 * n)            # the oldest keeps three quarters of every step
+        while eng.has_work():
+            eng.step()
+        steps[share] = n
+        assert ["".join(c.text for c in s.drain()) for s in seqs] == alone
+    print("steps until the short prompt was read:", steps)
+    assert steps[4] == 1 < steps[0]
+
+
 def test_cancel_one_of_many():
     eng = Engine(MODEL, quant="int8", prefix_cache_mb=0)
     params = SamplingParams(temperature=0, max_tokens=30)

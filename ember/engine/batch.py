@@ -115,6 +115,7 @@ class Sequence:
 
         self.finish_reason: str | None = None
         self.cancelled = False
+        self.background = False            # read ahead while nobody waits (Step 137): in small steps
         self.on_chunk = on_chunk           # push-style output (server)
         self.outbox: list[Chunk] = []      # pull-style output (Engine.generate)
         self.owner = None                  # whoever submitted it (e.g. the HTTP request)

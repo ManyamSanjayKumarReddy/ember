@@ -183,7 +183,13 @@ Tool calls work with Qwen2.5, Qwen3, Qwen3.5 to 3.8 and gpt-oss. Small models of
 
 ## When it is slow
 
-Ask Ember where the time of the last requests went:
+First the whole picture, on the machine where Ember runs: all requests since the start, and the three that cost the most, with the reason.
+
+```bash
+ember logs --totals
+```
+
+Then each of the last requests:
 
 ```bash
 curl http://localhost:8000/v1/requests
@@ -199,6 +205,11 @@ curl http://localhost:8000/v1/requests -H "Authorization: Bearer $EMBER_API_KEY"
 | `woke` is large | the model was asleep | `--sleep-after off` keeps it on the GPU |
 
 All fields: [why was this slow?](api.md#why-was-this-slow)
+
+**If you write the agent yourself, order its prompt by how often each part changes.** Ember reuses a prompt from its first token up to the first difference, and nothing behind that.
+
+- What never changes comes first, then what was added, and the date or the time last.
+- Several agents that read the same files: put the files first and each agent's own instructions after them. Then the files are read once for all. With the instructions first, each agent reads all the files again.
 
 ## When a call goes wrong
 

@@ -8,6 +8,7 @@ import queue
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +17,7 @@ from ..engine.engine import TRACE, Engine
 from ..engine.sampler import SamplingParams
 from ..hosting.lifecycle import ModelHost
 from ..hosting.pool import ModelPool
+from .ahead import KEEP, Ahead
 
 PROFILE = __import__("os").environ.get("EMBER_PROFILE", "")   # Step 86c, e.g. "6:120"
 
@@ -61,6 +63,8 @@ class Scheduler:
         self.pool = pool                            # Step 94: one or more models
         self.queue: queue.Queue = queue.Queue()     # GenRequests, and functions to run in between (`do`)
         self.pending: list[tuple[GenRequest, Any]] = []   # this step's chunks
+        self.ahead: deque[Ahead] = deque(maxlen=KEEP)     # Step 137: what to read when there is nothing to do, the newest last
+        self.reading: Ahead | None = None                 # the one that is being read
         threading.Thread(target=self._worker, daemon=True, name="ember-worker").start()
 
     def do(self, fn) -> asyncio.Future:
@@ -84,8 +88,15 @@ class Scheduler:
             print(f"[submit] {time.perf_counter():.4f}", file=sys.stderr, flush=True)
         return req
 
+    def read_ahead(self, job: Ahead) -> None:
+        self.queue.put(job)
+
     def _handle(self, item) -> None:
-        """A request, or a function from `do`."""
+        """A request, a function from `do`, or something to read ahead."""
+        if isinstance(item, Ahead):
+            self.ahead.append(item)
+            return
+        self._stop_ahead()
         if isinstance(item, GenRequest):
             item.host.touch()
             if item.host.state == "active":
@@ -151,6 +162,35 @@ class Scheduler:
         seq.owner, req.seq = req, seq
         host.engine.submit(seq)
 
+    def _start_ahead(self) -> bool:
+        """Nobody wants anything: read how a conversation will go on (Step 137)."""
+        while self.ahead:
+            job = self.ahead.pop()
+            try:
+                if not job.worth():
+                    continue
+                engine = job.host.engine
+                job.seq = engine.new_sequence(job.prompt, SamplingParams(temperature=0, max_tokens=1, ignore_eos=True))
+                job.seq.background = True
+                engine.submit(job.seq)
+            except Exception as e:                  # the template refuses it, or it is longer than a conversation can be: then not
+                job.seq = None
+                if TRACE:
+                    print(f"[ahead] {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                continue
+            self.reading = job
+            return True
+        return False
+
+    def _stop_ahead(self) -> None:
+        """Somebody wants something: what is being read ahead goes, and comes back when there is time."""
+        job, self.reading = self.reading, None
+        if job is not None:
+            job.seq.cancelled = True
+            job.host.engine.clean_up()
+            job.stopped()
+            self.ahead.append(job)
+
     def _idle_sleep(self) -> None:
         """Models without requests for --sleep-after seconds leave the GPU."""
         for host in self.pool.hosts.values():
@@ -189,7 +229,7 @@ class Scheduler:
         pool = self.pool
         while True:
             n_new = 0
-            if pool.next_to_step() is None and not pool.waiting():      # nothing to do: wait for a request
+            if pool.next_to_step() is None and not pool.waiting() and not (self.queue.empty() and self._start_ahead()):     # nothing to do: wait for a request
                 left = [t for t in [h.idle_left() for h in pool.hosts.values()] + [pool.check_in()] if t is not None]
                 try:
                     item = self.queue.get(timeout=min(left, default=None))
@@ -229,7 +269,11 @@ class Scheduler:
                     self._profile_tick(host.engine)
                 host.engine.step()
                 self._flush()
+                if self.reading is not None and self.reading.seq.done:
+                    job, self.reading = self.reading, None
+                    job.stopped()
             except Exception as e:                   # report to every affected client
+                self.reading = None
                 self._flush()
                 self._fail_all(host, e)
             host.gpu_time += time.perf_counter() - t0

@@ -29,9 +29,11 @@ from ..engine.sampler import SamplingParams
 from ..gpu.memory import GPUMemoryFull
 from ..hosting.lifecycle import ModelHost, Refused
 from ..hosting.pool import ModelPool
+from .ahead import Ahead
 from .access import Gate, error_body, from_another_site
 from .log import RequestLog
 from .metrics import render
+from .report import Totals, most_costly
 from .requests import BadRequest, ChatBody, CompletionBody, _Common, _text_content, refuse_missing, tool_names
 from .scheduler import _DONE, Scheduler
 
@@ -54,11 +56,11 @@ class SleepAfterBody(BaseModel):
 
 def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None = None,
                sleep_after: float | None = None, load=None, limit_bytes: int | None = None, turn: float = 2.0,
-               ram_reserve: int | None = None, keys: list | None = None, log: RequestLog | None = None) -> FastAPI:
+               ram_reserve: int | None = None, keys: list | None = None, log: RequestLog | None = None, read_ahead: bool = True) -> FastAPI:
     """models: one engine (defaults, sleep_after, load: see lifecycle.ModelHost), or several models' hosts (Step 94;
     limit_bytes, turn, ram_reserve: see pool.ModelPool). The app takes the engines over: nobody else may hold one, or `unload` would
     not free it. keys: who is let in (access.load_keys, Step 115); none: everybody.
-    log: where a line about each request goes; none: nowhere."""
+    log: where a line about each request goes; none: nowhere. read_ahead: see ahead.py (Step 137)."""
     log = log or RequestLog(False)
     app = FastAPI(title="ember", docs_url=None, redoc_url=None, openapi_url=None)
     if keys:
@@ -111,7 +113,8 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         return p
 
     async def run(host: ModelHost, prompt_ids, http_req: HTTPRequest, is_chat: bool, body: _Common, t0: float,
-                  cold: bool, tools: tuple[str, ...] = ()):
+                  cold: bool, tools: tuple[str, ...] = (), next_start=None, thought: bool = False):
+        """next_start: for a reply, how the next prompt begins (Step 137); thought: there is thinking in the prompt already."""
         name = host.name
         if len(prompt_ids) >= host.max_seq:
             raise BadRequest(f"The prompt has {len(prompt_ids)} tokens, but a conversation can have {host.max_seq} here, prompt and reply together. "
@@ -119,13 +122,23 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                              "context_length_exceeded")
         req = sched.submit(host, prompt_ids, params_from(body, host, tools), t0)
         rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
-        line = log.start(name, len(prompt_ids))
+        line = log.start(name, len(prompt_ids), host.max_seq)
         line.watch(req)
         me, before = host.reports.arrived(http_req.scope.get("ember_key", ""), prompt_ids)
         created = int(time.time())
         kind = "chat.completion" if is_chat else "text_completion"
 
         reported: dict = {}
+        said = False                # that the prompt changed
+
+        async def look() -> None:
+            """Step 134: say that known text is read again before it is, so that whoever watches can stop it. The worker has the request already."""
+            nonlocal said
+            if log.on and before:
+                found = await asyncio.to_thread(host.reports.changed, me, before)
+                if found:
+                    line.changed(*found)
+                    said = True
 
         async def report(c: Chunk) -> None:
             """Step 120b: where the time went."""
@@ -134,20 +147,32 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
             # comparing long prompts takes milliseconds: not on the event loop
             reported.update(await asyncio.to_thread(host.reports.finished, *args) if before and len(prompt_ids) > 2000 else host.reports.finished(*args))
             line.done(reported, c.finish_reason)
-            slow = host.reports.slow(reported)
+            slow = host.reports.slow(reported, said)
             if slow:
                 print(f"[ember] {name}, {slow}", file=sys.stderr, flush=True)
 
+        def then(c: Chunk, text: str, thinking: str, called: bool) -> None:
+            """Step 137: the reply ended; the thinking that the next prompt leaves out moves what stands behind it."""
+            if next_start is not None and c.finish_reason == "stop" and not called and not c.problem and (thought or thinking or "</think>" in text):
+                reply = {"role": "assistant", "content": text} | ({"reasoning_content": thinking} if thinking else {})
+                sched.read_ahead(Ahead(host, me.key, req.seq.history, lambda: next_start(reply), line))
+
         async def chunks():
+            text, thinking, called = [], [], False
             try:
+                await look()
                 while True:
                     item = await req.out.get()
                     if item is _DONE:
                         return
                     if isinstance(item, Exception):
                         raise item
+                    text.append(item.text)
+                    thinking.append(item.thinking)
+                    called = called or bool(item.calls)
                     if item.finish_reason:
                         await report(item)
+                        then(item, "".join(text), "".join(thinking), called)
                     yield item
             finally:
                 me.done = True
@@ -264,7 +289,7 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
     def health_of(host: ModelHost) -> dict:
         engine = host.engine
-        out = {"state": host.state, "running": len(engine.running) if engine else 0,
+        out = {"state": host.state, "running": sum(not s.background for s in list(engine.running)) if engine else 0,
                "waiting": len(host.pending) + (len(engine.waiting) if engine else 0)}
         if engine is None:
             return out
@@ -298,10 +323,12 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
     @app.get("/v1/requests")
     async def last_requests(http_req: HTTPRequest):
-        """Step 120b: the reports of this key's last requests, newest first."""
+        """Step 120b: the reports of this key's last requests, newest first; its totals and its most expensive ones since the start (Step 134)."""
         key = http_req.scope.get("ember_key", "")
         rows = [{"model": h.name, **r} for h in hosts for k, r in list(h.reports.last) if k == key]
-        return {"object": "list", "data": sorted(rows, key=lambda r: -r["time"])}
+        mine = {h.name: h.reports.totals[key] for h in hosts if key in h.reports.totals}
+        return {"object": "list", "data": sorted(rows, key=lambda r: -r["time"]), "totals": sum(mine.values(), Totals()).show(),
+                "most_expensive": most_costly([{"model": name, **r} for name, t in mine.items() for r in t.costly])}
 
     # Step 93: sleep, wake and unload by hand (VISION F13)
     async def control(model_id: str, fn, http_req: HTTPRequest) -> dict:
@@ -361,11 +388,12 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
         rows = [
             ("requests_total", "counter", "Finished requests, by how they ended",
              {("reason", k): v for k, v in m.requests.items()}),
-            ("requests_running", "gauge", "Requests being computed", len(engine.running) if engine else 0),
+            ("requests_running", "gauge", "Requests being computed", sum(not s.background for s in list(engine.running)) if engine else 0),
             ("requests_waiting", "gauge", "Requests in the queue",
              len(host.pending) + (len(engine.waiting) if engine else 0)),
             ("prompt_tokens_total", "counter", "Prompt tokens of finished requests", m.prompt_tokens),
             ("cached_prompt_tokens_total", "counter", "Prompt tokens not read again (prefix cache)", m.cached_tokens),
+            ("read_ahead_tokens_total", "counter", "Tokens read while idle, for the next message", m.ahead_tokens),
             ("generated_tokens_total", "counter", "Tokens generated", m.generated_tokens),
             ("time_to_first_token_seconds", "histogram", "Request arrived to first token, model awake", m.ttft),
             ("cold_time_to_first_token_seconds", "histogram", "The same, when the model was asleep or unloaded",
@@ -417,7 +445,10 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
                                           **(body.chat_template_kwargs or {}))     # Step 88: off the event loop
         except Exception as e:
             raise HTTPException(400, f"Could not format messages: {e}")
-        return await run(host, ids, http_req, True, body, t0, cold, names)
+        def next_start(reply: dict):
+            return host.tokenizer.next_start(messages, reply, tools, **(body.chat_template_kwargs or {}))
+        return await run(host, ids, http_req, True, body, t0, cold, names, next_start if read_ahead and not body.continue_final_message else None,
+                         any(m.get("reasoning_content") or m.get("reasoning") for m in messages[-64:]))
 
     @app.post("/v1/completions")
     async def completions(body: CompletionBody, http_req: HTTPRequest):

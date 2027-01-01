@@ -38,6 +38,12 @@ def test_causes():
         assert abs(s["total"] - s["waited"] - s["woke"] - s["read"] - s["wrote"]) < 0.01 and s["read"] > 0
         rows = c.get("/v1/requests").json()["data"]
         assert len(rows) == 4 and rows[1]["read_again"] == d["read_again"]
+        all_ = c.get("/v1/requests").json()                                         # Step 134: the totals, and what cost the most
+        t, top = all_["totals"], all_["most_expensive"]
+        assert t["requests"] == 4 and t["prompt"]["tokens"] == sum(r["prompt"]["tokens"] for r in rows) and t["prompt"]["read"] == sum(r["prompt"]["read"] for r in rows)
+        assert 1000 < t["prompt"]["read_again"] <= d["prompt"]["read"] and t["reply"]["tokens"] == sum(r["reply"]["tokens"] for r in rows)
+        cost = [r["seconds"]["read"] + r["seconds"]["wrote"] for r in rows]
+        assert [r["seconds"]["read"] + r["seconds"]["wrote"] for r in top] == sorted(cost, reverse=True)[:3] and top[0]["model"]
     with server(prefix_cache_mb=2, kv_ram_mb=0) as c:                                  # hardly any room to keep them
         ask(c, "A. " + WORDS)
         ask(c, "B. " + " ".join(reversed(WORDS.split())))
@@ -57,6 +63,8 @@ def test_keys_are_apart():
         assert "read_again" not in r
         rows = c.get("/v1/requests", headers={"Authorization": "Bearer " + "b" * 24}).json()["data"]
         assert len(rows) == 1
+        mine = c.get("/v1/requests", headers={"Authorization": "Bearer " + "b" * 24}).json()
+        assert mine["totals"]["requests"] == 1 and len(mine["most_expensive"]) == 1 and mine["totals"]["prompt"]["read_again"] == 0
         assert c.get("/v1/requests").status_code == 401
 
 

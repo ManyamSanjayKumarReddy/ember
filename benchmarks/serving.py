@@ -90,6 +90,9 @@ async def main() -> None:
                     note("1 user, tokens/s", (rs[0]["tokens"] - 1) / rs[0]["decode"])
                 else:
                     note(f"{u} users, all tokens/s", sum(x["tokens"] for x in rs) / wall)
+                    each = [x["decode"] / (x["tokens"] - 1) * 1e3 for x in rs]          # TPOT: one number per request
+                    note(f"{u} users, time per token, mean, ms", statistics.mean(each))
+                    note(f"{u} users, time per token, p50, ms", statistics.median(each))
                     note(f"{u} users, slowest first token, ms", max(x["first"] for x in rs) * 1e3)
             for n in map(int, a.prompts.split(",")):
                 rs, _ = await many(*at, [prompts.make(n)], 1)
