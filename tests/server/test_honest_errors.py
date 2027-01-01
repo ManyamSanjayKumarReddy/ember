@@ -53,6 +53,19 @@ def too_long(client):
     assert r.status_code == 400 and e["code"] == "context_length_exceeded" and "--max-seq" in e["message"] and "512" in e["message"]
 
 
+def test_more_than_all_the_memory_for_conversations():
+    """It is refused, and the server goes on: the worker once died of it."""
+    from fastapi.testclient import TestClient
+
+    from ember import Engine
+    from ember.server.app import create_app
+    with TestClient(create_app(Engine(MODEL, kv_cache_mb=8, max_seq=4096, sleepable=True))) as c:
+        r = chat(c, max_tokens=4000)
+        assert r.status_code == 400 and "--kv-cache-mb" in r.json()["error"]["message"]
+        assert "--kv-cache-mb" in chat(c, max_tokens=4000, stream=True).text
+        assert chat(c).status_code == 200
+
+
 def no_limit(client):
     assert chat(client, max_tokens=-2).status_code == 400
     r = chat(client, max_tokens=-1, ignore_eos=True).json()

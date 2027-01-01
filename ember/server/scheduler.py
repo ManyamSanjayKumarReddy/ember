@@ -157,10 +157,10 @@ class Scheduler:
                 self.pending.append((req, _DONE))
         try:
             seq = host.engine.new_sequence(req.prompt_ids, req.params, on_chunk=on_chunk)
-        except ValueError as e:              # e.g. prompt too long
+            seq.owner, req.seq = req, seq
+            host.engine.submit(seq)
+        except ValueError as e:              # the prompt is too long, or it needs more memory than all conversations have
             return self._fail(req, e)
-        seq.owner, req.seq = req, seq
-        host.engine.submit(seq)
 
     def _start_ahead(self) -> bool:
         """Nobody wants anything: read how a conversation will go on (Step 137)."""

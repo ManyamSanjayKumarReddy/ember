@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 from fastapi import FastAPI, HTTPException, Request as HTTPRequest
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -47,6 +47,30 @@ def chat_page() -> tuple[str, dict]:
     return page, {"Content-Security-Policy": f"default-src 'none'; script-src 'sha256-{sha}'; style-src 'unsafe-inline'; connect-src 'self'; "
                                              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
                   "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
+
+
+class Gone(Exception):
+    """The client hung up before it had an answer."""
+
+
+async def while_there(http_req: HTTPRequest, work):
+    """Await `work`, but stop it if the client hangs up first. Starlette does this only for a reply that is being streamed; without
+    it a whole reply was computed for nobody, and the model could not sleep until it was done."""
+    async def hung_up() -> None:
+        while (await http_req.receive())["type"] != "http.disconnect":      # the body has been read: nothing else comes
+            pass
+
+    task, left = asyncio.ensure_future(work), asyncio.ensure_future(hung_up())
+    try:
+        await asyncio.wait((task, left), return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            raise Gone
+        return task.result()
+    finally:
+        left.cancel()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait((task,))         # chunks() tells the worker in its `finally`
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +237,23 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
         if not body.stream:
             parts, thinking, calls, last = [], [], [], None
-            try:
+
+            async def collect() -> None:
+                nonlocal calls, last
                 async for c in chunks():
                     parts.append(c.text)
                     thinking.append(c.thinking)
                     calls += calls_of(c).get("tool_calls", [])
                     last = c
+
+            try:
+                await while_there(http_req, collect())
+            except Gone:
+                return Response(status_code=499)        # nobody reads it
             except GPUMemoryFull as e:
                 raise HTTPException(503, f"No room to wake {name}: {e}")
+            except ValueError as e:                 # more than all conversations together have room for
+                raise BadRequest(str(e), "context_length_exceeded")
             text = "".join(parts)
             thought = {"reasoning_content": "".join(thinking)} if any(thinking) else {}     # gpt-oss (Step 104)
             if calls:
@@ -253,10 +286,17 @@ def create_app(models: Engine | list[ModelHost], defaults: SamplingParams | None
 
         source = chunks()
         if cold:            # the headers tell about the wake, so they wait for the first token; errors get a status
+            async def first_chunk() -> Chunk:
+                return await anext(source)
+
             try:
-                head = await anext(source)
+                head = await while_there(http_req, first_chunk())
+            except Gone:
+                return Response(status_code=499)
             except GPUMemoryFull as e:
                 raise HTTPException(503, f"No room to wake {name}: {e}")
+            except ValueError as e:                 # more than all conversations together have room for
+                raise BadRequest(str(e), "context_length_exceeded")
             except asyncio.CancelledError:
                 req.cancelled = True
                 raise
